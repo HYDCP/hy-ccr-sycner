@@ -19,6 +19,7 @@ package ccr
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -121,6 +122,16 @@ func (c *subTxnInfosCollector) SubTxnInfos() []*festruct.TSubTxnInfo {
 		}
 		subTxnInfos = append(subTxnInfos, txnInfo)
 	}
+
+	// The dest FE assigns partition versions to the sub txns in the order they
+	// appear in the commit request, without sorting. The dest sub txn ids are
+	// allocated in ascending order at begin and mapped by index to the source
+	// sub txn ids, so ascending dest sub txn id is the source statement order.
+	// Map iteration order is random, so sort them to keep the statement order,
+	// otherwise statements writing the same key may be applied out of order.
+	sort.Slice(subTxnInfos, func(i, j int) bool {
+		return subTxnInfos[i].GetSubTxnId() < subTxnInfos[j].GetSubTxnId()
+	})
 	return subTxnInfos
 }
 
