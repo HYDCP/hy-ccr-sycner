@@ -17,6 +17,12 @@ type ReplaceTableHandle struct {
 }
 
 func (h *ReplaceTableHandle) IsBinlogCommitted(j *ccr.Job, r *record.ReplaceTableRecord) (bool, error) {
+	if j.SyncType == ccr.TableSync {
+		// A table sync job only switches to the new src table id and starts a full sync, it
+		// changes nothing in the dest cluster, so handle the binlog again.
+		return false, nil
+	}
+
 	// We can't determine whether the binlog is committed or not, trigger full sync.
 	return true, j.NewSnapshot(j.GetJobProgress().UnknownCommitSeq, "the REPLACE_TABLE binlog state is unknown")
 }
@@ -30,8 +36,7 @@ func (h *ReplaceTableHandle) Handle(j *ccr.Job, commitSeq int64, record *record.
 		info := fmt.Sprintf("replace table %s with fullsync in table sync, reset src table id from %d to %d, swap: %t",
 			record.OriginTableName, record.OriginTableId, record.NewTableId, record.SwapTable)
 		log.Infof("%s", info)
-		j.Src.TableId = record.NewTableId
-		return j.NewSnapshot(commitSeq, info)
+		return j.ResetSrcTableIdAndNewSnapshot(record.NewTableId, commitSeq, info)
 	}
 
 	if isAsyncMv, err := j.IsMaterializedViewTable(record.OriginTableId); err != nil {
