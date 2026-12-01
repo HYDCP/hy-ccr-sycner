@@ -2122,7 +2122,7 @@ func (j *Job) handleUpsert(binlog *festruct.TBinlog) error {
 		subTxnInfos := inMemoryData.SubTxnInfos
 		var resp *festruct.TCommitTxnResult_
 		if isTxnInsert {
-			resp, err = destRpc.CommitTransactionForTxnInsert(dest, txnId, true, subTxnInfos)
+			resp, err = commitSortedTxnInsert(destRpc, dest, txnId, subTxnInfos)
 		} else {
 			onlyCommitTxn := featureSkipWaitingTxnPublish
 			resp, err = destRpc.CommitTransaction(dest, txnId, commitInfos, onlyCommitTxn)
