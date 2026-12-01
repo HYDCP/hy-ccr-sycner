@@ -34,6 +34,13 @@ suite("test_txn_insert_db") {
     def tableName2 = "t2_" + helper.randomSuffix()
     def tableName3 = "t3_" + helper.randomSuffix()
     def tableName4 = "t4_" + helper.randomSuffix()
+    // tables for the sub txn order cases (Test 5)
+    def tableNameOrderSrc = "t_order_src_" + helper.randomSuffix()
+    def tableNameOrderMow = "t_order_mow_" + helper.randomSuffix()
+    def tableNameOrderMor = "t_order_mor_" + helper.randomSuffix()
+    // keys [1, order_key_num] are overwritten several times in one txn,
+    // keys [order_key_num + 1, 2 * order_key_num] are deleted and then inserted in one txn
+    def order_key_num = 10
     def test_num = 0
     def insert_num = 10
 
@@ -105,10 +112,45 @@ suite("test_txn_insert_db") {
         "binlog.enable" = "true", "enable_unique_key_merge_on_write" = "false","replication_allocation" = "tag.location.default: 1");
     """
 
+    sql """
+    CREATE TABLE IF NOT EXISTS ${tableNameOrderSrc}
+        (
+            id int
+        ) ENGINE = olap
+        UNIQUE KEY(`id`)
+        DISTRIBUTED BY HASH(`id`) BUCKETS 1
+        PROPERTIES (
+        "binlog.enable" = "true", "replication_allocation" = "tag.location.default: 1");
+    """
+
+    for (def orderTable : [tableNameOrderMow, tableNameOrderMor]) {
+        def mow = orderTable == tableNameOrderMow ? "true" : "false"
+        sql """
+        CREATE TABLE IF NOT EXISTS ${orderTable}
+            (
+                id int,
+                name varchar(20)
+            ) ENGINE = olap
+            UNIQUE KEY(`id`)
+            DISTRIBUTED BY HASH(`id`) BUCKETS 2
+            PROPERTIES (
+            "binlog.enable" = "true", "enable_unique_key_merge_on_write" = "${mow}","replication_allocation" = "tag.location.default: 1");
+        """
+    }
+
     sql """ insert into ${tableName1} values (1, '2017-03-31', 'a'), (2, '2017-02-28', 'b'), (3, '2017-02-28', 'c'); """
     sql """ insert into ${tableName2} values (3),(4),(5); """
     sql """ insert into ${tableName3} values (111, 'aa'),(222, 'bb'),(333, 'cc'); """
     sql """ insert into ${tableName4} values (12, 'xx'),(23, 'yy'),(34, 'aa'), (45, 'bb'), (56, 'cc'), (67, 'cc') """
+    def orderSrcValues = []
+    def orderInitValues = []
+    for (int key = 1; key <= 2 * order_key_num; key++) {
+        orderSrcValues.add("(${key})")
+        orderInitValues.add("(${key}, '${key <= order_key_num ? "init" : "old"}')")
+    }
+    sql """ insert into ${tableNameOrderSrc} values ${orderSrcValues.join(",")} """
+    sql """ insert into ${tableNameOrderMow} values ${orderInitValues.join(",")} """
+    sql """ insert into ${tableNameOrderMor} values ${orderInitValues.join(",")} """
 
     helper.ccrJobDelete()
     helper.ccrJobCreate()
@@ -117,6 +159,9 @@ suite("test_txn_insert_db") {
     assertTrue(helper.checkRestoreFinishTimesOf("${tableName2}", 60))
     assertTrue(helper.checkRestoreFinishTimesOf("${tableName3}", 60))
     assertTrue(helper.checkRestoreFinishTimesOf("${tableName4}", 60))
+    assertTrue(helper.checkRestoreFinishTimesOf("${tableNameOrderSrc}", 60))
+    assertTrue(helper.checkRestoreFinishTimesOf("${tableNameOrderMow}", 60))
+    assertTrue(helper.checkRestoreFinishTimesOf("${tableNameOrderMor}", 60))
 
 
     logger.info("=== Test 0: Db sync ===")
@@ -187,6 +232,56 @@ suite("test_txn_insert_db") {
     assertTrue(helper.checkSelectTimesOf("SELECT * FROM ${tableName2}", 5, 30))
     assertTrue(helper.checkShowTimesOf("SELECT * FROM ${tableName3} ", exist, 60, "target"))
     assertTrue(helper.checkSelectTimesOf("SELECT * FROM ${tableName3} where name = 'new'", 1, 30))
+
+
+    // The target must apply the sub txns of one txn in the source statement order,
+    // otherwise statements writing the same key of the same partition produce a
+    // different result. Each kind of txn is repeated for order_key_num keys, so a
+    // random apply order is caught with high probability.
+    logger.info("=== Test 5: statements writing the same key in one txn keep the statement order ===")
+    def orderSize = { size ->
+        return { res -> res.size() == size }
+    }
+    for (def orderTable : [tableNameOrderMow, tableNameOrderMor]) {
+        assertTrue(helper.checkSelectTimesOf("SELECT * FROM ${orderTable}", 2 * order_key_num, 60))
+
+        // (a) insert v1, v2, v3 to the same key, the last statement wins.
+        for (int key = 1; key <= order_key_num; key++) {
+            sql """
+                begin;
+                insert into ${orderTable} select id, 'v1' from ${tableNameOrderSrc} where id = ${key};
+                insert into ${orderTable} select id, 'v2' from ${tableNameOrderSrc} where id = ${key};
+                insert into ${orderTable} select id, 'v3' from ${tableNameOrderSrc} where id = ${key};
+                commit;
+            """
+        }
+
+        // (b) delete then insert the same key, the row exists with the new value.
+        // A delete must come before any insert of the same table in one txn.
+        for (int key = order_key_num + 1; key <= 2 * order_key_num; key++) {
+            sql """
+                set delete_without_partition = true;
+                begin;
+                delete from ${orderTable} where id = ${key};
+                insert into ${orderTable} select id, 'new' from ${tableNameOrderSrc} where id = ${key};
+                commit;
+            """
+        }
+
+        // the source applies the statements in order
+        assertTrue(helper.checkShowTimesOf("SELECT * FROM ${orderTable} where id <= ${order_key_num} and name = 'v3'",
+                orderSize(order_key_num), 1))
+        assertTrue(helper.checkShowTimesOf("SELECT * FROM ${orderTable} where id > ${order_key_num} and name = 'new'",
+                orderSize(order_key_num), 1))
+    }
+
+    for (def orderTable : [tableNameOrderMow, tableNameOrderMor]) {
+        assertTrue(helper.checkSelectTimesOf(
+                "SELECT * FROM ${orderTable} where id <= ${order_key_num} and name = 'v3'", order_key_num, 60))
+        assertTrue(helper.checkSelectTimesOf(
+                "SELECT * FROM ${orderTable} where id > ${order_key_num} and name = 'new'", order_key_num, 60))
+        assertTrue(helper.checkSelectTimesOf("SELECT * FROM ${orderTable}", 2 * order_key_num, 30))
+    }
 }
 
 
