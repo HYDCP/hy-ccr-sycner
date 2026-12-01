@@ -123,16 +123,34 @@ func (c *subTxnInfosCollector) SubTxnInfos() []*festruct.TSubTxnInfo {
 		subTxnInfos = append(subTxnInfos, txnInfo)
 	}
 
-	// The dest FE assigns partition versions to the sub txns in the order they
-	// appear in the commit request, without sorting. The dest sub txn ids are
-	// allocated in ascending order at begin and mapped by index to the source
-	// sub txn ids, so ascending dest sub txn id is the source statement order.
-	// Map iteration order is random, so sort them to keep the statement order,
-	// otherwise statements writing the same key may be applied out of order.
+	// Map iteration order is random.
+	sortSubTxnInfos(subTxnInfos)
+	return subTxnInfos
+}
+
+// sortSubTxnInfos sorts the sub txns of a txn insert into the source statement
+// order.
+//
+// The dest FE assigns partition versions to the sub txns in the order they
+// appear in the commit request, without sorting. The dest sub txn ids are
+// allocated in ascending order at begin and mapped by index to the source sub
+// txn ids, so ascending dest sub txn id is the source statement order.
+// Otherwise statements writing the same key may be applied out of order.
+func sortSubTxnInfos(subTxnInfos []*festruct.TSubTxnInfo) {
 	sort.Slice(subTxnInfos, func(i, j int) bool {
 		return subTxnInfos[i].GetSubTxnId() < subTxnInfos[j].GetSubTxnId()
 	})
-	return subTxnInfos
+}
+
+// commitSortedTxnInsert is the commit entry of a txn insert shared by
+// the pipeline and the non-pipeline sync. It sorts the sub txns again because
+// the non-pipeline sync may commit the list from a CommitTransaction checkpoint
+// persisted by an older syncer that did not sort it. The pipeline sync never
+// commits a persisted list, so the sort does nothing there.
+func commitSortedTxnInsert(destRpc rpc.IFeRpc, dest *base.Spec, txnId int64,
+	subTxnInfos []*festruct.TSubTxnInfo) (*festruct.TCommitTxnResult_, error) {
+	sortSubTxnInfos(subTxnInfos)
+	return destRpc.CommitTransactionForTxnInsert(dest, txnId, true, subTxnInfos)
 }
 
 type tabletIngestBinlogHandler struct {
