@@ -1,0 +1,53 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package ccr
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+)
+
+// The job json stored in the meta db carries the src/dest passwords. When it
+// can not be decoded, the error is logged by the checker on every round, so it
+// must not contain the json itself.
+func TestNewJobFromJsonErrorDoesNotLeakJson(t *testing.T) {
+	const secret = "s3cret-pass-do-not-log"
+
+	cases := map[string]string{
+		"truncated json": `{"name":"j1","src":{"user":"root","password":"` + secret + `"}`,
+		"type mismatch":  `{"name":1,"src":{"user":"root","password":"` + secret + `"}}`,
+	}
+
+	for name, data := range cases {
+		t.Run(name, func(t *testing.T) {
+			job, err := NewJobFromJson(data, nil, nil)
+			if err == nil {
+				t.Fatalf("expected an error, got job %v", job)
+			}
+			for _, msg := range []string{err.Error(), fmt.Sprintf("%+v", err)} {
+				if strings.Contains(msg, secret) {
+					t.Fatalf("error leaks the job json: %s", msg)
+				}
+			}
+			if !strings.Contains(err.Error(), "unmarshal job json failed") {
+				t.Fatalf("error lost its context: %s", err.Error())
+			}
+		})
+	}
+}
