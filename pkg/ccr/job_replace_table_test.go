@@ -132,6 +132,10 @@ func TestReplaceTableInTableSyncPersistsNewSrcTableId(t *testing.T) {
 // the progress was rolled back) is handled again by a table sync job: switching the src table
 // id changes nothing in the dest cluster. Before, it only started a full sync with the old
 // table id, which took one more full sync to switch to the new table id.
+//
+// The state check runs ReplaceTableHandle.IsBinlogCommitted under both flag values, because
+// pkg/ccr/handle is registered here as in ccr_syncer; the copy in Job.determineBinlogState is
+// only reached without that registration and is not covered.
 func TestReplaceTableInTableSyncStateUnknown(t *testing.T) {
 	for _, seperatedHandles := range []bool{false, true} {
 		t.Run(fmt.Sprintf("feature_seperated_handles=%t", seperatedHandles), func(t *testing.T) {
@@ -151,8 +155,10 @@ func TestReplaceTableInTableSyncStateUnknown(t *testing.T) {
 	}
 }
 
-// Failing to persist the job info must not fail the binlog: the full sync is already stored,
-// and its table id check corrects the stored table id later.
+// Failing to persist the job info must not fail the binlog: the full sync is already stored.
+// The stored table id is corrected later: without a restart, the in-memory id is already new
+// and the full sync stores it when it finishes; after a restart, the job reads back the old id
+// and the table id check in GetSnapshotInfo switches to the new one.
 func TestReplaceTableInTableSyncPersistJobFailure(t *testing.T) {
 	for _, seperatedHandles := range []bool{false, true} {
 		t.Run(fmt.Sprintf("feature_seperated_handles=%t", seperatedHandles), func(t *testing.T) {
@@ -165,6 +171,37 @@ func TestReplaceTableInTableSyncPersistJobFailure(t *testing.T) {
 			require.Equal(t, replaceNewTableId, job.Src.TableId)
 			require.Equal(t, replaceOriginTableId, storedSrcTableId(t, db))
 			requireStoredFullSync(t, db)
+		})
+	}
+}
+
+// A db sync job keeps its behaviour for a REPLACE_TABLE binlog whose state is unknown: it
+// cannot tell whether the dest cluster replaced the table, so it starts a full sync instead of
+// handling the binlog again, and it does not touch the stored job info.
+func TestReplaceTableInDBSyncStateUnknown(t *testing.T) {
+	for _, seperatedHandles := range []bool{false, true} {
+		t.Run(fmt.Sprintf("feature_seperated_handles=%t", seperatedHandles), func(t *testing.T) {
+			defer ccr.SetFeatureSeperatedHandlesForTest(seperatedHandles)()
+			sqlite, err := storage.NewSQLiteDB(filepath.Join(t.TempDir(), "ccr.db"))
+			require.NoError(t, err)
+			db := &recordingDB{DB: sqlite}
+			job, err := ccr.NewDBSyncJobForTest(replaceJobName, db,
+				base.Spec{Database: "src_db"}, base.Spec{Database: "dest_db"}, replaceCommitSeq-1)
+			require.NoError(t, err)
+			progress := job.GetJobProgress()
+			progress.StartHandle(replaceCommitSeq)
+			progress.Rollback()
+			require.Equal(t, replaceCommitSeq, progress.UnknownCommitSeq)
+			db.writes = nil
+
+			require.NoError(t, job.HandleBinlogForTest(newReplaceTableBinlog()))
+
+			require.NotContains(t, db.writes, "job", "writes: %v", db.writes)
+			stored, err := ccr.NewJobProgressFromJson(replaceJobName, db)
+			require.NoError(t, err)
+			require.Equal(t, ccr.DBFullSync, stored.SyncState)
+			require.Equal(t, ccr.BeginCreateSnapshot, stored.SubSyncState)
+			require.Equal(t, replaceCommitSeq, stored.CommitSeq)
 		})
 	}
 }

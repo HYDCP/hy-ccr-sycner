@@ -30,9 +30,22 @@ import (
 // NewTableSyncJobForTest stores a running table sync job in db, with its progress in the
 // incremental sync and every binlog up to prevCommitSeq consumed.
 func NewTableSyncJobForTest(name string, db storage.DB, src, dest base.Spec, prevCommitSeq int64) (*Job, error) {
+	return newSyncJobForTest(name, TableSync, db, src, dest, prevCommitSeq)
+}
+
+// NewDBSyncJobForTest is NewTableSyncJobForTest for a db sync job.
+func NewDBSyncJobForTest(name string, db storage.DB, src, dest base.Spec, prevCommitSeq int64) (*Job, error) {
+	return newSyncJobForTest(name, DBSync, db, src, dest, prevCommitSeq)
+}
+
+func newSyncJobForTest(name string, syncType SyncType, db storage.DB, src, dest base.Spec, prevCommitSeq int64) (*Job, error) {
+	incrementalSync := TableIncrementalSync
+	if syncType == DBSync {
+		incrementalSync = DBIncrementalSync
+	}
 	job := &Job{
 		Name:     name,
-		SyncType: TableSync,
+		SyncType: syncType,
 		Src:      src,
 		Dest:     dest,
 		State:    JobRunning,
@@ -45,9 +58,9 @@ func NewTableSyncJobForTest(name string, db storage.DB, src, dest base.Spec, pre
 	if err := db.AddJob(name, string(data), "127.0.0.1:9190"); err != nil {
 		return nil, err
 	}
-	job.progress = NewJobProgress(name, TableSync, db)
+	job.progress = NewJobProgress(name, syncType, db)
 	job.progress.isDeleted = &job.isDeleted
-	job.progress.NextWithPersist(prevCommitSeq, TableIncrementalSync, Done, "")
+	job.progress.NextWithPersist(prevCommitSeq, incrementalSync, Done, "")
 	return job, nil
 }
 

@@ -3633,6 +3633,9 @@ func (j *Job) determineBinlogState(binlog *festruct.TBinlog) (bool, error) {
 	}
 
 	if binlogType == festruct.TBinlogType_REPLACE_TABLE {
+		// Only reached when the REPLACE_TABLE handle of pkg/ccr/handle is not registered;
+		// ccr_syncer always registers it, see ReplaceTableHandle.IsBinlogCommitted. Keep both
+		// in sync.
 		if j.SyncType == TableSync {
 			// A table sync job only switches to the new src table id and starts a full sync,
 			// it changes nothing in the dest cluster, so handle the binlog again.
