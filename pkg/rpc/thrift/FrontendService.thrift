@@ -674,8 +674,8 @@ struct TCommitTxnResult {
     1: optional Status.TStatus status
     2: optional Types.TNetworkAddress master_address
     // restore reuse: the target partitions of ccr_partition_sources whose state token before the write was not the
-    // one of the source, so they did not continue it. Set by the master only if the transaction is visible when the
-    // commit returns
+    // one of the source, so they did not continue it. If the transaction is not visible when the commit returns, only
+    // the partitions that no transaction before it is still to change are told, see PartitionStateToken
     7601: optional list<i64> ccr_not_continuous_partition_ids
 }
 
