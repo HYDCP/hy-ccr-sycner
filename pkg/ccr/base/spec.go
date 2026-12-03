@@ -19,6 +19,7 @@ package base
 import (
 	"context"
 	"database/sql"
+	"flag"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -820,8 +821,8 @@ func (s *Spec) CreateSnapshot(snapshotName string, tables []string) error {
 		return err
 	}
 
-	backupSnapshotSql := fmt.Sprintf("BACKUP SNAPSHOT %s.%s TO `__keep_on_local__` %s PROPERTIES (\"type\" = \"full\")",
-		utils.FormatKeywordName(s.Database), utils.FormatKeywordName(snapshotName), tableRefs)
+	backupSnapshotSql := fmt.Sprintf("BACKUP SNAPSHOT %s.%s TO `__keep_on_local__` %s PROPERTIES (\"type\" = \"full\"%s)",
+		utils.FormatKeywordName(s.Database), utils.FormatKeywordName(snapshotName), tableRefs, backupDigestProperty())
 	log.Infof("create snapshot %s.%s, backup snapshot sql: %s", s.Database, snapshotName, backupSnapshotSql)
 	_, err = db.Exec(backupSnapshotSql)
 	if err != nil {
@@ -848,8 +849,8 @@ func (s *Spec) CreatePartialSnapshot(snapshotName, table string, partitions []st
 	}
 	tableRef := utils.FormatKeywordName(table)
 	backupSnapshotSql := fmt.Sprintf(
-		"BACKUP SNAPSHOT %s.%s TO `__keep_on_local__` ON (%s%s) PROPERTIES (\"type\" = \"full\")",
-		utils.FormatKeywordName(s.Database), snapshotName, tableRef, partitionRefs)
+		"BACKUP SNAPSHOT %s.%s TO `__keep_on_local__` ON (%s%s) PROPERTIES (\"type\" = \"full\"%s)",
+		utils.FormatKeywordName(s.Database), snapshotName, tableRef, partitionRefs, backupDigestProperty())
 	log.Infof("create partial snapshot %s.%s, backup snapshot sql: %s",
 		s.Database, snapshotName, backupSnapshotSql)
 	_, err = db.Exec(backupSnapshotSql)
@@ -1793,4 +1794,16 @@ func NormalizeCreateViewSql(destDatabase string, srcDatabase string, createSql s
 		strings.ReplaceAll(createSql, originalNameNewStyle, replaceName), originalNameOldStyle, replaceName)
 	log.Debugf("original create view sql is %s, after replace, now sql is %s", originSql, createSql)
 	return createSql
+}
+
+// restore reuse: whether the snapshots of a full or partial sync carry the logical digest of the tablets, so that
+// the target can prove a partition by its digest (the baseline, the shadow comparison with the state tokens)
+var backupLogicalDigest = flag.Bool("backup_logical_digest", false,
+	"add the property logical_digest to the backups of the full and partial syncs")
+
+func backupDigestProperty() string {
+	if *backupLogicalDigest {
+		return ", \"logical_digest\" = \"true\""
+	}
+	return ""
 }
