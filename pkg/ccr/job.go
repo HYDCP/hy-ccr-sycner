@@ -341,7 +341,9 @@ func NewJobFromJson(jsonData string, db storage.DB, factory *Factory) (*Job, err
 	var job Job
 	err := json.Unmarshal([]byte(jsonData), &job)
 	if err != nil {
-		return nil, xerror.Wrapf(err, xerror.Normal, "unmarshal json failed, json: %s", jsonData)
+		// The job json carries the src/dest passwords, so only its length goes
+		// into the error; the json decoder error itself names the field, not the value.
+		return nil, xerror.Wrapf(err, xerror.Normal, "unmarshal job json failed, json length: %d", len(jsonData))
 	}
 
 	if len(job.Id) == 0 {
