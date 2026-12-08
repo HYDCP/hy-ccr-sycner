@@ -117,7 +117,8 @@ func init() {
 	flag.BoolVar(&featureIdempotentDDL, "feature_idempotent_ddl", true,
 		"enable idempotent ddl by checking the dest table schema before rolling back")
 	flag.BoolVar(&featureSkipWaitingTxnPublish, "feature_skip_waiting_txn_publish", true,
-		"skip waiting for the txn publish")
+		"skip waiting for the txn publish, except for the commits that carry CCR sources "+
+			"when resync_not_continuous_partitions is on")
 	flag.BoolVar(&featureSkipCheckAsyncMvTable, "feature_skip_check_async_mv_table", true,
 		"skip checking async mv table, the async mv binlogs will be filtered by doris")
 	flag.BoolVar(&featurePipelineCommit, "feature_pipeline_commit", true,
@@ -2128,12 +2129,13 @@ func (j *Job) handleUpsert(binlog *festruct.TBinlog) error {
 
 		isTxnInsert := inMemoryData.IsTxnInsert
 		subTxnInfos := inMemoryData.SubTxnInfos
+		ccrSources := ccrSourcesToCommit(isTxnInsert, inMemoryData.CcrSources)
 		var resp *festruct.TCommitTxnResult_
 		if isTxnInsert {
 			resp, err = commitSortedTxnInsert(destRpc, dest, txnId, subTxnInfos)
 		} else {
-			onlyCommitTxn := featureSkipWaitingTxnPublish
-			resp, err = destRpc.CommitTransaction(dest, txnId, commitInfos, onlyCommitTxn, inMemoryData.CcrSources...)
+			// with the resync, the FE waits for the txn to be visible, to tell the final result
+			resp, err = destRpc.CommitTransaction(dest, txnId, commitInfos, ccrOnlyCommit(ccrSources), ccrSources...)
 		}
 		if err != nil {
 			rollback(err, inMemoryData)
@@ -2141,7 +2143,8 @@ func (j *Job) handleUpsert(binlog *festruct.TBinlog) error {
 		}
 		log.Tracef("commit txn %d resp: %v", txnId, resp)
 
-		if statusCode := resp.Status.GetStatusCode(); statusCode == tstatus.TStatusCode_PUBLISH_TIMEOUT {
+		statusCode := resp.Status.GetStatusCode()
+		if statusCode == tstatus.TStatusCode_PUBLISH_TIMEOUT {
 			if err := dest.WaitTransactionDoneWithContext(j.ctx, txnId); err != nil {
 				rollback(err, inMemoryData)
 				return err
@@ -2154,9 +2157,10 @@ func (j *Job) handleUpsert(binlog *festruct.TBinlog) error {
 
 		log.Infof("commit txn %d success", txnId)
 		// persisted with the commit by committed(), and started by handleBinlog. Keep the one persisted before a
-		// restart (the first persist of committed() for a db sync): the commit again after the restart may not tell it.
-		if resync := j.planCcrNotContinuousResync(inMemoryData.CommitSeq, txnId,
-			resp.GetCcrNotContinuousPartitionIds(), inMemoryData.CcrSources, inMemoryData.TableRecords); resync != nil {
+		// restart (the first persist of committed() for a db sync) if this commit plans none: a conservative resync
+		// of all the partitions of the txn is not dropped by a later answer of the FE.
+		if resync := j.planCcrCommitResync(inMemoryData.CommitSeq, txnId, statusCode,
+			resp.GetCcrNotContinuousPartitionIds(), ccrSources, inMemoryData.TableRecords); resync != nil {
 			j.progress.CcrResync = resync
 		}
 		committed()
@@ -2187,6 +2191,14 @@ func (j *Job) handleUpsert(binlog *festruct.TBinlog) error {
 				log.Infof("txn already aborted, txnId: %d", txnId)
 			} else if isTxnCommitted(resp.Status) {
 				log.Infof("txn already committed, txnId: %d", txnId)
+				// The result of the commit was not received (the rpc failed, or the syncer restarted before it
+				// persisted the commit), so it is not known whether the partitions continue their CCR sources: sync
+				// again all of them. Keep the resync persisted already, it was planned from the result of this txn.
+				if j.progress.CcrResync == nil {
+					j.progress.CcrResync = j.planCcrUnknownResultResync(inMemoryData.CommitSeq, txnId,
+						"the txn was found committed by its rollback, the result of its commit was not received", nil,
+						ccrSourcesToCommit(inMemoryData.IsTxnInsert, inMemoryData.CcrSources), inMemoryData.TableRecords)
+				}
 				committed()
 				return nil
 			} else {
