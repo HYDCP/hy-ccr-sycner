@@ -20,6 +20,7 @@ package ccr
 // (pkg/ccr itself cannot, handle imports ccr).
 
 import (
+	"context"
 	"encoding/json"
 
 	"github.com/selectdb/ccr_syncer/pkg/ccr/base"
@@ -31,6 +32,32 @@ import (
 // incremental sync and every binlog up to prevCommitSeq consumed.
 func NewTableSyncJobForTest(name string, db storage.DB, src, dest base.Spec, prevCommitSeq int64) (*Job, error) {
 	return newSyncJobForTest(name, TableSync, db, src, dest, prevCommitSeq)
+}
+
+// NewTableSyncJobWithFactoryForTest creates a running table sync job backed by db and factory,
+// ready to run fullSync/incrementalSync through the real Job state machine.
+func NewTableSyncJobWithFactoryForTest(name string, db storage.DB, factory *Factory, src, dest base.Spec, prevCommitSeq int64) (*Job, error) {
+	if _, err := newSyncJobForTest(name, TableSync, db, src, dest, prevCommitSeq); err != nil {
+		return nil, err
+	}
+	return ReloadJobForTest(name, db, factory)
+}
+
+// ReloadJobForTest recreates a Job from db the way JobManager.Recover + Job.Run does on restart.
+func ReloadJobForTest(name string, db storage.DB, factory *Factory) (*Job, error) {
+	jobInfo, err := db.GetJobInfo(name)
+	if err != nil {
+		return nil, err
+	}
+	job, err := NewJobFromJson(jobInfo, db, factory)
+	if err != nil {
+		return nil, err
+	}
+	job.ctx, job.cancel = context.WithCancel(context.Background())
+	if err := job.recoverJobProgress(); err != nil {
+		return nil, err
+	}
+	return job, nil
 }
 
 // NewDBSyncJobForTest is NewTableSyncJobForTest for a db sync job.
@@ -69,10 +96,23 @@ func (j *Job) HandleBinlogForTest(binlog *festruct.TBinlog) error {
 	return j.handleBinlogInternal(binlog)
 }
 
+// SyncOnceForTest executes one tick of the job sync state machine.
+func (j *Job) SyncOnceForTest() error {
+	return j.sync()
+}
+
 // SetFeatureSeperatedHandlesForTest sets the -feature_seperated_handles flag and returns a
 // function restoring the previous value.
 func SetFeatureSeperatedHandlesForTest(enable bool) func() {
 	prev := featureSeperatedHandles
 	featureSeperatedHandles = enable
 	return func() { featureSeperatedHandles = prev }
+}
+
+// SetFeaturePipelineCommitForTest sets the -feature_pipeline_commit flag and returns a
+// function restoring the previous value.
+func SetFeaturePipelineCommitForTest(enable bool) func() {
+	prev := featurePipelineCommit
+	featurePipelineCommit = enable
+	return func() { featurePipelineCommit = prev }
 }

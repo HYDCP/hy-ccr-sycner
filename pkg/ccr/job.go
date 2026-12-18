@@ -248,6 +248,11 @@ type Job struct {
 	currentRestoreName string `json:"-"`
 	syncPermitKey      string `json:"-"`
 
+	// Set when ResetSrcTableIdAndNewSnapshot failed to persist the new src table id;
+	// cleared once persistJob succeeds. Full sync must persist it before advancing to
+	// PersistRestoreInfo so a restart at that checkpoint cannot reload the old id.
+	srcTableIdPersistPending bool `json:"-"`
+
 	// Context for cancellation on deletion
 	ctx    context.Context    `json:"-"`
 	cancel context.CancelFunc `json:"-"`
@@ -1211,6 +1216,7 @@ func (j *Job) fullSyncWithPermit() error {
 			} else if _, ok := tableCommitSeqMap[j.Src.TableId]; !ok {
 				return xerror.Errorf(xerror.Normal, "table id %d, commit seq not found", j.Src.TableId)
 			}
+			j.tryPersistPendingSrcTableId()
 		} else {
 			// save the view ids in the table commit seq map, to build the view mapping latter.
 			for _, view := range backupJobInfo.NewBackupObjects.Views {
@@ -1490,6 +1496,15 @@ func (j *Job) fullSyncWithPermit() error {
 				j.progress.TableCommitSeqMap = tableCommitSeqMap // persist in CommitNext
 				j.progress.TableNameMapping = tableNameMapping
 			case TableSync:
+				if j.srcTableIdPersistPending {
+					if j.isDeleted.Load() {
+						log.Infof("job %s is deleted, skip persisting src table id %d", j.Name, j.Src.TableId)
+						return nil
+					}
+					if err := j.persistJob(); err != nil {
+						return xerror.Wrapf(err, xerror.Normal, "persist job %s with src table id %d before PersistRestoreInfo failed", j.Name, j.Src.TableId)
+					}
+				}
 				commitSeq = tableCommitSeqMap[j.Src.TableId]
 			}
 
@@ -1618,6 +1633,7 @@ func (j *Job) persistJob() error {
 		return err
 	}
 
+	j.srcTableIdPersistPending = false
 	return nil
 }
 
@@ -4184,21 +4200,34 @@ func (j *Job) NewSnapshot(commitSeq int64, fullSyncInfo string) error {
 // switches to the new id again. Persisting the job info first would instead resume the
 // incremental sync with the new table id, which skips the REPLACE_TABLE binlog (the source FE
 // records it only under the old table id) and never triggers the full sync.
+//
+// If the initial persistJob fails, srcTableIdPersistPending stays set so the full sync
+// retries persisting the new table id and refuses to advance to PersistRestoreInfo until it
+// is stored (restarting at PersistRestoreInfo would skip GetSnapshotInfo).
 func (j *Job) ResetSrcTableIdAndNewSnapshot(tableId int64, commitSeq int64, fullSyncInfo string) error {
 	j.Src.TableId = tableId
+	j.srcTableIdPersistPending = true
 	if err := j.NewSnapshot(commitSeq, fullSyncInfo); err != nil {
 		return err
 	}
 
+	j.tryPersistPendingSrcTableId()
+	return nil
+}
+
+func (j *Job) tryPersistPendingSrcTableId() {
+	if !j.srcTableIdPersistPending {
+		return
+	}
 	if j.isDeleted.Load() {
-		log.Infof("job %s is deleted, skip persisting src table id %d", j.Name, tableId)
-		return nil
+		log.Infof("job %s is deleted, skip persisting src table id %d", j.Name, j.Src.TableId)
+		return
 	}
 	if err := j.persistJob(); err != nil {
-		// Not fatal, see above: the full sync corrects the stored table id later.
-		log.Warnf("persist job %s with src table id %d failed: %+v", j.Name, tableId, err)
+		// Not fatal yet: full sync retries before advancing to PersistRestoreInfo, and a
+		// restart before that checkpoint reloads the old id and re-checks it in GetSnapshotInfo.
+		log.Warnf("persist job %s with src table id %d failed: %+v", j.Name, j.Src.TableId, err)
 	}
-	return nil
 }
 
 // New partial snapshot, with the source cluster table name and the partitions to sync.
