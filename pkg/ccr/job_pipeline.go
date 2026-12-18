@@ -65,6 +65,10 @@ type TxnContext struct {
 type TxnIngestResult struct {
 	// The ingesting txn context
 	Context *TxnContext
+	// The ingest outputs returned to the main goroutine to avoid racing with PersistInMemoryData
+	CommitInfos []*ttypes.TTabletCommitInfo
+	CcrSources  []*festruct.TCcrPartitionSource
+	SubTxnInfos []*festruct.TSubTxnInfo
 	// The ingesting error
 	Err error
 }
@@ -149,11 +153,22 @@ func (ctx *JobPipelineContext) getNextUpsertBinlog() *festruct.TBinlog {
 	return binlog
 }
 
+func applyTxnIngestResult(result TxnIngestResult) (*TxnContext, error) {
+	if result.Err == nil && result.Context != nil {
+		result.Context.CommitInfos = result.CommitInfos
+		result.Context.CcrSources = result.CcrSources
+		if result.Context.IsTxnInsert {
+			result.Context.SubTxnInfos = result.SubTxnInfos
+		}
+	}
+	return result.Context, result.Err
+}
+
 func (ctx *JobPipelineContext) takeNextCommitableTxn(wait bool) (*TxnContext, error) {
 	if !wait {
 		select {
 		case result := <-ctx.CommitCh:
-			return result.Context, result.Err
+			return applyTxnIngestResult(result)
 		default:
 			return nil, nil
 		}
@@ -163,7 +178,7 @@ func (ctx *JobPipelineContext) takeNextCommitableTxn(wait bool) (*TxnContext, er
 	defer timer.Stop()
 	select {
 	case result := <-ctx.CommitCh:
-		return result.Context, result.Err
+		return applyTxnIngestResult(result)
 	case <-timer.C:
 		return nil, nil
 	}
@@ -746,20 +761,23 @@ func (j *Job) launchIngestJob(ctx *TxnContext) error {
 	// Try ingesting the binlogs in async
 	commitCh := j.pipelineCtx.CommitCh
 	cancelCtx := j.pipelineCtx.Context
+	isTxnInsert := ctx.IsTxnInsert
 	go func() {
-		// ATTN: this function is called in a goroutine, so we need to be careful about the context.
+		// ATTN: this function is called in a goroutine, so do not mutate ctx fields that
+		// PersistInMemoryData may concurrently marshal on the main goroutine.
 		ingestJob.Ingest(cancelCtx)
 		err := ingestJob.Error()
+		res := TxnIngestResult{Context: ctx, Err: err}
 		if err == nil {
-			ctx.CommitInfos = ingestJob.GetTabletCommitInfos()
-			ctx.CcrSources = ingestJob.CcrPartitionSources()
-			if ctx.IsTxnInsert {
-				ctx.SubTxnInfos = ingestJob.GetSubTxnInfos()
+			res.CommitInfos = ingestJob.GetTabletCommitInfos()
+			res.CcrSources = ingestJob.CcrPartitionSources()
+			if isTxnInsert {
+				res.SubTxnInfos = ingestJob.GetSubTxnInfos()
 			}
 		}
 
 		ctx.Link.Done(func() {
-			commitCh <- TxnIngestResult{Context: ctx, Err: err}
+			commitCh <- res
 		})
 	}()
 	return nil

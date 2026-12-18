@@ -59,7 +59,13 @@ func buildGenericHandleMethod[T record.Record](handle JobHandle[T]) HandleFn {
 		}
 
 		tableId := value.GetTableId()
-		if job.IsBinlogCommitted(tableId, progress.CommitSeq) {
+		var committed bool
+		if binlog.GetType() == festruct.TBinlogType_DROP_TABLE {
+			committed = job.isDropTableBinlogCommitted(tableId, progress.CommitSeq)
+		} else {
+			committed = job.IsBinlogCommitted(tableId, progress.CommitSeq)
+		}
+		if committed {
 			// HACK: for alter job, should save the shadow indexes
 			if alterJob, ok := any(value).(*record.AlterJobV2); ok {
 				if !FeatureSkipRollupBinlogs && alterJob.Type == record.ALTER_JOB_ROLLUP {

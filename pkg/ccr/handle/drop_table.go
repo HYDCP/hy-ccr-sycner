@@ -68,5 +68,6 @@ func (h *DropTableHandle) Handle(j *ccr.Job, commitSeq int64, dropTable *record.
 	j.GetDestMeta().ClearTablesCache()
 	delete(j.GetJobProgress().TableNameMapping, dropTable.TableId)
 	delete(j.GetJobProgress().TableMapping, dropTable.TableId)
+	delete(j.GetJobProgress().TableCommitSeqMap, dropTable.TableId)
 	return nil
 }

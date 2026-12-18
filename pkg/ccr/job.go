@@ -516,17 +516,21 @@ func (j *Job) releasePermit() {
 	j.syncPermitKey = ""
 }
 
-func (j *Job) isTableDropped(tableId int64) (bool, error) {
+func (j *Job) checkTableDropped(tableId int64) (bool, int64, error) {
 	// Keep compatible with the old version, which doesn't have the table id in partial sync data.
 	if tableId == 0 {
-		return false, nil
+		return false, 0, nil
 	}
 
 	srcMeta, err := j.getSourceThriftMeta(tableId)
 	if err != nil {
-		return false, err
+		return false, 0, err
 	}
-	return srcMeta.IsTableDropped(tableId), nil
+	dropSeq := srcMeta.GetDroppedTableMap()[tableId]
+	if srcMeta.IsTableDropped(tableId) || dropSeq > 0 {
+		return true, dropSeq, nil
+	}
+	return false, 0, nil
 }
 
 func (j *Job) getSourceThriftMeta(tableId int64) (*ThriftMeta, error) {
@@ -571,33 +575,43 @@ func (j *Job) handlePartialSyncTableNotFound() error {
 	tableId := j.progress.PartialSyncData.TableId
 	table := j.progress.PartialSyncData.Table
 
-	if dropped, err := j.isTableDropped(tableId); err != nil {
+	if dropped, dropSeq, err := j.checkTableDropped(tableId); err != nil {
 		return err
 	} else if dropped && j.SyncType == TableSync {
 		return xerror.Errorf(xerror.Normal, "table sync but table %s has been dropped, table id %d",
 			table, tableId)
 	} else if dropped {
 		// skip this partial sync because table has been dropped
-		log.Warnf("skip this partial sync because table %s has been dropped, table id: %d", table, tableId)
+		log.Warnf("skip this partial sync because table %s has been dropped, table id: %d, drop seq: %d",
+			table, tableId, dropSeq)
 		nextCommitSeq := j.progress.CommitSeq
-		// Since we don't know the commit seq of the drop table binlog, we set it to the max value to
-		// skip all binlogs.
-		//
-		// FIXME: it will skip drop table binlog too.
 		if len(j.progress.TableCommitSeqMap) == 0 {
 			j.progress.TableCommitSeqMap = make(map[int64]int64)
 		}
-		j.progress.TableCommitSeqMap[tableId] = math.MaxInt64
+		if dropSeq > 0 {
+			// Skip binlogs strictly before DROP_TABLE so the DROP_TABLE binlog itself still runs
+			// and drops the target table along with its mapping.
+			skipUntil := dropSeq - 1
+			if existing, ok := j.progress.TableCommitSeqMap[tableId]; !ok || existing == math.MaxInt64 || existing < skipUntil {
+				j.progress.TableCommitSeqMap[tableId] = skipUntil
+			}
+		} else {
+			// Fallback for older FE without dropped_table_map: use MaxInt64 to skip non-drop
+			// binlogs; isDropTableBinlogCommitted still lets the DROP_TABLE binlog run and clean it up.
+			j.progress.TableCommitSeqMap[tableId] = math.MaxInt64
+		}
 		j.progress.NextWithPersist(nextCommitSeq, DBTablesIncrementalSync, Done, "")
 		return nil
 	} else if newTableName, err := j.srcMeta.GetTableNameById(tableId); err != nil {
 		return err
 	} else if j.SyncType == DBSync {
-		// The table might be renamed, so we need to update the table name.
-		log.Warnf("force new partial snapshot, since table %d has renamed from %s to %s", tableId, table, newTableName)
-		replace := true // replace the old data to avoid blocking reading
-		isView := false
-		return j.NewPartialSnapshot(tableId, newTableName, nil, replace, isView)
+		// Restoring under the new table name via partial sync would leave the old target table
+		// behind because the subsequent RENAME_TABLE binlog is skipped once TableCommitSeqMap
+		// advances past it. Fall back to a full sync instead.
+		info := fmt.Sprintf("force full sync, since table %d has renamed from %s to %s during partial sync",
+			tableId, table, newTableName)
+		log.Warnf("%s", info)
+		return j.NewSnapshot(j.progress.CommitSeq, info)
 	} else {
 		return xerror.Errorf(xerror.Normal, "table sync but table has renamed from %s to %s, table id %d",
 			table, newTableName, tableId)
@@ -1761,6 +1775,25 @@ func (j *Job) IsBinlogCommitted(tableId int64, binlogCommitSeq int64) bool {
 	return false
 }
 
+// isDropTableBinlogCommitted is like IsBinlogCommitted for DROP_TABLE binlogs, except that the
+// math.MaxInt64 sentinel written by handlePartialSyncTableNotFound (when an older FE does not
+// report the drop commit seq) must not swallow the DROP_TABLE binlog itself.
+func (j *Job) isDropTableBinlogCommitted(tableId int64, binlogCommitSeq int64) bool {
+	if _, ok := j.Extra.AppliedBinlogs[binlogCommitSeq]; ok {
+		return true
+	}
+
+	if j.progress.SyncState == DBTablesIncrementalSync {
+		tableCommitSeq, ok := j.progress.TableCommitSeqMap[tableId]
+		if ok && tableCommitSeq != math.MaxInt64 && binlogCommitSeq <= tableCommitSeq {
+			log.Infof("filter the already committed drop table binlog %d, table commit seq: %d, table: %d",
+				binlogCommitSeq, tableCommitSeq, tableId)
+			return true
+		}
+	}
+	return false
+}
+
 func (j *Job) getDbSyncTableRecords(upsert *record.Upsert) []*record.TableRecord {
 	commitSeq := upsert.CommitSeq
 	tableCommitSeqMap := j.progress.TableCommitSeqMap
@@ -2436,11 +2469,12 @@ func (j *Job) handleDropTable(binlog *festruct.TBinlog) error {
 				dropTable.TableId, binlog.GetCommitSeq())
 			// So that the sync state would convert to DBIncrementalSync,
 			// see handlePartialSyncTableNotFound for details.
+			delete(j.progress.TableCommitSeqMap, dropTable.TableId)
 			return nil
 		}
 	}
 
-	if j.IsBinlogCommitted(dropTable.TableId, binlog.GetCommitSeq()) {
+	if j.isDropTableBinlogCommitted(dropTable.TableId, binlog.GetCommitSeq()) {
 		// So that the sync state would convert to DBIncrementalSync,
 		// see handlePartialSyncTableNotFound for details.
 		return nil
@@ -2479,6 +2513,7 @@ func (j *Job) handleDropTable(binlog *festruct.TBinlog) error {
 	j.destMeta.ClearTablesCache()
 	delete(j.progress.TableNameMapping, dropTable.TableId)
 	delete(j.progress.TableMapping, dropTable.TableId)
+	delete(j.progress.TableCommitSeqMap, dropTable.TableId)
 	return nil
 }
 
