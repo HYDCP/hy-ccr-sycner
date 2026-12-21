@@ -211,13 +211,6 @@ func (j *Job) pipelineSync() error {
 			log.Tracef("pipeline sync: done")
 			j.initializePipelineContext()
 
-			// Trigger a partial snapshot
-			if j.Extra.PartialSnapshotParams != nil {
-				j.resetPipeline()
-				params := j.Extra.PartialSnapshotParams
-				return j.NewPartialSnapshot(params.TableId, params.TableName, params.Partitions, params.Replace, params.IsView)
-			}
-
 			// For compatible with the old version, we need to check the upsert binlog progress.
 			if !j.progress.IsDone() {
 				log.Infof("job progress is not done, need recover. state: %s, prevCommitSeq: %d, commitSeq: %d",
@@ -234,10 +227,19 @@ func (j *Job) pipelineSync() error {
 			}
 
 			// Sync again the not continuous partitions of a committed txn, the later txns are rolled back.
-			// After the skip the user required: a full sync covers the resync
+			// After the skip the user required: a full sync covers the resync.
+			// Before PartialSnapshotParams: a full-sync CcrResync covers a later txn's partial snapshot
+			// and waits for PrevTxnId to become visible first.
 			if j.progress.CcrResync != nil {
 				j.resetPipeline()
 				return j.startCcrResync()
+			}
+
+			// Trigger a partial snapshot
+			if j.Extra.PartialSnapshotParams != nil {
+				j.resetPipeline()
+				params := j.Extra.PartialSnapshotParams
+				return j.NewPartialSnapshot(params.TableId, params.TableName, params.Partitions, params.Replace, params.IsView)
 			}
 
 			// Step launch transaction if no binlogs or the next binlog is an upsert binlog.

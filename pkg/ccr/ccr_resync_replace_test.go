@@ -19,6 +19,7 @@ package ccr
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"testing"
 
 	"github.com/selectdb/ccr_syncer/pkg/ccr/base"
@@ -26,6 +27,7 @@ import (
 	"github.com/selectdb/ccr_syncer/pkg/rpc"
 	festruct "github.com/selectdb/ccr_syncer/pkg/rpc/kitex_gen/frontendservice"
 	tstatus "github.com/selectdb/ccr_syncer/pkg/rpc/kitex_gen/status"
+	"github.com/selectdb/ccr_syncer/pkg/xerror"
 )
 
 func makeReplaceTableBinlog(t *testing.T, commitSeq, originId int64, originName string,
@@ -402,6 +404,7 @@ func TestCcrResyncCaseInsensitiveTargetTableNames(t *testing.T) {
 		2001: "tbl_a",
 		2002: "tbl_b",
 	})
+	dest.caseInsensitive = true
 	f := newResyncFixture(t)
 	fe := &fakeE2EFeRpc{fakeReviewFeRpc: &fakeReviewFeRpc{fakeResyncFeRpc: f.fe, nextTxnId: 500}, dest: dest}
 	f.factory = NewFactory(
@@ -762,28 +765,39 @@ func TestCcrResyncManagedTableFallbackFullSyncCleansObsoleteDestTables(t *testin
 
 // Claude P2: When swap=true REPLACE_TABLE is rejected because independent v:9001 occupies
 // OriginTableName, retries/restarts must stay blocked while v:9001 exists; once v:9001 is
-// removed, clearing ReplaceTableConflict on retry avoids an infinite mismatch loop and lets the
-// job recover cleanly via DBFullSync.
+// removed, clearing ReplaceTableConflict on retry avoids an infinite mismatch loop, records
+// PendingDropDestTables before falling back to DBFullSync, and cleans up obsolete managed tables
+// once DBFullSync finishes (with CleanTables=false) while keeping unrelated independent tables.
 func TestCcrResyncReplaceSwapConflictResolvedDoesNotDeadlock(t *testing.T) {
 	oldIdempotent := featureIdempotentDDL
 	oldPipeline := featurePipelineCommit
+	oldClean := featureCleanTableAndPartitions
 	t.Cleanup(func() {
 		featureIdempotentDDL = oldIdempotent
 		featurePipelineCommit = oldPipeline
+		featureCleanTableAndPartitions = oldClean
 	})
 	featureIdempotentDDL = true
 	featurePipelineCommit = false
+	featureCleanTableAndPartitions = false
 
 	dest := newFakeDestCluster(map[int64]string{
 		2001: "t",
 		2002: "u",
 		9001: "v",
+		9009: "indep",
 	})
 	f := newResyncFixture(t)
+	// Source after 101: RENAME t->v, 102: REPLACE v(1001) WITH u(1002) swap=true, 103: DROP u(1001):
+	// only table 1002 ("v") remains on source.
+	f.srcMeta.tableNames[1002] = "v"
 	srcSpec := &fakeE2ESpecer{
 		isSrc: true,
 		onCreatePart: func(string, string, []string) error {
 			return base.ErrBackupTableNotFound
+		},
+		onGetAllTables: func() ([]string, error) {
+			return []string{"v"}, nil
 		},
 	}
 	destSpec := &fakeE2ESpecer{dest: dest}
@@ -808,6 +822,21 @@ func TestCcrResyncReplaceSwapConflictResolvedDoesNotDeadlock(t *testing.T) {
 			}
 			resp.Status = &tstatus.TStatus{StatusCode: tstatus.TStatusCode_OK}
 			resp.Binlogs = out
+			return resp, nil
+		},
+		onGetSnapshot: func(string) (*festruct.TGetSnapshotResult_, error) {
+			return makeSnapshotResp(t, 103, "v", 1002, map[string]int64{"p1": 4002}), nil
+		},
+		onRestore: func(req *rpc.RestoreSnapshotRequest) (*festruct.TRestoreSnapshotResult_, error) {
+			if req.CleanTables {
+				t.Fatalf("expected CleanTables=false")
+			}
+			// Simulate full restore creating v:10002 while leaving obsolete 2001:t, 2002:u and 9009:indep.
+			dest.mu.Lock()
+			dest.tables[10002] = "v"
+			dest.mu.Unlock()
+			resp := festruct.NewTRestoreSnapshotResult_()
+			resp.Status = &tstatus.TStatus{StatusCode: tstatus.TStatusCode_OK}
 			return resp, nil
 		},
 	}
@@ -859,7 +888,8 @@ func TestCcrResyncReplaceSwapConflictResolvedDoesNotDeadlock(t *testing.T) {
 		t.Fatalf("independent v:9001 modified: %v", got)
 	}
 
-	// Operator removes v:9001 -> must NOT deadlock forever; clears conflict and recovers via DBFullSync.
+	// Operator removes v:9001 -> must NOT deadlock forever; clears conflict, records
+	// PendingDropDestTables, and recovers via DBFullSync.
 	dest.dropByName("v")
 	for step := 0; step < 6 && j.progress.SyncState != DBFullSync; step++ {
 		_ = j.sync()
@@ -868,4 +898,852 @@ func TestCcrResyncReplaceSwapConflictResolvedDoesNotDeadlock(t *testing.T) {
 	if j.progress.ReplaceTableConflict != nil {
 		t.Fatalf("ReplaceTableConflict not cleared: %+v", j.progress.ReplaceTableConflict)
 	}
+	if len(j.progress.PendingDropDestTables) < 2 {
+		t.Fatalf("expected PendingDropDestTables for 2001:t and 2002:u before DBFullSync, got %+v", j.progress.PendingDropDestTables)
+	}
+
+	// Drive DBFullSync to completion (with restart) and verify obsolete 2001:t & 2002:u are dropped.
+	j = f.restart(j)
+	for step := 0; step < 10 && j.progress.SyncState == DBFullSync; step++ {
+		if err := j.sync(); err != nil {
+			t.Fatalf("fullSync step %d: %v", step, err)
+		}
+	}
+	expectState(t, "after DBFullSync completed", j.progress, DBTablesIncrementalSync, Done)
+	gotTables := dest.snapshotTables()
+	if len(gotTables) != 2 || gotTables[10002] != "v" || gotTables[9009] != "indep" {
+		t.Fatalf("final dest tables = %v, want {10002: v, 9009: indep} (obsolete 2001:t and 2002:u cleaned)", gotTables)
+	}
+	if len(j.progress.PendingDropDestTables) != 0 {
+		t.Fatalf("PendingDropDestTables not cleared: %+v", j.progress.PendingDropDestTables)
+	}
+}
+
+// Round 5 P1-1: New FE (with dropSeq=103) executes 101: RENAME t->v, 102: REPLACE v WITH u
+// (swap=true), 103: DROP u after t(1001) enters partial sync (and symmetric branch for u(1002)).
+//  1. When independent table occupies target name (v:9001 or w:9002), must persist
+//     ReplaceTableConflict and refuse across retries/restarts without destroying the independent
+//     table or entering DBFullSync.
+//  2. Once independent table is removed, partial sync restores via alias with renamed=true and
+//     oldDestTableId preserved, blocks if another independent table appears before PersistRestoreInfo,
+//     and once clear drops the old managed table (u:2002 or t:2001) leaving zero orphan tables.
+func TestCcrResyncSwapPartialSyncProtectsIndependentAndCleansOldTable(t *testing.T) {
+	oldIdempotent := featureIdempotentDDL
+	oldPipeline := featurePipelineCommit
+	t.Cleanup(func() {
+		featureIdempotentDDL = oldIdempotent
+		featurePipelineCommit = oldPipeline
+	})
+	featureIdempotentDDL = true
+	featurePipelineCommit = false
+
+	cases := []struct {
+		name               string
+		originSynced       bool // true: originTableSynced && SwapTable; false: newTableSynced && SwapTable
+		partialSrcId       int64
+		partialOldName     string
+		targetSrcId        int64
+		targetOldDestId    int64
+		targetOldDestName  string
+		droppedOldDestId   int64
+		droppedOldDestName string
+		renamedTargetName  string
+		conflictDestId     int64
+		binlog101          *festruct.TBinlog
+		binlog102          *festruct.TBinlog
+		binlog103          *festruct.TBinlog
+	}{
+		{
+			name:               "origin_synced_swap_true",
+			originSynced:       true,
+			partialSrcId:       1001,
+			partialOldName:     "t",
+			targetSrcId:        1002,
+			targetOldDestId:    2002,
+			targetOldDestName:  "u",
+			droppedOldDestId:   2001,
+			droppedOldDestName: "t",
+			renamedTargetName:  "v",
+			conflictDestId:     9001,
+			binlog101:          makeRenameTableBinlog(t, 101, 1001, "t", "v"),
+			binlog102:          makeReplaceTableBinlog(t, 102, 1001, "v", 1002, "u", true),
+			binlog103:          makeDropTableBinlog(t, 103, 1001, "u"),
+		},
+		{
+			name:               "new_synced_swap_true",
+			originSynced:       false,
+			partialSrcId:       1002,
+			partialOldName:     "u",
+			targetSrcId:        1001,
+			targetOldDestId:    2001,
+			targetOldDestName:  "t",
+			droppedOldDestId:   2002,
+			droppedOldDestName: "u",
+			renamedTargetName:  "w",
+			conflictDestId:     9002,
+			binlog101:          makeRenameTableBinlog(t, 101, 1002, "u", "w"),
+			binlog102:          makeReplaceTableBinlog(t, 102, 1001, "t", 1002, "w", true),
+			binlog103:          makeDropTableBinlog(t, 103, 1002, "t"),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dest := newFakeDestCluster(map[int64]string{
+				2001:              "t",
+				2002:              "u",
+				tc.conflictDestId: tc.renamedTargetName,
+			})
+			dest.nextTableId = 3001
+			f := newResyncFixture(t)
+			allBinlogs := []*festruct.TBinlog{tc.binlog101, tc.binlog102, tc.binlog103}
+
+			firstPartial := true
+			srcSpec := &fakeE2ESpecer{
+				isSrc: true,
+				onCreatePart: func(snapshotName, table string, partitions []string) error {
+					if firstPartial {
+						firstPartial = false
+						return base.ErrBackupTableNotFound
+					}
+					return nil
+				},
+			}
+			destSpec := &fakeE2ESpecer{dest: dest}
+			fe := &fakeE2EFeRpc{
+				fakeReviewFeRpc: &fakeReviewFeRpc{fakeResyncFeRpc: f.fe, nextTxnId: 500},
+				dest:            dest,
+				onGetBinlog: func(commitSeq int64) (*festruct.TGetBinlogResult_, error) {
+					var out []*festruct.TBinlog
+					for _, b := range allBinlogs {
+						if b.GetCommitSeq() > commitSeq {
+							out = append(out, b)
+						}
+					}
+					resp := festruct.NewTGetBinlogResult_()
+					if len(out) == 0 {
+						resp.Status = &tstatus.TStatus{StatusCode: tstatus.TStatusCode_BINLOG_TOO_NEW_COMMIT_SEQ}
+						return resp, nil
+					}
+					resp.Status = &tstatus.TStatus{StatusCode: tstatus.TStatusCode_OK}
+					resp.Binlogs = out
+					return resp, nil
+				},
+				onGetSnapshot: func(string) (*festruct.TGetSnapshotResult_, error) {
+					return makeSnapshotResp(t, 102, tc.renamedTargetName, tc.targetSrcId, map[string]int64{"p1": 4002}), nil
+				},
+				onRestore: func(req *rpc.RestoreSnapshotRequest) (*festruct.TRestoreSnapshotResult_, error) {
+					if len(req.TableRefs) != 1 || req.TableRefs[0].AliasName == nil {
+						t.Fatalf("expected alias TableRef for renamed swap partial sync, got %+v", req.TableRefs)
+					}
+					dest.createTable(*req.TableRefs[0].AliasName)
+					// Simulate a new independent table created concurrently during backup/restore,
+					// right before PersistRestoreInfo swaps the alias into place.
+					dest.mu.Lock()
+					dest.tables[9099] = tc.renamedTargetName
+					dest.mu.Unlock()
+					resp := festruct.NewTRestoreSnapshotResult_()
+					resp.Status = &tstatus.TStatus{StatusCode: tstatus.TStatusCode_OK}
+					return resp, nil
+				},
+			}
+			thrift := &fakeReviewThriftMetaFactory{
+				env:             f.env,
+				droppedTables:   map[int64]struct{}{tc.partialSrcId: {}},
+				droppedTableMap: map[int64]int64{tc.partialSrcId: 103},
+			}
+			f.factory = NewFactory(
+				&fakeE2ERpcFactory{fe: fe},
+				&fakeE2EMetaFactory{
+					src:  &fakeE2EMeta{fakeResyncMeta: f.srcMeta},
+					dest: &fakeE2EMeta{fakeResyncMeta: f.destMeta, dest: dest},
+				},
+				&fakeE2ESpecerFactory{src: srcSpec, dest: destSpec},
+				thrift,
+			)
+
+			j := f.newJob(DBSync, "", "", nil)
+			j.progress.TableMapping = map[int64]int64{1001: 2001, 1002: 2002}
+			j.progress.TableNameMapping = map[int64]string{1001: "t", 1002: "u"}
+			j.progress.Persist()
+
+			// 100: initial partial sync on dropped table sets TableCommitSeqMap[partialSrcId] = 102.
+			if err := j.NewPartialSnapshot(tc.partialSrcId, tc.partialOldName, []string{"p1"}, false, false); err != nil {
+				t.Fatalf("NewPartialSnapshot: %v", err)
+			}
+			if err := j.sync(); err != nil {
+				t.Fatalf("partialSync: %v", err)
+			}
+			expectState(t, "after dropped partialSync", j.progress, DBTablesIncrementalSync, Done)
+
+			// 101 skipped, 102 hits swap partial sync branch and MUST refuse independent table.
+			if err := j.sync(); err == nil {
+				t.Fatalf("expected 102 to refuse overwriting independent table %s:%d", tc.renamedTargetName, tc.conflictDestId)
+			}
+			if j.progress.ReplaceTableConflict == nil || j.progress.ReplaceTableConflict.CommitSeq != 102 {
+				t.Fatalf("expected persisted ReplaceTableConflict for 102, got %+v", j.progress.ReplaceTableConflict)
+			}
+			if j.progress.SyncState == DBPartialSync || j.progress.SyncState == DBFullSync {
+				t.Fatalf("unexpected state transition on conflict: %s", j.progress.SyncState)
+			}
+
+			// Retry + restart while independent table still exists must stay blocked (never DBFullSync).
+			for round := 0; round < 2; round++ {
+				j = f.restart(j)
+				if err := j.sync(); err != nil {
+					t.Fatalf("round %d rollback tick: %v", round, err)
+				}
+				if err := j.sync(); err == nil {
+					t.Fatalf("round %d expected replay to keep refusing independent table", round)
+				}
+				if j.progress.SyncState == DBFullSync || j.progress.SyncState == DBPartialSync {
+					t.Fatalf("round %d unexpectedly left incremental sync: %s", round, j.progress.SyncState)
+				}
+				if got := dest.snapshotTables(); got[tc.conflictDestId] != tc.renamedTargetName {
+					t.Fatalf("round %d independent table modified: %v", round, got)
+				}
+			}
+
+			// Operator removes independent table -> 102 starts renamed partial sync with old dest table metadata.
+			dest.dropByName(tc.renamedTargetName)
+			j = f.restart(j)
+			if err := j.sync(); err != nil {
+				t.Fatalf("rollback tick after conflict resolved: %v", err)
+			}
+			if err := j.sync(); err != nil {
+				t.Fatalf("replay tick after conflict resolved: %v", err)
+			}
+			expectState(t, "after conflict resolved", j.progress, DBPartialSync, BeginCreateSnapshot)
+			if !j.progress.PartialSyncData.Renamed ||
+				j.progress.PartialSyncData.OldDestTableId != tc.targetOldDestId ||
+				j.progress.PartialSyncData.OldDestTableName != tc.targetOldDestName {
+				t.Fatalf("expected Renamed=true and OldDestTable=%d:%s, got %+v",
+					tc.targetOldDestId, tc.targetOldDestName, j.progress.PartialSyncData)
+			}
+
+			// Advance partialSync until PersistRestoreInfo rejects the concurrent independent table 9099.
+			var persistErr error
+			for step := 0; step < 8 && persistErr == nil; step++ {
+				persistErr = j.sync()
+			}
+			if persistErr == nil {
+				t.Fatalf("expected PersistRestoreInfo to refuse newly created independent table %s:9099", tc.renamedTargetName)
+			}
+			expectState(t, "at PersistRestoreInfo conflict", j.progress, DBPartialSync, PersistRestoreInfo)
+			if got := dest.snapshotTables(); got[9099] != tc.renamedTargetName || got[tc.targetOldDestId] != tc.targetOldDestName {
+				t.Fatalf("tables modified on PersistRestoreInfo conflict: %v", got)
+			}
+
+			// Remove 9099 -> PersistRestoreInfo completes and drops old managed table (targetOldDestId).
+			dest.dropByName(tc.renamedTargetName)
+			if err := j.sync(); err != nil {
+				t.Fatalf("PersistRestoreInfo after clearing 9099: %v", err)
+			}
+			expectState(t, "after swap partialSync done", j.progress, DBTablesIncrementalSync, Done)
+			newMappedId := j.progress.TableMapping[tc.targetSrcId]
+			if newMappedId <= 0 || newMappedId == tc.targetOldDestId {
+				t.Fatalf("unexpected new dest id for %d: %d", tc.targetSrcId, newMappedId)
+			}
+			gotAfterPartial := dest.snapshotTables()
+			if _, stillExists := gotAfterPartial[tc.targetOldDestId]; stillExists {
+				t.Fatalf("old managed table %d:%s leaked after swap partial sync: %v",
+					tc.targetOldDestId, tc.targetOldDestName, gotAfterPartial)
+			}
+			if gotAfterPartial[newMappedId] != tc.renamedTargetName {
+				t.Fatalf("expected restored table %d:%s, got %v", newMappedId, tc.renamedTargetName, gotAfterPartial)
+			}
+
+			// Next tick executes 103: DROP -> drops droppedOldDestId and finishes DBIncrementalSync.
+			if err := j.sync(); err != nil {
+				t.Fatalf("tick for 103 DROP: %v", err)
+			}
+			if j.progress.SyncState != DBIncrementalSync || j.progress.PrevCommitSeq != 103 {
+				t.Fatalf("expected DBIncrementalSync at 103, got %s at %d", j.progress.SyncState, j.progress.PrevCommitSeq)
+			}
+			finalTables := dest.snapshotTables()
+			if len(finalTables) != 1 || finalTables[newMappedId] != tc.renamedTargetName {
+				t.Fatalf("final dest tables = %v, want only {%d: %s}", finalTables, newMappedId, tc.renamedTargetName)
+			}
+		})
+	}
+}
+
+// Round 5 P1-1 (managed-table collision): When originTableSynced && SwapTable targets a name
+// currently occupied by another managed table (e.g. t:2001, no rename before swap), it must
+// record PendingDropDestTables and fall back to DBFullSync instead of deadlocking or leaking u:2002.
+func TestCcrResyncSwapPartialSyncManagedCollisionFallsBackAndCleans(t *testing.T) {
+	oldClean := featureCleanTableAndPartitions
+	t.Cleanup(func() { featureCleanTableAndPartitions = oldClean })
+	featureCleanTableAndPartitions = false
+
+	dest := newFakeDestCluster(map[int64]string{
+		2001: "t",
+		2002: "u",
+		9001: "indep",
+	})
+	f := newResyncFixture(t)
+	// Source after 102: REPLACE t(1001) WITH u(1002) swap=true, 103: DROP u(1001): only 1002:"t" remains.
+	f.srcMeta.tableNames[1002] = "t"
+	srcSpec := &fakeE2ESpecer{
+		isSrc: true,
+		onCreatePart: func(string, string, []string) error {
+			return base.ErrBackupTableNotFound
+		},
+		onGetAllTables: func() ([]string, error) {
+			return []string{"t"}, nil
+		},
+	}
+	destSpec := &fakeE2ESpecer{dest: dest}
+	fe := &fakeE2EFeRpc{
+		fakeReviewFeRpc: &fakeReviewFeRpc{fakeResyncFeRpc: f.fe, nextTxnId: 500},
+		dest:            dest,
+		onGetSnapshot: func(string) (*festruct.TGetSnapshotResult_, error) {
+			return makeSnapshotResp(t, 103, "t", 1002, map[string]int64{"p1": 4002}), nil
+		},
+		onRestore: func(req *rpc.RestoreSnapshotRequest) (*festruct.TRestoreSnapshotResult_, error) {
+			dest.mu.Lock()
+			delete(dest.tables, 2001)
+			dest.tables[10002] = "t"
+			dest.mu.Unlock()
+			resp := festruct.NewTRestoreSnapshotResult_()
+			resp.Status = &tstatus.TStatus{StatusCode: tstatus.TStatusCode_OK}
+			return resp, nil
+		},
+	}
+	thrift := &fakeReviewThriftMetaFactory{
+		env:             f.env,
+		droppedTables:   map[int64]struct{}{1001: {}},
+		droppedTableMap: map[int64]int64{1001: 103},
+	}
+	f.factory = NewFactory(
+		&fakeE2ERpcFactory{fe: fe},
+		&fakeE2EMetaFactory{
+			src:  &fakeE2EMeta{fakeResyncMeta: f.srcMeta},
+			dest: &fakeE2EMeta{fakeResyncMeta: f.destMeta, dest: dest},
+		},
+		&fakeE2ESpecerFactory{src: srcSpec, dest: destSpec},
+		thrift,
+	)
+
+	j := f.newJob(DBSync, "", "", nil)
+	j.progress.TableMapping = map[int64]int64{1001: 2001, 1002: 2002}
+	j.progress.TableNameMapping = map[int64]string{1001: "t", 1002: "u"}
+	j.progress.Persist()
+
+	if err := j.NewPartialSnapshot(1001, "t", []string{"p1"}, false, false); err != nil {
+		t.Fatalf("NewPartialSnapshot: %v", err)
+	}
+	if err := j.sync(); err != nil {
+		t.Fatalf("partialSync: %v", err)
+	}
+
+	j.progress.CommitSeq = 102
+	if err := j.handleReplaceTable(makeReplaceTableBinlog(t, 102, 1001, "t", 1002, "u", true)); err != nil {
+		t.Fatalf("handleReplaceTable managed collision: %v", err)
+	}
+	expectState(t, "after swap managed collision", j.progress, DBFullSync, BeginCreateSnapshot)
+	if len(j.progress.PendingDropDestTables) < 2 {
+		t.Fatalf("expected PendingDropDestTables for 2001 and 2002, got %+v", j.progress.PendingDropDestTables)
+	}
+
+	for step := 0; step < 10 && j.progress.SyncState == DBFullSync; step++ {
+		if err := j.sync(); err != nil {
+			t.Fatalf("fullSync step %d: %v", step, err)
+		}
+	}
+	expectState(t, "after fullSync finished", j.progress, DBTablesIncrementalSync, Done)
+	gotTables := dest.snapshotTables()
+	if len(gotTables) != 2 || gotTables[10002] != "t" || gotTables[9001] != "indep" {
+		t.Fatalf("final dest tables = %v, want {10002: t, 9001: indep}", gotTables)
+	}
+}
+
+// Round 5 P1-2: If REPLACE_TABLE fails transiently or crashes after StartHandle(commitSeq) and
+// BEFORE recordReplaceTableConflict persists, automatic Rollback + retry (and restart) enters
+// IsReplaceTableBinlogCommitted with ReplaceTableConflict == nil. It must still detect unmanaged
+// independent table v:9001 live, persist ReplaceTableConflict, and refuse DBFullSync.
+func TestCcrResyncReplaceTransientFailureBeforeConflictPersistProtectsIndependentTable(t *testing.T) {
+	oldIdempotent := featureIdempotentDDL
+	oldPipeline := featurePipelineCommit
+	t.Cleanup(func() {
+		featureIdempotentDDL = oldIdempotent
+		featurePipelineCommit = oldPipeline
+	})
+	featureIdempotentDDL = true
+	featurePipelineCommit = false
+
+	for _, swap := range []bool{false, true} {
+		for _, withRestart := range []bool{false, true} {
+			name := fmt.Sprintf("swap=%t/restart=%t", swap, withRestart)
+			t.Run(name, func(t *testing.T) {
+				dest := newFakeDestCluster(map[int64]string{
+					2001: "t",
+					2002: "u",
+					9001: "v",
+				})
+				f := newResyncFixture(t)
+				binlog102 := makeReplaceTableBinlog(t, 102, 1001, "v", 1002, "u", swap)
+				fe := &fakeE2EFeRpc{
+					fakeReviewFeRpc: &fakeReviewFeRpc{fakeResyncFeRpc: f.fe, nextTxnId: 500},
+					dest:            dest,
+					onGetBinlog: func(commitSeq int64) (*festruct.TGetBinlogResult_, error) {
+						resp := festruct.NewTGetBinlogResult_()
+						if commitSeq < 102 {
+							resp.Status = &tstatus.TStatus{StatusCode: tstatus.TStatusCode_OK}
+							resp.Binlogs = []*festruct.TBinlog{binlog102}
+							return resp, nil
+						}
+						resp.Status = &tstatus.TStatus{StatusCode: tstatus.TStatusCode_BINLOG_TOO_NEW_COMMIT_SEQ}
+						return resp, nil
+					},
+				}
+				destMeta := &fakeE2EMeta{fakeResyncMeta: f.destMeta, dest: dest}
+				f.factory = NewFactory(
+					&fakeE2ERpcFactory{fe: fe},
+					&fakeE2EMetaFactory{
+						src:  &fakeE2EMeta{fakeResyncMeta: f.srcMeta},
+						dest: destMeta,
+					},
+					&fakeE2ESpecerFactory{src: &fakeE2ESpecer{isSrc: true}, dest: &fakeE2ESpecer{dest: dest}},
+					&fakeReviewThriftMetaFactory{env: f.env},
+				)
+
+				j := f.newJob(DBSync, "", "", nil)
+				j.progress.SyncState = DBTablesIncrementalSync
+				j.progress.SubSyncState = Done
+				j.progress.CommitSeq = 101
+				j.progress.PrevCommitSeq = 101
+				j.progress.TableMapping = map[int64]int64{1001: 2001, 1002: 2002}
+				j.progress.TableNameMapping = map[int64]string{1001: "t", 1002: "u"}
+				j.progress.TableCommitSeqMap = map[int64]int64{1001: 101}
+				j.progress.Persist()
+
+				// Inject transient GetTableNameById error on Attempt 1 so PrepareDestReplaceTables
+				// fails BEFORE recordReplaceTableConflict can persist.
+				destMeta.mu.Lock()
+				destMeta.tableNameErr = xerror.Errorf(xerror.Normal, "transient fe error")
+				destMeta.mu.Unlock()
+
+				if err := j.sync(); err == nil {
+					t.Fatalf("expected Attempt 1 to fail with transient error")
+				}
+				if j.progress.ReplaceTableConflict != nil {
+					t.Fatalf("expected ReplaceTableConflict == nil after transient failure, got %+v", j.progress.ReplaceTableConflict)
+				}
+
+				// Clear transient error, rollback (optionally restart), and replay 102.
+				destMeta.mu.Lock()
+				destMeta.tableNameErr = nil
+				destMeta.mu.Unlock()
+				if withRestart {
+					j = f.restart(j)
+				}
+				if err := j.sync(); err != nil {
+					t.Fatalf("rollback tick: %v", err)
+				}
+				if j.progress.UnknownCommitSeq != 102 {
+					t.Fatalf("UnknownCommitSeq = %d, want 102", j.progress.UnknownCommitSeq)
+				}
+				if withRestart {
+					j = f.restart(j)
+				}
+				if err := j.sync(); err == nil {
+					t.Fatalf("expected replay to detect unmanaged v:9001 live and refuse DBFullSync")
+				}
+				if j.progress.SyncState == DBFullSync || fe.restoreCalls != 0 {
+					t.Fatalf("unexpectedly triggered DBFullSync (state=%s, restoreCalls=%d)", j.progress.SyncState, fe.restoreCalls)
+				}
+				if j.progress.ReplaceTableConflict == nil || j.progress.ReplaceTableConflict.CommitSeq != 102 {
+					t.Fatalf("expected live check to persist ReplaceTableConflict for 102, got %+v", j.progress.ReplaceTableConflict)
+				}
+				if got := dest.snapshotTables(); len(got) != 3 || got[9001] != "v" {
+					t.Fatalf("dest tables modified unexpectedly: %v", got)
+				}
+			})
+		}
+	}
+}
+
+// Round 5 P1-3: Case-sensitive target (lower_case_table_names=0, Doris default):
+//  1. Skipped RENAME t->T + non-swap REPLACE T WITH u must NOT short-circuit via EqualFold;
+//     it must rename t->T and replace T with u so target ends with uppercase T matching mapping.
+//  2. If independent T:9001 exists, must refuse to overwrite T:9001 across retries.
+//  3. Unrelated differently-cased V:9001 must NOT block v; and when both v:9002 and V:9001 exist,
+//     dropping v:9002 resolves the conflict without being blocked by V:9001.
+//  4. Case-insensitive target (lower_case_table_names=1) still detects V:9001 as conflicting with v.
+func TestCcrResyncReplaceCaseSensitiveAndInsensitiveSemantics(t *testing.T) {
+	oldIdempotent := featureIdempotentDDL
+	oldPipeline := featurePipelineCommit
+	t.Cleanup(func() {
+		featureIdempotentDDL = oldIdempotent
+		featurePipelineCommit = oldPipeline
+	})
+	featureIdempotentDDL = true
+	featurePipelineCommit = false
+
+	t.Run("case_sensitive_rename_t_to_T_replaces_T", func(t *testing.T) {
+		dest := newFakeDestCluster(map[int64]string{
+			2001: "t",
+			2002: "u",
+		})
+		f := newResyncFixture(t)
+		fe := &fakeE2EFeRpc{fakeReviewFeRpc: &fakeReviewFeRpc{fakeResyncFeRpc: f.fe, nextTxnId: 500}, dest: dest}
+		f.factory = NewFactory(
+			&fakeE2ERpcFactory{fe: fe},
+			&fakeE2EMetaFactory{
+				src:  &fakeE2EMeta{fakeResyncMeta: f.srcMeta},
+				dest: &fakeE2EMeta{fakeResyncMeta: f.destMeta, dest: dest},
+			},
+			&fakeE2ESpecerFactory{src: &fakeE2ESpecer{isSrc: true}, dest: &fakeE2ESpecer{dest: dest}},
+			&fakeReviewThriftMetaFactory{env: f.env},
+		)
+
+		j := f.newJob(DBSync, "", "", nil)
+		j.progress.TableMapping = map[int64]int64{1001: 2001, 1002: 2002}
+		j.progress.TableNameMapping = map[int64]string{1001: "t", 1002: "u"}
+		j.progress.CommitSeq = 102
+		j.progress.Persist()
+
+		if err := j.handleReplaceTable(makeReplaceTableBinlog(t, 102, 1001, "T", 1002, "u", false)); err != nil {
+			t.Fatalf("handleReplaceTable t->T: %v", err)
+		}
+		got := dest.snapshotTables()
+		if len(got) != 1 || got[2002] != "T" {
+			t.Fatalf("dest tables = %v, want {2002: T} (case-sensitive align required)", got)
+		}
+		if j.progress.TableNameMapping[1002] != "T" {
+			t.Fatalf("TableNameMapping[1002] = %q, want T", j.progress.TableNameMapping[1002])
+		}
+	})
+
+	t.Run("case_sensitive_rename_t_to_T_protects_independent_T", func(t *testing.T) {
+		dest := newFakeDestCluster(map[int64]string{
+			2001: "t",
+			2002: "u",
+			9001: "T",
+		})
+		f := newResyncFixture(t)
+		fe := &fakeE2EFeRpc{fakeReviewFeRpc: &fakeReviewFeRpc{fakeResyncFeRpc: f.fe, nextTxnId: 500}, dest: dest}
+		f.factory = NewFactory(
+			&fakeE2ERpcFactory{fe: fe},
+			&fakeE2EMetaFactory{
+				src:  &fakeE2EMeta{fakeResyncMeta: f.srcMeta},
+				dest: &fakeE2EMeta{fakeResyncMeta: f.destMeta, dest: dest},
+			},
+			&fakeE2ESpecerFactory{src: &fakeE2ESpecer{isSrc: true}, dest: &fakeE2ESpecer{dest: dest}},
+			&fakeReviewThriftMetaFactory{env: f.env},
+		)
+
+		j := f.newJob(DBSync, "", "", nil)
+		j.progress.TableMapping = map[int64]int64{1001: 2001, 1002: 2002}
+		j.progress.TableNameMapping = map[int64]string{1001: "t", 1002: "u"}
+		j.progress.CommitSeq = 102
+		j.progress.Persist()
+
+		binlog := makeReplaceTableBinlog(t, 102, 1001, "T", 1002, "u", false)
+		if err := j.handleReplaceTable(binlog); err == nil {
+			t.Fatalf("expected error protecting independent T:9001 on case-sensitive cluster")
+		}
+		if j.progress.ReplaceTableConflict == nil || j.progress.ReplaceTableConflict.TargetTableName != "T" {
+			t.Fatalf("expected ReplaceTableConflict for T, got %+v", j.progress.ReplaceTableConflict)
+		}
+		if got := dest.snapshotTables(); got[2001] != "t" || got[2002] != "u" || got[9001] != "T" {
+			t.Fatalf("dest tables modified unexpectedly: %v", got)
+		}
+	})
+
+	t.Run("case_sensitive_unrelated_V_does_not_block_v_and_dropping_v_resolves", func(t *testing.T) {
+		dest := newFakeDestCluster(map[int64]string{
+			2001: "t",
+			2002: "u",
+			9001: "V",
+			9002: "v",
+		})
+		f := newResyncFixture(t)
+		binlog102 := makeReplaceTableBinlog(t, 102, 1001, "v", 1002, "u", false)
+		fe := &fakeE2EFeRpc{
+			fakeReviewFeRpc: &fakeReviewFeRpc{fakeResyncFeRpc: f.fe, nextTxnId: 500},
+			dest:            dest,
+			onGetBinlog: func(commitSeq int64) (*festruct.TGetBinlogResult_, error) {
+				resp := festruct.NewTGetBinlogResult_()
+				if commitSeq < 102 {
+					resp.Status = &tstatus.TStatus{StatusCode: tstatus.TStatusCode_OK}
+					resp.Binlogs = []*festruct.TBinlog{binlog102}
+					return resp, nil
+				}
+				resp.Status = &tstatus.TStatus{StatusCode: tstatus.TStatusCode_BINLOG_TOO_NEW_COMMIT_SEQ}
+				return resp, nil
+			},
+		}
+		f.factory = NewFactory(
+			&fakeE2ERpcFactory{fe: fe},
+			&fakeE2EMetaFactory{
+				src:  &fakeE2EMeta{fakeResyncMeta: f.srcMeta},
+				dest: &fakeE2EMeta{fakeResyncMeta: f.destMeta, dest: dest},
+			},
+			&fakeE2ESpecerFactory{src: &fakeE2ESpecer{isSrc: true}, dest: &fakeE2ESpecer{dest: dest}},
+			&fakeReviewThriftMetaFactory{env: f.env},
+		)
+
+		j := f.newJob(DBSync, "", "", nil)
+		j.progress.SyncState = DBIncrementalSync
+		j.progress.SubSyncState = Done
+		j.progress.CommitSeq = 101
+		j.progress.PrevCommitSeq = 101
+		j.progress.TableMapping = map[int64]int64{1001: 2001, 1002: 2002}
+		j.progress.TableNameMapping = map[int64]string{1001: "t", 1002: "u"}
+		j.progress.Persist()
+
+		// Blocked on exact match v:9002.
+		if err := j.sync(); err == nil {
+			t.Fatalf("expected block on v:9002")
+		}
+		if j.progress.ReplaceTableConflict == nil || j.progress.ReplaceTableConflict.ConflictDestId != 9002 {
+			t.Fatalf("expected ConflictDestId=9002, got %+v", j.progress.ReplaceTableConflict)
+		}
+
+		// Drop v:9002 while keeping unrelated V:9001: conflict must resolve cleanly.
+		dest.dropByName("v")
+		for step := 0; step < 3 && j.progress.PrevCommitSeq < 102; step++ {
+			if err := j.sync(); err != nil {
+				t.Fatalf("recovery step %d failed despite only V:9001 remaining: %v", step, err)
+			}
+		}
+		if j.progress.PrevCommitSeq != 102 {
+			t.Fatalf("PrevCommitSeq = %d, want 102", j.progress.PrevCommitSeq)
+		}
+		got := dest.snapshotTables()
+		if len(got) != 2 || got[2002] != "v" || got[9001] != "V" {
+			t.Fatalf("final dest tables = %v, want {2002: v, 9001: V}", got)
+		}
+	})
+
+	t.Run("case_insensitive_V_still_blocks_v", func(t *testing.T) {
+		dest := newFakeDestCluster(map[int64]string{
+			2001: "t",
+			2002: "u",
+			9001: "V",
+		})
+		dest.caseInsensitive = true
+		f := newResyncFixture(t)
+		fe := &fakeE2EFeRpc{fakeReviewFeRpc: &fakeReviewFeRpc{fakeResyncFeRpc: f.fe, nextTxnId: 500}, dest: dest}
+		f.factory = NewFactory(
+			&fakeE2ERpcFactory{fe: fe},
+			&fakeE2EMetaFactory{
+				src:  &fakeE2EMeta{fakeResyncMeta: f.srcMeta},
+				dest: &fakeE2EMeta{fakeResyncMeta: f.destMeta, dest: dest},
+			},
+			&fakeE2ESpecerFactory{src: &fakeE2ESpecer{isSrc: true}, dest: &fakeE2ESpecer{dest: dest}},
+			&fakeReviewThriftMetaFactory{env: f.env},
+		)
+
+		j := f.newJob(DBSync, "", "", nil)
+		j.progress.TableMapping = map[int64]int64{1001: 2001, 1002: 2002}
+		j.progress.TableNameMapping = map[int64]string{1001: "t", 1002: "u"}
+		j.progress.CommitSeq = 102
+		j.progress.Persist()
+
+		if err := j.handleReplaceTable(makeReplaceTableBinlog(t, 102, 1001, "v", 1002, "u", false)); err == nil {
+			t.Fatalf("expected case-insensitive target to block v when V:9001 exists")
+		}
+		if j.progress.ReplaceTableConflict == nil || j.progress.ReplaceTableConflict.ConflictDestId != 9001 {
+			t.Fatalf("expected ConflictDestId=9001 on case-insensitive target, got %+v", j.progress.ReplaceTableConflict)
+		}
+	})
+}
+
+// Round 5 P2-1: When newTableSynced && !SwapTable filters REPLACE v(1001) WITH u(1002) swap=false
+// (after u(1002) was partially synced as v:2003), it must drop verified old target table t:2001
+// and clean 1001 from TableMapping / TableNameMapping / TableCommitSeqMap instead of leaving a
+// zombie table and mapping behind.
+func TestCcrResyncReplaceFilteredNewTableSyncedCleansReplacedOriginTable(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		originTableSeq int64
+		hasOriginSeq   bool
+	}{
+		{name: "origin_seq_before_replace", originTableSeq: 101, hasOriginSeq: true},
+		{name: "origin_seq_max_int64", originTableSeq: math.MaxInt64, hasOriginSeq: true},
+		{name: "origin_seq_absent", hasOriginSeq: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dest := newFakeDestCluster(map[int64]string{
+				2001: "t",
+				2003: "v",
+				9001: "indep",
+			})
+			f := newResyncFixture(t)
+			fe := &fakeE2EFeRpc{fakeReviewFeRpc: &fakeReviewFeRpc{fakeResyncFeRpc: f.fe, nextTxnId: 500}, dest: dest}
+			f.factory = NewFactory(
+				&fakeE2ERpcFactory{fe: fe},
+				&fakeE2EMetaFactory{
+					src:  &fakeE2EMeta{fakeResyncMeta: f.srcMeta},
+					dest: &fakeE2EMeta{fakeResyncMeta: f.destMeta, dest: dest},
+				},
+				&fakeE2ESpecerFactory{src: &fakeE2ESpecer{isSrc: true}, dest: &fakeE2ESpecer{dest: dest}},
+				&fakeReviewThriftMetaFactory{env: f.env},
+			)
+
+			j := f.newJob(DBSync, "", "", nil)
+			j.progress.SyncState = DBTablesIncrementalSync
+			j.progress.SubSyncState = Done
+			j.progress.TableMapping = map[int64]int64{1001: 2001, 1002: 2003}
+			j.progress.TableNameMapping = map[int64]string{1001: "t", 1002: "v"}
+			j.progress.TableCommitSeqMap = map[int64]int64{1002: 102}
+			if tc.hasOriginSeq {
+				j.progress.TableCommitSeqMap[1001] = tc.originTableSeq
+			}
+			j.progress.CommitSeq = 102
+			j.progress.Persist()
+
+			if err := j.handleReplaceTable(makeReplaceTableBinlog(t, 102, 1001, "v", 1002, "u", false)); err != nil {
+				t.Fatalf("handleReplaceTable: %v", err)
+			}
+			j.afterHandleBinlog(102)
+
+			got := dest.snapshotTables()
+			if len(got) != 2 || got[2003] != "v" || got[9001] != "indep" {
+				t.Fatalf("dest tables = %v, want {2003: v, 9001: indep} (old t:2001 dropped)", got)
+			}
+			if _, ok := j.progress.TableMapping[1001]; ok {
+				t.Fatalf("TableMapping still contains 1001: %v", j.progress.TableMapping)
+			}
+			if _, ok := j.progress.TableNameMapping[1001]; ok {
+				t.Fatalf("TableNameMapping still contains 1001: %v", j.progress.TableNameMapping)
+			}
+			if _, ok := j.progress.TableCommitSeqMap[1001]; ok {
+				t.Fatalf("TableCommitSeqMap still contains 1001: %v", j.progress.TableCommitSeqMap)
+			}
+			if j.progress.SyncState != DBIncrementalSync {
+				t.Fatalf("SyncState = %s, want DBIncrementalSync", j.progress.SyncState)
+			}
+		})
+	}
+
+	t.Run("unexpected_origin_name_refuses_drop_and_preserves_mapping", func(t *testing.T) {
+		dest := newFakeDestCluster(map[int64]string{
+			2001: "unexpected_name",
+			2003: "v",
+		})
+		f := newResyncFixture(t)
+		fe := &fakeE2EFeRpc{fakeReviewFeRpc: &fakeReviewFeRpc{fakeResyncFeRpc: f.fe, nextTxnId: 500}, dest: dest}
+		f.factory = NewFactory(
+			&fakeE2ERpcFactory{fe: fe},
+			&fakeE2EMetaFactory{
+				src:  &fakeE2EMeta{fakeResyncMeta: f.srcMeta},
+				dest: &fakeE2EMeta{fakeResyncMeta: f.destMeta, dest: dest},
+			},
+			&fakeE2ESpecerFactory{src: &fakeE2ESpecer{isSrc: true}, dest: &fakeE2ESpecer{dest: dest}},
+			&fakeReviewThriftMetaFactory{env: f.env},
+		)
+
+		j := f.newJob(DBSync, "", "", nil)
+		j.progress.SyncState = DBTablesIncrementalSync
+		j.progress.SubSyncState = Done
+		j.progress.TableMapping = map[int64]int64{1001: 2001, 1002: 2003}
+		j.progress.TableNameMapping = map[int64]string{1001: "t", 1002: "v"}
+		j.progress.TableCommitSeqMap = map[int64]int64{1002: 102}
+		j.progress.CommitSeq = 102
+		j.progress.Persist()
+
+		if err := j.handleReplaceTable(makeReplaceTableBinlog(t, 102, 1001, "v", 1002, "u", false)); err == nil {
+			t.Fatalf("expected error when replaced origin table has unexpected name")
+		}
+		if got := dest.snapshotTables(); got[2001] != "unexpected_name" || got[2003] != "v" {
+			t.Fatalf("dest tables modified on error: %v", got)
+		}
+		if j.progress.TableMapping[1001] != 2001 {
+			t.Fatalf("TableMapping[1001] lost on error: %v", j.progress.TableMapping)
+		}
+	})
+}
+
+// Round 5 P2-2: In pipelineSync Done state, !IsDone(), maySkipBinlog(), and CcrResync must all
+// take precedence over PartialSnapshotParams so a full-sync CcrResync covers a later txn's
+// PartialSnapshotParams and user skips / recovery are never bypassed.
+func TestPipelineSyncDoneCheckOrderPrioritizesRecoverySkipAndCcrResync(t *testing.T) {
+	oldPipeline := featurePipelineCommit
+	t.Cleanup(func() { featurePipelineCommit = oldPipeline })
+	featurePipelineCommit = true
+
+	t.Run("ccr_resync_before_partial_snapshot_params", func(t *testing.T) {
+		f := newResyncFixture(t)
+		j := f.newJob(DBSync, "", "", &ccrResync{FullSyncInfo: "two tables not continuous"})
+		j.Extra.PartialSnapshotParams = &PartialSnapshotParams{
+			TableId:   1001,
+			TableName: "t",
+			Replace:   true,
+		}
+		if err := j.sync(); err != nil {
+			t.Fatalf("sync: %v", err)
+		}
+		expectState(t, "CcrResync full sync wins over PartialSnapshotParams", j.progress, DBFullSync, BeginCreateSnapshot)
+		if j.Extra.PartialSnapshotParams != nil {
+			t.Fatalf("PartialSnapshotParams not cleared by full-sync CcrResync: %+v", j.Extra.PartialSnapshotParams)
+		}
+		if j.progress.CcrResync != nil {
+			t.Fatalf("CcrResync not cleared: %+v", j.progress.CcrResync)
+		}
+	})
+
+	t.Run("user_skip_before_partial_snapshot_params", func(t *testing.T) {
+		f := newResyncFixture(t)
+		j := f.newJob(DBSync, "", "", nil)
+		j.Extra.SkipBinlog = true
+		j.Extra.SkipBy = SkipByFullSync
+		j.Extra.PartialSnapshotParams = &PartialSnapshotParams{
+			TableId:   1001,
+			TableName: "t",
+			Replace:   true,
+		}
+		if err := j.sync(); err != nil {
+			t.Fatalf("sync: %v", err)
+		}
+		expectState(t, "user SkipByFullSync wins over PartialSnapshotParams", j.progress, DBFullSync, BeginCreateSnapshot)
+	})
+
+	t.Run("not_done_recovery_before_partial_snapshot_params", func(t *testing.T) {
+		f := newResyncFixture(t)
+		j := f.newJob(DBSync, "", "", nil)
+		j.progress.PrevCommitSeq = 100
+		j.progress.CommitSeq = 101 // !IsDone()
+		j.progress.Persist()
+		j.Extra.PartialSnapshotParams = &PartialSnapshotParams{
+			TableId:   1001,
+			TableName: "t",
+			Replace:   true,
+		}
+		if err := j.sync(); err != nil {
+			t.Fatalf("sync: %v", err)
+		}
+		// recoverIncrementalSync rolls back 101 -> 100 and sets UnknownCommitSeq=101,
+		// instead of jumping straight to DBPartialSync with an unrecovered CommitSeq=101.
+		expectState(t, "recovery wins over PartialSnapshotParams", j.progress, DBIncrementalSync, Done)
+		if j.progress.CommitSeq != 100 || j.progress.UnknownCommitSeq != 101 {
+			t.Fatalf("expected rollback to CommitSeq=100 UnknownCommitSeq=101, got CommitSeq=%d UnknownCommitSeq=%d",
+				j.progress.CommitSeq, j.progress.UnknownCommitSeq)
+		}
+	})
+}
+
+// Round 5 P2-3: If newPartialSnapshotWithMeta returns an error inside startCcrResyncInternal,
+// j.progress.CcrResync must be restored in memory so it stays consistent with SQLite and is
+// retried on the next tick.
+func TestStartCcrResyncRestoresInMemoryResyncOnNewPartialSnapshotError(t *testing.T) {
+	f := newResyncFixture(t)
+	// TableSync where Src.Table == Dest.Table ("t1"), so IsTableSyncWithAlias() == false,
+	// while destMeta returns a mismatched name "t2" -> newPartialSnapshotWithMeta rejects it.
+	f.destMeta.tableNames[2001] = "t2"
+	resync := partialResync(3001)
+	j := f.newJob(TableSync, "t1", "t1", resync)
+
+	if err := j.startCcrResync(); err == nil {
+		t.Fatalf("expected startCcrResync to fail when newPartialSnapshotWithMeta rejects mismatched table name")
+	}
+	if j.progress.CcrResync == nil {
+		t.Fatalf("j.progress.CcrResync was cleared in memory despite newPartialSnapshotWithMeta error")
+	}
+	expectResync(t, "in-memory CcrResync restored", j.progress.CcrResync, resync)
+	stored, _ := f.stored()
+	expectResync(t, "persisted CcrResync intact", stored.CcrResync, resync)
 }

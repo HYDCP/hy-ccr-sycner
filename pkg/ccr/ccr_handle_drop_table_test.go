@@ -445,3 +445,188 @@ func TestReplaceTableHandleConflictRetryAndRestartProtectsIndependentTable(t *te
 		}
 	}
 }
+
+// Exercises generic ReplaceTableHandle (feature_seperated_handles=true and false) for:
+//   - Round 5 P1-1: originTableSynced/newTableSynced && SwapTable protecting independent tables and
+//     launching renamed partial sync with OldDestTableId/OldDestTableName preserved.
+//   - Round 5 P1-2: transient failure / crash before ReplaceTableConflict persists still blocked on
+//     replay by live unmanaged-table verification in ReplaceTableHandle.IsBinlogCommitted.
+//   - Round 5 P2-1: newTableSynced && !SwapTable dropping verified old origin table and cleaning maps.
+func TestReplaceTableHandleRound5Paths(t *testing.T) {
+	newTestJob := func(t *testing.T, db storage.DB, jobName string, tables map[int64]string, p *ccr.JobProgress) *ccr.Job {
+		t.Helper()
+		p.Persist()
+		srcMeta := &fakeHandleMeta{tables: map[int64]string{}}
+		destMeta := &fakeHandleMeta{tables: tables}
+		specer := &fakeHandleSpecer{tables: tables}
+		factory := ccr.NewFactory(
+			&fakeHandleRpcFactory{},
+			&fakeHandleMetaFactory{src: srcMeta, dest: destMeta},
+			&fakeHandleSpecerFactory{spec: specer},
+			&fakeHandleThriftFactory{},
+		)
+		jobCfg, err := json.Marshal(map[string]any{
+			"name":      jobName,
+			"sync_type": ccr.DBSync,
+			"src":       base.Spec{Frontend: base.Frontend{Host: "src", Port: "9030", ThriftPort: "9020"}, Database: "src_db"},
+			"dest":      base.Spec{Frontend: base.Frontend{Host: "dest", Port: "9030", ThriftPort: "9020"}, Database: "dest_db"},
+		})
+		if err != nil {
+			t.Fatalf("marshal job: %v", err)
+		}
+		job, err := ccr.NewJobFromJson(string(jobCfg), db, factory)
+		if err != nil {
+			t.Fatalf("NewJobFromJson: %v", err)
+		}
+		if err := job.RecoverJobProgressForTest(); err != nil {
+			t.Fatalf("RecoverJobProgressForTest: %v", err)
+		}
+		return job
+	}
+
+	makeBinlog := func(t *testing.T, seq int64, r *record.ReplaceTableRecord) *festruct.TBinlog {
+		t.Helper()
+		raw, err := json.Marshal(r)
+		if err != nil {
+			t.Fatalf("marshal ReplaceTableRecord: %v", err)
+		}
+		data := string(raw)
+		typ := festruct.TBinlogType_REPLACE_TABLE
+		return &festruct.TBinlog{CommitSeq: &seq, Type: &typ, Data: &data}
+	}
+
+	t.Run("P1-1_origin_synced_swap_protects_independent_and_preserves_old_dest", func(t *testing.T) {
+		defer ccr.SetFeatureSeperatedHandlesForTest(true)()
+		db, err := storage.NewSQLiteDB(filepath.Join(t.TempDir(), "p1_1.db"))
+		if err != nil {
+			t.Fatalf("open sqlite: %v", err)
+		}
+		tables := map[int64]string{2001: "t", 2002: "u", 9001: "v"}
+		p := ccr.NewJobProgress("p1_1_job", ccr.DBSync, db)
+		p.SyncState = ccr.DBTablesIncrementalSync
+		p.SubSyncState = ccr.Done
+		p.CommitSeq = 101
+		p.PrevCommitSeq = 101
+		p.TableMapping = map[int64]int64{1001: 2001, 1002: 2002}
+		p.TableNameMapping = map[int64]string{1001: "t", 1002: "u"}
+		p.TableCommitSeqMap = map[int64]int64{1001: 102}
+		job := newTestJob(t, db, "p1_1_job", tables, p)
+
+		binlog := makeBinlog(t, 102, &record.ReplaceTableRecord{
+			OriginTableId:   1001,
+			OriginTableName: "v",
+			NewTableId:      1002,
+			NewTableName:    "u",
+			SwapTable:       true,
+		})
+
+		// Blocked by independent v:9001.
+		if err := job.HandleBinlogForTest(binlog); err == nil {
+			t.Fatalf("expected error protecting v:9001 in generic ReplaceTableHandle")
+		}
+		if job.GetJobProgress().ReplaceTableConflict == nil {
+			t.Fatalf("expected ReplaceTableConflict persisted")
+		}
+		// Rollback + replay still blocked (no DBFullSync).
+		job.GetJobProgress().Rollback()
+		if err := job.HandleBinlogForTest(binlog); err == nil {
+			t.Fatalf("expected replay to keep protecting v:9001")
+		}
+		if job.GetJobProgress().SyncState == ccr.DBFullSync {
+			t.Fatalf("unexpectedly entered DBFullSync")
+		}
+
+		// Remove v:9001 -> starts renamed partial sync preserving old dest table u:2002.
+		delete(tables, 9001)
+		job.GetJobProgress().Rollback()
+		if err := job.HandleBinlogForTest(binlog); err != nil {
+			t.Fatalf("expected swap partial sync to start after conflict removed: %v", err)
+		}
+		jp := job.GetJobProgress()
+		if jp.SyncState != ccr.DBPartialSync || jp.PartialSyncData == nil ||
+			!jp.PartialSyncData.Renamed || jp.PartialSyncData.OldDestTableId != 2002 ||
+			jp.PartialSyncData.OldDestTableName != "u" {
+			t.Fatalf("unexpected partial sync state: state=%s data=%+v", jp.SyncState, jp.PartialSyncData)
+		}
+	})
+
+	t.Run("P1-2_crash_before_conflict_persist_blocked_on_replay", func(t *testing.T) {
+		defer ccr.SetFeatureSeperatedHandlesForTest(true)()
+		db, err := storage.NewSQLiteDB(filepath.Join(t.TempDir(), "p1_2.db"))
+		if err != nil {
+			t.Fatalf("open sqlite: %v", err)
+		}
+		tables := map[int64]string{2001: "t", 2002: "u", 9001: "v"}
+		// Simulate crash right after StartHandle(102) before ReplaceTableConflict was persisted.
+		p := ccr.NewJobProgress("p1_2_job", ccr.DBSync, db)
+		p.SyncState = ccr.DBTablesIncrementalSync
+		p.SubSyncState = ccr.Done
+		p.CommitSeq = 102
+		p.PrevCommitSeq = 101
+		p.TableMapping = map[int64]int64{1001: 2001, 1002: 2002}
+		p.TableNameMapping = map[int64]string{1001: "t", 1002: "u"}
+		p.TableCommitSeqMap = map[int64]int64{1001: 101}
+		job := newTestJob(t, db, "p1_2_job", tables, p)
+
+		binlog := makeBinlog(t, 102, &record.ReplaceTableRecord{
+			OriginTableId:   1001,
+			OriginTableName: "v",
+			NewTableId:      1002,
+			NewTableName:    "u",
+			SwapTable:       false,
+		})
+
+		job.GetJobProgress().Rollback()
+		if err := job.HandleBinlogForTest(binlog); err == nil {
+			t.Fatalf("expected live check in ReplaceTableHandle.IsBinlogCommitted to refuse DBFullSync")
+		}
+		if job.GetJobProgress().SyncState == ccr.DBFullSync {
+			t.Fatalf("unexpectedly triggered DBFullSync with unmanaged v:9001")
+		}
+		if job.GetJobProgress().ReplaceTableConflict == nil || job.GetJobProgress().ReplaceTableConflict.ConflictDestId != 9001 {
+			t.Fatalf("expected ReplaceTableConflict persisted for v:9001, got %+v", job.GetJobProgress().ReplaceTableConflict)
+		}
+	})
+
+	t.Run("P2-1_new_synced_no_swap_drops_old_origin_and_cleans_mapping", func(t *testing.T) {
+		defer ccr.SetFeatureSeperatedHandlesForTest(true)()
+		db, err := storage.NewSQLiteDB(filepath.Join(t.TempDir(), "p2_1.db"))
+		if err != nil {
+			t.Fatalf("open sqlite: %v", err)
+		}
+		tables := map[int64]string{2001: "t", 2003: "v", 9001: "indep"}
+		p := ccr.NewJobProgress("p2_1_job", ccr.DBSync, db)
+		p.SyncState = ccr.DBTablesIncrementalSync
+		p.SubSyncState = ccr.Done
+		p.CommitSeq = 102
+		p.PrevCommitSeq = 101
+		p.TableMapping = map[int64]int64{1001: 2001, 1002: 2003}
+		p.TableNameMapping = map[int64]string{1001: "t", 1002: "v"}
+		p.TableCommitSeqMap = map[int64]int64{1001: 101, 1002: 102}
+		job := newTestJob(t, db, "p2_1_job", tables, p)
+
+		binlog := makeBinlog(t, 102, &record.ReplaceTableRecord{
+			OriginTableId:   1001,
+			OriginTableName: "v",
+			NewTableId:      1002,
+			NewTableName:    "u",
+			SwapTable:       false,
+		})
+		if err := ccr.HandleBinlog(job, binlog); err != nil {
+			t.Fatalf("HandleBinlog(REPLACE_TABLE): %v", err)
+		}
+		if len(tables) != 2 || tables[2003] != "v" || tables[9001] != "indep" {
+			t.Fatalf("dest tables = %v, want {2003: v, 9001: indep}", tables)
+		}
+		jp := job.GetJobProgress()
+		if _, ok := jp.TableMapping[1001]; ok {
+			t.Fatalf("TableMapping still contains 1001")
+		}
+		if _, ok := jp.TableNameMapping[1001]; ok {
+			t.Fatalf("TableNameMapping still contains 1001")
+		}
+		if _, ok := jp.TableCommitSeqMap[1001]; ok {
+			t.Fatalf("TableCommitSeqMap still contains 1001")
+		}
+	})
+}

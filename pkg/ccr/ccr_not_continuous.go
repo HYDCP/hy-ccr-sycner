@@ -352,6 +352,10 @@ func (j *Job) startCcrResyncInternal(resync *ccrResync) error {
 	j.progress.CcrResync = nil
 	log.Warnf("start to sync table %s partitions %v again (replace: %t), they did not continue the ccr sources",
 		params.TableName, params.Partitions, params.Replace)
-	return j.newPartialSnapshotWithMeta(params.TableId, params.TableName, params.Partitions, params.Replace, params.IsView,
-		false, 0, "", params.ExpectedPartitionIds)
+	if err := j.newPartialSnapshotWithMeta(params.TableId, params.TableName, params.Partitions, params.Replace, params.IsView,
+		false, 0, "", params.ExpectedPartitionIds); err != nil {
+		j.progress.CcrResync = resync
+		return err
+	}
+	return nil
 }

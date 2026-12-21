@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 
@@ -34,14 +35,22 @@ import (
 // fakeDestCluster models the target cluster's table catalog and partition rows for end-to-end
 // state-machine tests of partial/full restore, rename, drop and truncate.
 type fakeDestCluster struct {
-	mu           sync.Mutex
-	tables       map[int64]string // destTableId -> tableName
-	nextTableId  int64
-	rows         map[string]int // partitionName -> row count
-	droppedNames []string
-	truncateCnt  int
-	renameCnt    int
-	replaceCnt   int
+	mu              sync.Mutex
+	tables          map[int64]string // destTableId -> tableName
+	nextTableId     int64
+	rows            map[string]int // partitionName -> row count
+	droppedNames    []string
+	truncateCnt     int
+	renameCnt       int
+	replaceCnt      int
+	caseInsensitive bool
+}
+
+func (c *fakeDestCluster) nameEquals(a, b string) bool {
+	if c.caseInsensitive {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
 }
 
 func newFakeDestCluster(initial map[int64]string) *fakeDestCluster {
@@ -64,6 +73,13 @@ func (c *fakeDestCluster) idByName(name string) (int64, bool) {
 			return id, true
 		}
 	}
+	if c.caseInsensitive {
+		for id, n := range c.tables {
+			if strings.EqualFold(n, name) {
+				return id, true
+			}
+		}
+	}
 	return 0, false
 }
 
@@ -77,7 +93,7 @@ func (c *fakeDestCluster) createTable(name string) int64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for id, n := range c.tables {
-		if n == name {
+		if c.nameEquals(n, name) {
 			return id
 		}
 	}
@@ -92,7 +108,7 @@ func (c *fakeDestCluster) dropByName(name string) {
 	defer c.mu.Unlock()
 	c.droppedNames = append(c.droppedNames, name)
 	for id, n := range c.tables {
-		if n == name {
+		if c.nameEquals(n, name) {
 			delete(c.tables, id)
 			return
 		}
@@ -105,10 +121,10 @@ func (c *fakeDestCluster) rename(from, to string) error {
 	c.renameCnt++
 	var fromId int64
 	for id, n := range c.tables {
-		if n == to {
+		if c.nameEquals(n, to) {
 			return xerror.Errorf(xerror.Normal, "target table %s already exists", to)
 		}
-		if n == from {
+		if c.nameEquals(n, from) {
 			fromId = id
 		}
 	}
@@ -125,10 +141,10 @@ func (c *fakeDestCluster) replace(from, to string, swap bool) error {
 	c.replaceCnt++
 	var fromId, toId int64
 	for id, n := range c.tables {
-		if n == from {
+		if c.nameEquals(n, from) {
 			fromId = id
 		}
-		if n == to {
+		if c.nameEquals(n, to) {
 			toId = id
 		}
 	}
