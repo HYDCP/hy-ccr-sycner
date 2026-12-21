@@ -145,11 +145,11 @@ func TestPlanCcrUnknownResultResync(t *testing.T) {
 
 	withFlag(t, resyncNotContinuousPartitions, true)
 	// All the partitions of the txn, sorted.
-	if got, expect := plan(nil, sources[:2], tableRecords), partialResync(3001, 3002); !reflect.DeepEqual(got, expect) {
+	if got, expect := plan(nil, sources[:2], tableRecords), partialResyncWithSrc(3001, 3002); !reflect.DeepEqual(got, expect) {
 		t.Errorf("expect %+v, got %+v", expect, got)
 	}
 	// Together with those the FE told.
-	if got, expect := plan([]int64{3002, 3001}, sources[:2], tableRecords), partialResync(3001, 3002); !reflect.DeepEqual(
+	if got, expect := plan([]int64{3002, 3001}, sources[:2], tableRecords), partialResyncWithSrc(3001, 3002); !reflect.DeepEqual(
 		got, expect) {
 		t.Errorf("expect %+v, got %+v", expect, got)
 	}
@@ -185,13 +185,13 @@ func TestPlanCcrCommitResync(t *testing.T) {
 	if got := plan(tstatus.TStatusCode_OK, nil, sources); got != nil {
 		t.Errorf("expect no resync for a continuous txn, got %+v", got)
 	}
-	if got, expect := plan(tstatus.TStatusCode_OK, []int64{3001}, sources), partialResync(3001); !reflect.DeepEqual(
+	if got, expect := plan(tstatus.TStatusCode_OK, []int64{3001}, sources), partialResyncWithSrc(3001); !reflect.DeepEqual(
 		got, expect) {
 		t.Errorf("expect %+v, got %+v", expect, got)
 	}
 	// PUBLISH_TIMEOUT is not, so all the partitions of the txn are synced again.
 	for _, told := range [][]int64{nil, {3001}} {
-		if got, expect := plan(tstatus.TStatusCode_PUBLISH_TIMEOUT, told, sources), partialResync(3001, 3002); !reflect.DeepEqual(
+		if got, expect := plan(tstatus.TStatusCode_PUBLISH_TIMEOUT, told, sources), partialResyncWithSrc(3001, 3002); !reflect.DeepEqual(
 			got, expect) {
 			t.Errorf("told %v: expect %+v, got %+v", told, expect, got)
 		}

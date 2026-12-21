@@ -587,6 +587,14 @@ func partialResync(destPartitionIds ...int64) *ccrResync {
 	return &ccrResync{TableId: resyncSrcTableId, DestPartitionIds: destPartitionIds}
 }
 
+func partialResyncWithSrc(destPartitionIds ...int64) *ccrResync {
+	srcIds := make(map[int64]int64, len(destPartitionIds))
+	for _, id := range destPartitionIds {
+		srcIds[id] = id + 1000
+	}
+	return &ccrResync{TableId: resyncSrcTableId, DestPartitionIds: destPartitionIds, SrcPartitionIds: srcIds}
+}
+
 func expectState(t *testing.T, what string, p *JobProgress, syncState SyncState, sub SubSyncState) {
 	t.Helper()
 	if p.SyncState != syncState || p.SubSyncState != sub {
@@ -1088,7 +1096,7 @@ func TestHandleUpsertCommitPlansCcrResync(t *testing.T) {
 			}
 			var want *ccrResync
 			if flagOn {
-				want = partialResync(3001)
+				want = partialResyncWithSrc(3001)
 			}
 			stored, hasKey := f.stored()
 			for what, p := range map[string]*JobProgress{"memory": j.progress, "stored": stored} {
@@ -1185,7 +1193,7 @@ func TestPipelineCommitPlansCcrResync(t *testing.T) {
 					t.Fatalf("unmarshal persisted progress: %v", err)
 				}
 				if p.SubSyncState == RollbackPipeline {
-					if p.CommitSeq != committed.CommitSeq || !reflect.DeepEqual(p.CcrResync, partialResync(3001)) {
+					if p.CommitSeq != committed.CommitSeq || !reflect.DeepEqual(p.CcrResync, partialResyncWithSrc(3001)) {
 						t.Fatalf("RollbackPipeline persisted without the commit and the resync: %s", progress)
 					}
 					persistedWithRollback = true
@@ -1203,7 +1211,7 @@ func TestPipelineCommitPlansCcrResync(t *testing.T) {
 			}
 			for what, p := range map[string]*JobProgress{"memory": j.progress, "stored": stored} {
 				expectState(t, what, p, DBIncrementalSync, Done)
-				expectResync(t, what, p.CcrResync, partialResync(3001))
+				expectResync(t, what, p.CcrResync, partialResyncWithSrc(3001))
 				if p.CommitSeq != committed.CommitSeq || p.PrevTxnId != 501 {
 					t.Fatalf("%s: commit seq %d prev txn %d", what, p.CommitSeq, p.PrevTxnId)
 				}
@@ -1443,7 +1451,7 @@ func TestCcrCommitWaitsForTheFinalResult(t *testing.T) {
 			name:      "the partition skipped before the txn is visible",
 			predicted: commitResultWith(tstatus.TStatusCode_OK),
 			final:     commitResultWith(tstatus.TStatusCode_OK, 3001),
-			want:      partialResync(3001),
+			want:      partialResyncWithSrc(3001),
 		},
 		{
 			name:  "continuous",
@@ -1497,7 +1505,7 @@ func TestCcrCommitPublishTimeoutPlansAllPartitions(t *testing.T) {
 			}
 			expectCommitOnlyCommit(t, f, false)
 			// The partitions are sorted, as the partial sync takes them.
-			expectApplied(t, f, m, j, partialResync(3001, 3002))
+			expectApplied(t, f, m, j, partialResyncWithSrc(3001, 3002))
 		})
 	}
 }
@@ -1549,7 +1557,7 @@ func TestCcrLostCommitResponsePlansAllPartitions(t *testing.T) {
 
 					expectTickResult(t, m, true, nil, err)
 					expectCommitOnlyCommit(t, f, false)
-					expectApplied(t, f, m, j, partialResync(3001, 3002))
+					expectApplied(t, f, m, j, partialResyncWithSrc(3001, 3002))
 					if m.pipeline {
 						// The later txn is rolled back after the committed one, and before the resync starts.
 						first := f.env.indexOf(fmt.Sprintf("rpc.RollbackTransaction(%s,%d)", f.destHost, resyncTxnId))
@@ -1598,13 +1606,13 @@ func TestCcrRestartAfterCommitBeforePersist(t *testing.T) {
 			}
 
 			f.fe.onCommit, f.fe.commitOnlyCommit = nil, nil
-			want := partialResync(3001, 3002)
+			want := partialResyncWithSrc(3001, 3002)
 			if m.pipeline {
 				f.fe.rollbackStatus = map[int64]*tstatus.TStatus{resyncTxnId: txnCommittedStatus(resyncTxnId)}
 			} else {
 				f.fe.commitResultOnlyCommit = commitResultWith(tstatus.TStatusCode_OK)
 				f.fe.commitResult = commitResultWith(tstatus.TStatusCode_OK, 3001)
-				want = partialResync(3001)
+				want = partialResyncWithSrc(3001)
 			}
 			j = f.restart(j)
 			j.cancel() // The start of the resync waits for the committed txn, this stops the wait.
@@ -1666,7 +1674,7 @@ func TestCcrRestartAfterCommitBeforePersistCommitRejected(t *testing.T) {
 				t.Fatalf("tick: %v", err)
 			}
 			expectCommitOnlyCommit(t, f, false)
-			expectApplied(t, f, m, j, partialResync(3001, 3002))
+			expectApplied(t, f, m, j, partialResyncWithSrc(3001, 3002))
 		})
 	}
 }
@@ -1745,11 +1753,11 @@ func TestCcrClassicCommittedPersistsTheResyncTwice(t *testing.T) {
 	}{
 		{"the commit tells the partitions", func(f *resyncFixture) {
 			f.fe.commitResult = commitResultWith(tstatus.TStatusCode_OK, 3001)
-		}, 1, partialResync(3001)},
+		}, 1, partialResyncWithSrc(3001)},
 		{"the rollback finds the txn committed", func(f *resyncFixture) {
 			f.fe.commitErr = xerror.Errorf(xerror.Normal, "fake: the commit rpc timed out")
 			f.fe.rollbackStatus = map[int64]*tstatus.TStatus{resyncTxnId: txnCommittedStatus(resyncTxnId)}
-		}, 2, partialResync(3001, 3002)},
+		}, 2, partialResyncWithSrc(3001, 3002)},
 	}
 	for _, trigger := range triggers {
 		t.Run(trigger.name, func(t *testing.T) {
@@ -1817,7 +1825,7 @@ func TestCcrPipelineRollbackRetryKeepsResync(t *testing.T) {
 				// The txn is applied, and the resync is persisted with it, in the state that rolls the later txns back.
 				stored, hasKey := f.stored()
 				expectState(t, "stored after the failed tick", stored, DBIncrementalSync, RollbackPipeline)
-				expectResync(t, "stored after the failed tick", stored.CcrResync, partialResync(3001, 3002))
+				expectResync(t, "stored after the failed tick", stored.CcrResync, partialResyncWithSrc(3001, 3002))
 				if !hasKey || stored.CommitSeq != resyncUpsertSeq || stored.PrevCommitSeq != resyncUpsertSeq ||
 					stored.PrevTxnId != resyncTxnId {
 					t.Fatalf("stored after the failed tick: ccr_resync %t, commit seq %d/%d, prev txn %d, want the txn applied",
@@ -1836,7 +1844,7 @@ func TestCcrPipelineRollbackRetryKeepsResync(t *testing.T) {
 				err = f.tick(j)
 
 				expectTickResult(t, m, true, nil, err)
-				expectApplied(t, f, m, j, partialResync(3001, 3002))
+				expectApplied(t, f, m, j, partialResyncWithSrc(3001, 3002))
 				if got := f.env.eventsWithPrefix("rpc.RollbackTransaction"); len(got) != 4 {
 					t.Fatalf("both txns are rolled back by each of the two ticks: %v", got)
 				}

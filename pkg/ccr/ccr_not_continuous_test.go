@@ -57,7 +57,11 @@ func TestPlanCcrResync(t *testing.T) {
 		{
 			name:          "the partitions of one table",
 			notContinuous: []int64{1003, 1001, 1002},
-			expect:        &ccrResync{TableId: 100, DestPartitionIds: []int64{1003, 1001, 1002}},
+			expect: &ccrResync{
+				TableId:          100,
+				DestPartitionIds: []int64{1003, 1001, 1002},
+				SrcPartitionIds:  map[int64]int64{1001: 11, 1002: 12, 1003: 13},
+			},
 		},
 		{
 			name:          "the partitions of two tables",
@@ -213,7 +217,7 @@ func TestPlanCcrNotContinuousResyncNothingTold(t *testing.T) {
 	*resyncNotContinuousPartitions = true
 	sources := []*festruct.TCcrPartitionSource{ccrSource(1001, 11)}
 	tableRecords := []*record.TableRecord{ccrTableRecord(100, 11)}
-	expect := &ccrResync{TableId: 100, DestPartitionIds: []int64{1001}}
+	expect := &ccrResync{TableId: 100, DestPartitionIds: []int64{1001}, SrcPartitionIds: map[int64]int64{1001: 11}}
 	if resync := j.planCcrNotContinuousResync(1, 1, []int64{1001}, sources, tableRecords); !reflect.DeepEqual(
 		resync, expect) {
 		t.Errorf("expect %+v, got %+v", expect, resync)

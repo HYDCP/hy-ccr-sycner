@@ -178,11 +178,12 @@ func (j JobState) String() string {
 }
 
 type PartialSnapshotParams struct {
-	TableId    int64    `json:"table_id"`
-	TableName  string   `json:"table"`
-	Partitions []string `json:"partitions"`
-	IsView     bool     `json:"is_view"`
-	Replace    bool     `json:"replace"`
+	TableId              int64            `json:"table_id"`
+	TableName            string           `json:"table"`
+	Partitions           []string         `json:"partitions"`
+	IsView               bool             `json:"is_view"`
+	Replace              bool             `json:"replace"`
+	ExpectedPartitionIds map[string]int64 `json:"expected_partition_ids,omitempty"`
 }
 
 type JobExtra struct {
@@ -605,13 +606,51 @@ func (j *Job) handlePartialSyncTableNotFound() error {
 	} else if newTableName, err := j.srcMeta.GetTableNameById(tableId); err != nil {
 		return err
 	} else if j.SyncType == DBSync {
-		// Restoring under the new table name via partial sync would leave the old target table
-		// behind because the subsequent RENAME_TABLE binlog is skipped once TableCommitSeqMap
-		// advances past it. Fall back to a full sync instead.
-		info := fmt.Sprintf("force full sync, since table %d has renamed from %s to %s during partial sync",
-			tableId, table, newTableName)
-		log.Warnf("%s", info)
-		return j.NewSnapshot(j.progress.CommitSeq, info)
+		if j.progress.PartialSyncData.IsView {
+			info := fmt.Sprintf("force full sync, since view %d has renamed from %s to %s during partial sync",
+				tableId, table, newTableName)
+			log.Warnf("%s", info)
+			return j.NewSnapshot(j.progress.CommitSeq, info)
+		}
+		if newTableName == "" {
+			return xerror.Errorf(xerror.Normal, "source table %d name is empty during partial sync", tableId)
+		}
+		// Preserve the original target table ID and name across rename retries so PersistRestoreInfo
+		// can verify and drop the old target table after restoring under the new name.
+		oldDestTableId := j.progress.PartialSyncData.OldDestTableId
+		oldDestTableName := j.progress.PartialSyncData.OldDestTableName
+		if oldDestTableId == 0 {
+			if mappedId, ok := j.progress.TableMapping[tableId]; ok && mappedId > 0 {
+				actualOldName, err := j.destMeta.GetTableNameById(mappedId)
+				if err != nil {
+					return err
+				}
+				if actualOldName != "" {
+					oldDestTableId = mappedId
+					oldDestTableName = actualOldName
+				}
+			}
+		}
+		// Refuse to overwrite an unrelated existing target table with the same name as newTableName.
+		if exists, err := j.IDest.CheckTableExistsByName(newTableName); err != nil {
+			return err
+		} else if exists {
+			j.destMeta.ClearTablesCache()
+			existingId, err := j.destMeta.GetTableId(newTableName)
+			if err != nil {
+				return err
+			}
+			if existingId != 0 && existingId != oldDestTableId {
+				return xerror.Errorf(xerror.Normal,
+					"cannot partial sync renamed table %d (%s -> %s): target table %s (id %d) already exists and differs from mapped target id %d",
+					tableId, table, newTableName, newTableName, existingId, oldDestTableId)
+			}
+		}
+		log.Warnf("force new partial snapshot, since table %d has renamed from %s to %s (old dest table %s:%d)",
+			tableId, table, newTableName, oldDestTableName, oldDestTableId)
+		replace := true // replace the old data to avoid blocking reading
+		isView := false
+		return j.newPartialSnapshotWithMeta(tableId, newTableName, nil, replace, isView, oldDestTableId, oldDestTableName, nil)
 	} else {
 		return xerror.Errorf(xerror.Normal, "table sync but table has renamed from %s to %s, table id %d",
 			table, newTableName, tableId)
@@ -636,12 +675,16 @@ func (j *Job) partialSync() error {
 	tableId := j.progress.PartialSyncData.TableId
 	table := j.progress.PartialSyncData.Table
 	partitions := j.progress.PartialSyncData.Partitions
+	oldDestTableId := j.progress.PartialSyncData.OldDestTableId
+	oldDestTableName := j.progress.PartialSyncData.OldDestTableName
+	expectedPartitionIds := j.progress.PartialSyncData.ExpectedPartitionIds
 	switch j.progress.SubSyncState {
 	case Done:
 		log.Infof("partial sync status: done")
 		withAlias := len(j.progress.TableAliases) > 0
 		isView := j.progress.PartialSyncData.IsView
-		if err := j.NewPartialSnapshot(tableId, table, partitions, withAlias, isView); err != nil {
+		if err := j.newPartialSnapshotWithMeta(tableId, table, partitions, withAlias, isView,
+			oldDestTableId, oldDestTableName, expectedPartitionIds); err != nil {
 			return err
 		}
 
@@ -670,7 +713,7 @@ func (j *Job) partialSync() error {
 			log.Warnf("partial sync status: partition not found in the upstream, step to table partial sync")
 			replace := true // replace the old data to avoid blocking reading
 			isView := false // partition not found, so it's not a view
-			return j.NewPartialSnapshot(tableId, table, nil, replace, isView)
+			return j.newPartialSnapshotWithMeta(tableId, table, nil, replace, isView, oldDestTableId, oldDestTableName, nil)
 		} else if err != nil && err == base.ErrBackupTableNotFound {
 			return j.handlePartialSyncTableNotFound()
 		} else if err != nil {
@@ -724,7 +767,8 @@ func (j *Job) partialSync() error {
 				snapshotResp.Status.GetStatusCode())
 			replace := len(j.progress.TableAliases) > 0
 			isView := j.progress.PartialSyncData.IsView
-			return j.NewPartialSnapshot(tableId, table, partitions, replace, isView)
+			return j.newPartialSnapshotWithMeta(tableId, table, partitions, replace, isView,
+				oldDestTableId, oldDestTableName, expectedPartitionIds)
 		} else if snapshotResp.Status.GetStatusCode() != tstatus.TStatusCode_OK {
 			err = xerror.Errorf(xerror.FE, "get snapshot failed, status: %v", snapshotResp.Status)
 			return err
@@ -754,6 +798,23 @@ func (j *Job) partialSync() error {
 		} else if backupObject, ok := backupJobInfo.BackupObjects[table]; !ok {
 			return xerror.Errorf(xerror.Normal, "table %s not found in backup objects", table)
 		} else if backupObject.Id != tableId {
+			if j.SyncType == DBSync && !j.progress.PartialSyncData.IsView {
+				// Source may have dropped or renamed tableId and created a new table under the same name.
+				// Reuse handlePartialSyncTableNotFound when the original table was dropped or renamed.
+				if dropped, _, err := j.checkTableDropped(tableId); err != nil {
+					return err
+				} else if dropped {
+					log.Warnf("partial sync table `%s` id changed (%d -> %d) and original table is dropped, handle as dropped table",
+						table, tableId, backupObject.Id)
+					return j.handlePartialSyncTableNotFound()
+				} else if newTableName, err := j.srcMeta.GetTableNameById(tableId); err != nil {
+					return err
+				} else if newTableName != "" && newTableName != table {
+					log.Warnf("partial sync table `%s` id changed (%d -> %d) and original table renamed to `%s`, handle as renamed table",
+						table, tableId, backupObject.Id, newTableName)
+					return j.handlePartialSyncTableNotFound()
+				}
+			}
 			var info string
 			if j.SyncType == TableSync {
 				info = fmt.Sprintf("partial sync table `%s` id not match, reset src table id from %d to %d",
@@ -771,6 +832,10 @@ func (j *Job) partialSync() error {
 			for _, name := range partitions {
 				if part, ok := backupObject.Partitions[name]; !ok {
 					return xerror.Errorf(xerror.Normal, "partition %s not found in backup objects", name)
+				} else if expectedId := expectedPartitionIds[name]; expectedId != 0 && part.Id != expectedId {
+					log.Warnf("partial sync partition %s of table %s changed source id from %d to %d before backup, step to table partial sync",
+						name, table, expectedId, part.Id)
+					return j.newPartialSnapshotWithMeta(tableId, table, nil, true, false, oldDestTableId, oldDestTableName, nil)
 				} else {
 					partitionCommitSeqMap[part.Id] = commitSeq
 				}
@@ -928,14 +993,15 @@ func (j *Job) partialSync() error {
 			log.Infof("force partial sync, because the snapshot %s is expired", restoreSnapshotName)
 			replace := len(j.progress.TableAliases) > 0
 			isView := j.progress.PartialSyncData.IsView
-			return j.NewPartialSnapshot(tableId, table, partitions, replace, isView)
+			return j.newPartialSnapshotWithMeta(tableId, table, partitions, replace, isView,
+				oldDestTableId, oldDestTableName, expectedPartitionIds)
 		}
 
 		restoreFinished, err := j.IDest.CheckRestoreFinished(restoreSnapshotName)
 		if errors.Is(err, base.ErrRestoreSignatureNotMatched) {
 			j.currentRestoreName = ""
 			log.Warnf("force partial sync with replace, because the snapshot %s signature is not matched", restoreSnapshotName)
-			return j.NewPartialSnapshot(tableId, table, nil, true, false) // only in partition sync.
+			return j.newPartialSnapshotWithMeta(tableId, table, nil, true, false, oldDestTableId, oldDestTableName, nil) // only in partition sync.
 		} else if err != nil {
 			j.progress.NextSubVolatile(RestoreSnapshot, inMemoryData)
 			return err
@@ -974,6 +1040,20 @@ func (j *Job) partialSync() error {
 				if exists, err := j.IDest.CheckTableExistsByName(targetName); err != nil {
 					return err
 				} else if exists {
+					// Re-verify before replacing when restoring a renamed table: an unrelated table
+					// with targetName could have been created on the target while backup/restore ran.
+					if j.SyncType == DBSync && oldDestTableId != 0 {
+						j.destMeta.ClearTablesCache()
+						existingId, err := j.destMeta.GetTableId(targetName)
+						if err != nil {
+							return err
+						}
+						if existingId != 0 && existingId != oldDestTableId {
+							return xerror.Errorf(xerror.Normal,
+								"refuse to replace target table %s (id %d) during rename partial sync of src table %d (old dest id %d)",
+								targetName, existingId, tableId, oldDestTableId)
+						}
+					}
 					log.Infof("partial sync swap table with alias, table: %s, alias: %s", targetName, alias)
 					swap := false // drop the old table
 					if err := j.IDest.ReplaceTable(alias, targetName, swap); err != nil {
@@ -1004,6 +1084,27 @@ func (j *Job) partialSync() error {
 		}
 		switch j.SyncType {
 		case DBSync:
+			if oldDestTableId != 0 && oldDestTableId != destTable.Id {
+				actualOldName, err := j.destMeta.GetTableNameById(oldDestTableId)
+				if err != nil {
+					return err
+				}
+				if actualOldName != "" {
+					if actualOldName != oldDestTableName {
+						return xerror.Errorf(xerror.Normal,
+							"refuse to drop old target table id %d after rename partial sync: actual name %q, expected %q, new target %q",
+							oldDestTableId, actualOldName, oldDestTableName, targetName)
+					}
+					log.Infof("partial sync drop old target table %s (id %d) after restoring renamed table %s (id %d)",
+						actualOldName, oldDestTableId, targetName, destTable.Id)
+					if err := j.IDest.DropTable(actualOldName, false); err != nil {
+						return xerror.Wrapf(err, xerror.Normal, "drop old target table %s (id %d)", actualOldName, oldDestTableId)
+					}
+					j.destMeta.ClearTablesCache()
+				}
+				j.progress.PartialSyncData.OldDestTableId = 0
+				j.progress.PartialSyncData.OldDestTableName = ""
+			}
 			if len(j.progress.TableMapping) == 0 {
 				j.progress.TableMapping = make(map[int64]int64)
 			}
@@ -2448,6 +2549,35 @@ func (j *Job) handleCreateTable(binlog *festruct.TBinlog) error {
 	return nil
 }
 
+// ResolveDestDropTableName verifies the target table name to drop for a non-view DROP_TABLE
+// binlog against the mapped destination table ID, preventing dropping an unrelated table when
+// an earlier RENAME_TABLE was skipped. Returns alreadyGone=true if the mapped destination table
+// ID no longer exists on the target.
+func (j *Job) ResolveDestDropTableName(dropTable *record.DropTable) (string, bool, error) {
+	destTableId := j.progress.TableMapping[dropTable.TableId]
+	if destTableId <= 0 {
+		return "", false, xerror.Errorf(xerror.Normal,
+			"invalid dest table id %d for drop table binlog, src table id: %d, name: %s",
+			destTableId, dropTable.TableId, dropTable.TableName)
+	}
+	actualName, err := j.destMeta.GetTableNameById(destTableId)
+	if err != nil {
+		return "", false, err
+	}
+	if actualName == "" {
+		log.Warnf("mapped dest table id %d for src table %d (binlog name %s) no longer exists on target, skip DropTable",
+			destTableId, dropTable.TableId, dropTable.TableName)
+		return "", true, nil
+	}
+	expectedName := j.progress.TableNameMapping[dropTable.TableId]
+	if actualName != dropTable.TableName && (expectedName == "" || actualName != expectedName) {
+		return "", false, xerror.Errorf(xerror.Normal,
+			"dest table id %d has unexpected name %q for drop table binlog (src table id %d, binlog name %q, mapped name %q)",
+			destTableId, actualName, dropTable.TableId, dropTable.TableName, expectedName)
+	}
+	return actualName, false, nil
+}
+
 // handleDropTable
 func (j *Job) handleDropTable(binlog *festruct.TBinlog) error {
 	log.Infof("handle drop table binlog, prevCommitSeq: %d, commitSeq: %d",
@@ -2480,31 +2610,35 @@ func (j *Job) handleDropTable(binlog *festruct.TBinlog) error {
 		return nil
 	}
 
-	tableName := dropTable.TableName
-	// deprecated, `TableName` has been added after doris 2.0.0
-	if tableName == "" {
-		dirtySrcTables := j.srcMeta.DirtyGetTables()
-		srcTable, ok := dirtySrcTables[dropTable.TableId]
-		if !ok {
-			return xerror.Errorf(xerror.Normal, "table not found, tableId: %d", dropTable.TableId)
-		}
-
-		tableName = srcTable.Name
-	}
-
 	if dropTable.IsView {
+		tableName := dropTable.TableName
+		// deprecated, `TableName` has been added after doris 2.0.0
+		if tableName == "" {
+			dirtySrcTables := j.srcMeta.DirtyGetTables()
+			srcTable, ok := dirtySrcTables[dropTable.TableId]
+			if !ok {
+				return xerror.Errorf(xerror.Normal, "table not found, tableId: %d", dropTable.TableId)
+			}
+			tableName = srcTable.Name
+		}
 		if err = j.IDest.DropView(tableName); err != nil {
 			return xerror.Wrapf(err, xerror.Normal, "drop view %s", tableName)
 		}
 	} else {
-		if err = j.IDest.DropTable(tableName, true); err != nil {
-			// In apache/doris/common/ErrorCode.java
-			//
-			// ERR_WRONG_OBJECT(1347, new byte[]{'H', 'Y', '0', '0', '0'}, "'%s.%s' is not %s. %s.")
-			if !strings.Contains(err.Error(), "is not TABLE") {
-				return xerror.Wrapf(err, xerror.Normal, "drop table %s", tableName)
-			} else if err = j.IDest.DropView(tableName); err != nil { // retry with drop view.
-				return xerror.Wrapf(err, xerror.Normal, "drop view %s", tableName)
+		tableName, alreadyGone, err := j.ResolveDestDropTableName(dropTable)
+		if err != nil {
+			return err
+		}
+		if !alreadyGone {
+			if err = j.IDest.DropTable(tableName, true); err != nil {
+				// In apache/doris/common/ErrorCode.java
+				//
+				// ERR_WRONG_OBJECT(1347, new byte[]{'H', 'Y', '0', '0', '0'}, "'%s.%s' is not %s. %s.")
+				if !strings.Contains(err.Error(), "is not TABLE") {
+					return xerror.Wrapf(err, xerror.Normal, "drop table %s", tableName)
+				} else if err = j.IDest.DropView(tableName); err != nil { // retry with drop view.
+					return xerror.Wrapf(err, xerror.Normal, "drop view %s", tableName)
+				}
 			}
 		}
 	}
@@ -4297,6 +4431,11 @@ func (j *Job) ResetSrcTableIdAndNewSnapshot(tableId int64, commitSeq int64, full
 // If the replace is true, the restore task will load data into a new table and replaces the old
 // one when restore finished. So replace requires whole table partial sync.
 func (j *Job) NewPartialSnapshot(tableId int64, table string, partitions []string, replace, isView bool) error {
+	return j.newPartialSnapshotWithMeta(tableId, table, partitions, replace, isView, 0, "", nil)
+}
+
+func (j *Job) newPartialSnapshotWithMeta(tableId int64, table string, partitions []string, replace, isView bool,
+	oldDestTableId int64, oldDestTableName string, expectedPartitionIds map[string]int64) error {
 	if !isView && j.SyncType == TableSync && table != j.Src.Table {
 		return xerror.Errorf(xerror.Normal,
 			"partial sync table name is not equals to the source name %s, table: %s, sync type: table", j.Src.Table, table)
@@ -4310,11 +4449,19 @@ func (j *Job) NewPartialSnapshot(tableId int64, table string, partitions []strin
 	// The binlog of commitSeq will be skipped once the partial snapshot finished.
 	commitSeq := j.progress.CommitSeq
 
+	var copiedExpected map[string]int64
+	if len(expectedPartitionIds) > 0 {
+		copiedExpected = utils.CopyMap(expectedPartitionIds)
+	}
+
 	syncData := &JobPartialSyncData{
-		TableId:    tableId,
-		Table:      table,
-		IsView:     isView,
-		Partitions: partitions,
+		TableId:              tableId,
+		Table:                table,
+		IsView:               isView,
+		Partitions:           partitions,
+		OldDestTableId:       oldDestTableId,
+		OldDestTableName:     oldDestTableName,
+		ExpectedPartitionIds: copiedExpected,
 	}
 	j.progress.PartialSyncData = syncData
 	j.progress.TableAliases = nil

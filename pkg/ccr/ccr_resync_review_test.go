@@ -39,6 +39,9 @@ type fakeReviewSpecer struct {
 }
 
 func (s *fakeReviewSpecer) GetValidBackupJob(string) (string, error) { return "", nil }
+func (s *fakeReviewSpecer) CheckTableExistsByName(string) (bool, error) {
+	return false, nil
+}
 
 func (s *fakeReviewSpecer) CreatePartialSnapshot(snapshotName, table string, partitions []string) error {
 	s.mu.Lock()
@@ -172,6 +175,7 @@ func TestCcrResyncPartialSyncDroppedTableWithDropSeq(t *testing.T) {
 		droppedTableMap: map[int64]int64{resyncSrcTableId: 105},
 	}
 	f, j := newReviewJob(t, srcSpec, destSpec, thrift, nil, nil, nil)
+	f.destMeta.tableNames[resyncDestTableId] = "t"
 
 	// Start a partial resync for commit 100 while TableMapping[1001] -> 2001 still exists.
 	if err := j.NewPartialSnapshot(resyncSrcTableId, "t", []string{"p1"}, false, false); err != nil {
@@ -218,7 +222,8 @@ func TestCcrResyncPartialSyncDroppedTableWithoutDropSeq(t *testing.T) {
 	thrift := &fakeReviewThriftMetaFactory{
 		droppedTables: map[int64]struct{}{resyncSrcTableId: {}},
 	}
-	_, j := newReviewJob(t, srcSpec, destSpec, thrift, nil, nil, nil)
+	f, j := newReviewJob(t, srcSpec, destSpec, thrift, nil, nil, nil)
+	f.destMeta.tableNames[resyncDestTableId] = "t"
 
 	if err := j.NewPartialSnapshot(resyncSrcTableId, "t", []string{"p1"}, false, false); err != nil {
 		t.Fatalf("NewPartialSnapshot: %v", err)
@@ -289,12 +294,13 @@ func (h *testDropTableHandle) IsBinlogCommitted(*Job, *record.DropTable) (bool, 
 	return false, nil
 }
 
-func TestCcrResyncPartialSyncRenamedTableFallsBackToFullSync(t *testing.T) {
+func TestCcrResyncPartialSyncRenamedTableTracksOldDestTable(t *testing.T) {
 	srcSpec := &fakeReviewSpecer{partialSnapshotErr: base.ErrBackupTableNotFound}
 	destSpec := &fakeReviewSpecer{}
 	thrift := &fakeReviewThriftMetaFactory{}
 	f, j := newReviewJob(t, srcSpec, destSpec, thrift, nil, nil, nil)
 	f.srcMeta.tableNames[resyncSrcTableId] = "u"
+	f.destMeta.tableNames[resyncDestTableId] = "t"
 
 	if err := j.NewPartialSnapshot(resyncSrcTableId, "t", []string{"p1"}, false, false); err != nil {
 		t.Fatalf("NewPartialSnapshot: %v", err)
@@ -303,15 +309,19 @@ func TestCcrResyncPartialSyncRenamedTableFallsBackToFullSync(t *testing.T) {
 		t.Fatalf("partialSync: %v", err)
 	}
 
-	expectState(t, "after renamed table partialSync", j.progress, DBFullSync, BeginCreateSnapshot)
-	if j.progress.PartialSyncData != nil {
-		t.Fatalf("PartialSyncData = %+v, want nil after falling back to full sync", j.progress.PartialSyncData)
-	}
-	if len(j.progress.TableAliases) != 0 {
-		t.Fatalf("TableAliases = %v, want empty after falling back to full sync", j.progress.TableAliases)
+	expectState(t, "after renamed table partialSync", j.progress, DBPartialSync, BeginCreateSnapshot)
+	if j.progress.PartialSyncData == nil || j.progress.PartialSyncData.Table != "u" ||
+		j.progress.PartialSyncData.OldDestTableId != resyncDestTableId ||
+		j.progress.PartialSyncData.OldDestTableName != "t" {
+		t.Fatalf("PartialSyncData = %+v, want Table=u OldDestTableId=%d OldDestTableName=t",
+			j.progress.PartialSyncData, resyncDestTableId)
 	}
 	stored, _ := f.stored()
-	expectState(t, "persisted after renamed table partialSync", stored, DBFullSync, BeginCreateSnapshot)
+	if stored.PartialSyncData == nil || stored.PartialSyncData.OldDestTableId != resyncDestTableId ||
+		stored.PartialSyncData.OldDestTableName != "t" {
+		t.Fatalf("persisted PartialSyncData = %+v, want OldDestTableId=%d OldDestTableName=t",
+			stored.PartialSyncData, resyncDestTableId)
+	}
 }
 
 func makeMinimalThriftMetaForIngest(spec *base.Spec, tableId, partitionId, indexId int64, tableName, partitionRange string) *Meta {

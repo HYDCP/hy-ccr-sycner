@@ -167,11 +167,14 @@ func (s SubSyncState) String() string {
 }
 
 type JobPartialSyncData struct {
-	TableId      int64    `json:"table_id"`
-	Table        string   `json:"table"`
-	IsView       bool     `json:"is_view"`
-	PartitionIds []int64  `json:"partition_ids"`
-	Partitions   []string `json:"partitions"`
+	TableId              int64            `json:"table_id"`
+	Table                string           `json:"table"`
+	IsView               bool             `json:"is_view"`
+	PartitionIds         []int64          `json:"partition_ids"`
+	Partitions           []string         `json:"partitions"`
+	OldDestTableId       int64            `json:"old_dest_table_id,omitempty"`
+	OldDestTableName     string           `json:"old_dest_table_name,omitempty"`
+	ExpectedPartitionIds map[string]int64 `json:"expected_partition_ids,omitempty"`
 }
 
 type JobProgress struct {

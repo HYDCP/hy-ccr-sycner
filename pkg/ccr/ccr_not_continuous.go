@@ -105,9 +105,10 @@ func sortedDistinctIds(ids []int64) []int64 {
 // table, or the full sync (FullSyncInfo set) when the partitions are not of one source table or cannot be located.
 // It is persisted in the progress with the commit and until it is started, the names are resolved when it is started.
 type ccrResync struct {
-	TableId          int64   `json:"table_id,omitempty"`
-	DestPartitionIds []int64 `json:"dest_partition_ids,omitempty"`
-	FullSyncInfo     string  `json:"full_sync_info,omitempty"`
+	TableId          int64           `json:"table_id,omitempty"`
+	DestPartitionIds []int64         `json:"dest_partition_ids,omitempty"`
+	SrcPartitionIds  map[int64]int64 `json:"src_partition_ids,omitempty"`
+	FullSyncInfo     string          `json:"full_sync_info,omitempty"`
 }
 
 // planCcrResync maps the target partitions to sync again (the not continuous ones, or all of the transaction when the
@@ -127,6 +128,7 @@ func planCcrResync(notContinuous []int64, sources []*festruct.TCcrPartitionSourc
 	}
 
 	srcTableId := int64(-1)
+	srcPartitionIds := make(map[int64]int64, len(notContinuous))
 	for _, targetId := range notContinuous {
 		srcPartitionId, ok := srcPartitionOf[targetId]
 		if !ok {
@@ -144,8 +146,9 @@ func planCcrResync(notContinuous []int64, sources []*festruct.TCcrPartitionSourc
 				"the target partitions %v to sync again are of more than one source table", notContinuous)}
 		}
 		srcTableId = tableId
+		srcPartitionIds[targetId] = srcPartitionId
 	}
-	return &ccrResync{TableId: srcTableId, DestPartitionIds: notContinuous}
+	return &ccrResync{TableId: srcTableId, DestPartitionIds: notContinuous, SrcPartitionIds: srcPartitionIds}
 }
 
 // ccrResyncSnapshotParams names the partitions of a partial resync of the table. The names are those of the target,
@@ -156,6 +159,7 @@ func ccrResyncSnapshotParams(resync *ccrResync, table string,
 	partitionName func(int64) (string, error)) (*PartialSnapshotParams, error) {
 	names := make([]string, 0, len(resync.DestPartitionIds))
 	seen := make(map[string]bool, len(resync.DestPartitionIds))
+	var expectedPartitionIds map[string]int64
 	for _, partitionId := range resync.DestPartitionIds {
 		name, err := partitionName(partitionId)
 		if xerror.IsCategory(err, xerror.Meta) {
@@ -166,13 +170,29 @@ func ccrResyncSnapshotParams(resync *ccrResync, table string,
 		} else if err != nil {
 			return nil, err
 		}
+		if srcPartId := resync.SrcPartitionIds[partitionId]; srcPartId > 0 {
+			if expectedPartitionIds == nil {
+				expectedPartitionIds = make(map[string]int64, len(resync.DestPartitionIds))
+			}
+			if prev, exists := expectedPartitionIds[name]; exists && prev != srcPartId {
+				log.Warnf("partition name %s of table %s maps to multiple expected source partition ids (%d, %d), sync the whole table",
+					name, table, prev, srcPartId)
+				return &PartialSnapshotParams{TableId: resync.TableId, TableName: table, Replace: true}, nil
+			}
+			expectedPartitionIds[name] = srcPartId
+		}
 		if !seen[name] {
 			seen[name] = true
 			names = append(names, name)
 		}
 	}
 	sort.Strings(names)
-	return &PartialSnapshotParams{TableId: resync.TableId, TableName: table, Partitions: names}, nil
+	return &PartialSnapshotParams{
+		TableId:              resync.TableId,
+		TableName:            table,
+		Partitions:           names,
+		ExpectedPartitionIds: expectedPartitionIds,
+	}, nil
 }
 
 // mergeCcrResync returns the resync that covers both of the given ones, where nil means no resync. A resync is not
@@ -193,7 +213,21 @@ func mergeCcrResync(a, b *ccrResync) *ccrResync {
 			"the partitions to sync again are of more than one source table, %d and %d", a.TableId, b.TableId)}
 	}
 	ids := append(append([]int64(nil), a.DestPartitionIds...), b.DestPartitionIds...)
-	return &ccrResync{TableId: a.TableId, DestPartitionIds: sortedDistinctIds(ids)}
+	var srcPartitionIds map[int64]int64
+	if len(a.SrcPartitionIds) > 0 || len(b.SrcPartitionIds) > 0 {
+		srcPartitionIds = make(map[int64]int64, len(a.SrcPartitionIds)+len(b.SrcPartitionIds))
+		for k, v := range a.SrcPartitionIds {
+			srcPartitionIds[k] = v
+		}
+		for k, v := range b.SrcPartitionIds {
+			if prev, ok := srcPartitionIds[k]; ok && prev != v {
+				return &ccrResync{FullSyncInfo: fmt.Sprintf(
+					"target partition %d maps to different source partition ids (%d and %d)", k, prev, v)}
+			}
+			srcPartitionIds[k] = v
+		}
+	}
+	return &ccrResync{TableId: a.TableId, DestPartitionIds: sortedDistinctIds(ids), SrcPartitionIds: srcPartitionIds}
 }
 
 // planCcrNotContinuousResync plans to sync again the not continuous partitions the target FE told for a committed
@@ -318,5 +352,6 @@ func (j *Job) startCcrResyncInternal(resync *ccrResync) error {
 	j.progress.CcrResync = nil
 	log.Warnf("start to sync table %s partitions %v again (replace: %t), they did not continue the ccr sources",
 		params.TableName, params.Partitions, params.Replace)
-	return j.NewPartialSnapshot(params.TableId, params.TableName, params.Partitions, params.Replace, params.IsView)
+	return j.newPartialSnapshotWithMeta(params.TableId, params.TableName, params.Partitions, params.Replace, params.IsView,
+		0, "", params.ExpectedPartitionIds)
 }
