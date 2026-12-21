@@ -238,7 +238,7 @@ func (j *Job) planCcrNotContinuousResync(commitSeq, txnId int64, notContinuous [
 		return nil
 	}
 	if !*resyncNotContinuousPartitions {
-		log.Warnf("the target FE reported that txn %d of commit seq %d did not continue the ccr sources of target "+
+		log.Debugf("the target FE reported that txn %d of commit seq %d did not continue the ccr sources of target "+
 			"partitions %v, the resync is switched off", txnId, commitSeq, notContinuous)
 		return nil
 	}

@@ -60,9 +60,13 @@ func buildGenericHandleMethod[T record.Record](handle JobHandle[T]) HandleFn {
 
 		tableId := value.GetTableId()
 		var committed bool
-		if binlog.GetType() == festruct.TBinlogType_DROP_TABLE {
+		switch binlog.GetType() {
+		case festruct.TBinlogType_DROP_TABLE:
 			committed = job.isDropTableBinlogCommitted(tableId, progress.CommitSeq)
-		} else {
+		case festruct.TBinlogType_REPLACE_TABLE:
+			// REPLACE_TABLE involves two tables and handles its own per-table sync check inside Handle.
+			_, committed = job.Extra.AppliedBinlogs[progress.CommitSeq]
+		default:
 			committed = job.IsBinlogCommitted(tableId, progress.CommitSeq)
 		}
 		if committed {

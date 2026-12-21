@@ -2,6 +2,7 @@ package handle
 
 import (
 	"fmt"
+	"math"
 
 	"github.com/selectdb/ccr_syncer/pkg/ccr"
 	"github.com/selectdb/ccr_syncer/pkg/ccr/record"
@@ -50,8 +51,8 @@ func (h *ReplaceTableHandle) Handle(j *ccr.Job, commitSeq int64, record *record.
 		// if original table already committed, new partial snapshot with the new table
 		// if new table already committed, new partial snapshot with the original table
 		// if both table are committed, skip this binlog
-		originTableSynced := j.GetJobProgress().TableCommitSeqMap[record.OriginTableId] >= commitSeq
-		newTableSynced := j.GetJobProgress().TableCommitSeqMap[record.NewTableId] >= commitSeq
+		originTableSynced := j.IsTableSyncedForReplace(record.OriginTableId, commitSeq)
+		newTableSynced := j.IsTableSyncedForReplace(record.NewTableId, commitSeq)
 		if originTableSynced && newTableSynced {
 			log.Infof("filter replace table binlog, both tables are synced, origin table %s id: %d, new table %s id: %d, commit seq: %d",
 				record.OriginTableName, record.OriginTableId, record.NewTableName, record.NewTableId, commitSeq)
@@ -59,6 +60,9 @@ func (h *ReplaceTableHandle) Handle(j *ccr.Job, commitSeq int64, record *record.
 		} else if originTableSynced && !record.SwapTable {
 			log.Infof("filter replace table binlog, the origin table %s id %d already synced, commit seq: %d, swap = false",
 				record.OriginTableName, record.OriginTableId, commitSeq)
+			if j.GetJobProgress().TableCommitSeqMap[record.OriginTableId] == math.MaxInt64 {
+				delete(j.GetJobProgress().TableCommitSeqMap, record.OriginTableId)
+			}
 			return nil
 		} else if originTableSynced && record.SwapTable {
 			log.Infof("force new partial snapshot, origin table %s id %d already synced, commit seq: %d",
@@ -67,6 +71,9 @@ func (h *ReplaceTableHandle) Handle(j *ccr.Job, commitSeq int64, record *record.
 		} else if newTableSynced && !record.SwapTable {
 			log.Infof("filter replace table binlog, the new table %s id %d already synced, commit seq: %d, swap = false",
 				record.NewTableName, record.NewTableId, commitSeq)
+			if j.GetJobProgress().TableCommitSeqMap[record.OriginTableId] == math.MaxInt64 {
+				delete(j.GetJobProgress().TableCommitSeqMap, record.OriginTableId)
+			}
 			return nil
 		} else if newTableSynced && record.SwapTable {
 			log.Infof("force new partial snapshot, new table %s id %d already synced, commit seq: %d",
@@ -75,8 +82,10 @@ func (h *ReplaceTableHandle) Handle(j *ccr.Job, commitSeq int64, record *record.
 		}
 	}
 
-	toName := record.OriginTableName
-	fromName := record.NewTableName
+	fromName, toName, err := j.PrepareDestReplaceTables(record)
+	if err != nil {
+		return err
+	}
 	if err := j.IDest.ReplaceTable(fromName, toName, record.SwapTable); err != nil {
 		return err
 	}
@@ -93,6 +102,7 @@ func (h *ReplaceTableHandle) Handle(j *ccr.Job, commitSeq int64, record *record.
 		j.GetJobProgress().TableNameMapping[record.NewTableId] = record.OriginTableName
 		delete(j.GetJobProgress().TableNameMapping, record.OriginTableId)
 		delete(j.GetJobProgress().TableMapping, record.OriginTableId)
+		delete(j.GetJobProgress().TableCommitSeqMap, record.OriginTableId)
 	}
 
 	return nil

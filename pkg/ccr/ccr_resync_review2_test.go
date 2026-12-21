@@ -1080,9 +1080,9 @@ func TestCcrResyncPersistRestoreRefusesToOverwriteNewUnrelatedTable(t *testing.T
 }
 
 func TestCcrResyncRenameThenRecreateSameNameTable(t *testing.T) {
-	// P2-3: Source renames t (1001) -> u and creates a new table t (1002) before backup.
-	// Backup of "t" succeeds with id 1002 != 1001; GetSnapshotInfo must detect original table 1001
-	// was renamed to u and reuse targeted rename cleanup instead of falling back to full sync.
+	// Source renames t (1001) -> u and creates a new table t (1002) before backup.
+	// Backup of "t" succeeds with id 1002 != 1001; GetSnapshotInfo keeps the baseline full-sync
+	// fallback so REPLACE TABLE (swap=true/false) and same-name table id changes never regress.
 	dest := newFakeDestCluster(map[int64]string{resyncDestTableId: "t"})
 	f := newResyncFixture(t)
 	f.srcMeta.tableNames[resyncSrcTableId] = "u"
@@ -1093,24 +1093,9 @@ func TestCcrResyncRenameThenRecreateSameNameTable(t *testing.T) {
 	fe := &fakeE2EFeRpc{
 		fakeReviewFeRpc: &fakeReviewFeRpc{fakeResyncFeRpc: f.fe, nextTxnId: 500},
 		dest:            dest,
-	}
-	getSnapCount := 0
-	fe.onGetSnapshot = func(string) (*festruct.TGetSnapshotResult_, error) {
-		getSnapCount++
-		if getSnapCount == 1 {
+		onGetSnapshot: func(string) (*festruct.TGetSnapshotResult_, error) {
 			return makeSnapshotResp(t, 102, "t", resyncSrcTableId+1, map[string]int64{"p1": 4999}), nil
-		}
-		return makeSnapshotResp(t, 103, "u", resyncSrcTableId, map[string]int64{"p1": 4001}), nil
-	}
-	fe.onRestore = func(req *rpc.RestoreSnapshotRequest) (*festruct.TRestoreSnapshotResult_, error) {
-		for _, ref := range req.TableRefs {
-			if ref.IsSetAliasName() && ref.GetAliasName() != "" {
-				dest.createTable(ref.GetAliasName())
-			}
-		}
-		resp := festruct.NewTRestoreSnapshotResult_()
-		resp.Status = &tstatus.TStatus{StatusCode: tstatus.TStatusCode_OK}
-		return resp, nil
+		},
 	}
 	f.factory = NewFactory(
 		&fakeE2ERpcFactory{fe: fe},
@@ -1133,19 +1118,12 @@ func TestCcrResyncRenameThenRecreateSameNameTable(t *testing.T) {
 	if err := j.startCcrResync(); err != nil {
 		t.Fatalf("startCcrResync: %v", err)
 	}
-	for step := 0; step < 20 && j.progress.SyncState == DBPartialSync; step++ {
+	for step := 0; step < 10 && j.progress.SyncState == DBPartialSync; step++ {
 		if err := j.partialSync(); err != nil {
 			t.Fatalf("partialSync step %d: %v", step, err)
 		}
 	}
-	expectState(t, "after rename+recreate resync", j.progress, DBTablesIncrementalSync, Done)
-	gotTables := dest.snapshotTables()
-	if len(gotTables) != 1 {
-		t.Fatalf("dest tables = %v, want only renamed u (old t cleaned)", gotTables)
-	}
-	if _, ok := dest.idByName("u"); !ok {
-		t.Fatalf("renamed table u missing: %v", gotTables)
-	}
+	expectState(t, "after table id mismatch", j.progress, DBFullSync, BeginCreateSnapshot)
 }
 
 func TestCcrResyncRenamedViewFallsBackToFullSync(t *testing.T) {

@@ -76,6 +76,72 @@ func (s *fakeHandleSpecer) DropTable(tableName string, force bool) error {
 	return nil
 }
 
+func (s *fakeHandleSpecer) CheckTableExistsByName(tableName string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, name := range s.tables {
+		if name == tableName {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (s *fakeHandleSpecer) RenameTableWithName(oldName, newName string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id, name := range s.tables {
+		if name == oldName {
+			s.tables[id] = newName
+			return nil
+		}
+	}
+	return nil
+}
+
+func (s *fakeHandleSpecer) ReplaceTable(fromName, toName string, swap bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var fromId, toId int64
+	for id, name := range s.tables {
+		if name == fromName {
+			fromId = id
+		}
+		if name == toName {
+			toId = id
+		}
+	}
+	if swap {
+		s.tables[fromId] = toName
+		s.tables[toId] = fromName
+	} else {
+		delete(s.tables, toId)
+		s.tables[fromId] = toName
+	}
+	return nil
+}
+
+func (m *fakeHandleMeta) GetTables() (map[int64]*ccr.TableMeta, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make(map[int64]*ccr.TableMeta, len(m.tables))
+	for id, n := range m.tables {
+		out[id] = &ccr.TableMeta{Id: id, Name: n}
+	}
+	return out, nil
+}
+
+func (m *fakeHandleMeta) GetTableId(tableName string) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for id, n := range m.tables {
+		if n == tableName {
+			return id, nil
+		}
+	}
+	return 0, nil
+}
+
 type fakeHandleSpecerFactory struct {
 	spec *fakeHandleSpecer
 }
@@ -171,5 +237,88 @@ func TestDropTableHandleVerifiesMappedDestTable(t *testing.T) {
 	}
 	if jp.TableMapping[1001] != 2001 {
 		t.Fatalf("TableMapping lost on error: %v", jp.TableMapping)
+	}
+}
+
+func TestReplaceTableHandleVerifiesMappedDestTables(t *testing.T) {
+	db, err := storage.NewSQLiteDB(filepath.Join(t.TempDir(), "replace_handle.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	tables := map[int64]string{2001: "t", 2002: "u", 9001: "v"}
+	srcMeta := &fakeHandleMeta{tables: map[int64]string{}}
+	destMeta := &fakeHandleMeta{tables: tables}
+	specer := &fakeHandleSpecer{tables: tables}
+	factory := ccr.NewFactory(
+		&fakeHandleRpcFactory{},
+		&fakeHandleMetaFactory{src: srcMeta, dest: destMeta},
+		&fakeHandleSpecerFactory{spec: specer},
+		&fakeHandleThriftFactory{},
+	)
+	p := ccr.NewJobProgress("replace_handle_job", ccr.DBSync, db)
+	p.SyncState = ccr.DBTablesIncrementalSync
+	p.SubSyncState = ccr.Done
+	p.CommitSeq = 102
+	p.PrevCommitSeq = 100
+	p.TableMapping = map[int64]int64{1001: 2001, 1002: 2002}
+	p.TableNameMapping = map[int64]string{1001: "t", 1002: "u"}
+	p.TableCommitSeqMap = map[int64]int64{1001: math.MaxInt64}
+	p.Persist()
+
+	jobCfg, err := json.Marshal(map[string]any{
+		"name":      "replace_handle_job",
+		"sync_type": ccr.DBSync,
+		"src":       base.Spec{Frontend: base.Frontend{Host: "src", Port: "9030", ThriftPort: "9020"}, Database: "src_db"},
+		"dest":      base.Spec{Frontend: base.Frontend{Host: "dest", Port: "9030", ThriftPort: "9020"}, Database: "dest_db"},
+	})
+	if err != nil {
+		t.Fatalf("marshal job: %v", err)
+	}
+	job, err := ccr.NewJobFromJson(string(jobCfg), db, factory)
+	if err != nil {
+		t.Fatalf("NewJobFromJson: %v", err)
+	}
+	if err := job.RecoverJobProgressForTest(); err != nil {
+		t.Fatalf("RecoverJobProgressForTest: %v", err)
+	}
+
+	raw, err := json.Marshal(&record.ReplaceTableRecord{
+		OriginTableId:   1001,
+		OriginTableName: "v",
+		NewTableId:      1002,
+		NewTableName:    "u",
+		SwapTable:       false,
+	})
+	if err != nil {
+		t.Fatalf("marshal ReplaceTableRecord: %v", err)
+	}
+	data := string(raw)
+	seq := int64(102)
+	typ := festruct.TBinlogType_REPLACE_TABLE
+	binlog := &festruct.TBinlog{CommitSeq: &seq, Type: &typ, Data: &data}
+
+	// Case 1: unrelated independent table v:9001 exists -> must refuse and keep all tables & mappings intact.
+	if err := ccr.HandleBinlog(job, binlog); err == nil {
+		t.Fatalf("expected error refusing to overwrite independent table v:9001 in generic ReplaceTableHandle")
+	}
+	if tables[2001] != "t" || tables[2002] != "u" || tables[9001] != "v" {
+		t.Fatalf("dest tables modified unexpectedly: %v", tables)
+	}
+
+	// Case 2: remove unrelated v:9001 -> generic ReplaceTableHandle must execute under MaxInt64 sentinel,
+	// leave {2002: v}, and clean up 1001 from TableMapping and TableCommitSeqMap.
+	delete(tables, 9001)
+	if err := ccr.HandleBinlog(job, binlog); err != nil {
+		t.Fatalf("HandleBinlog(REPLACE_TABLE) without conflict: %v", err)
+	}
+	if len(tables) != 1 || tables[2002] != "v" {
+		t.Fatalf("dest tables = %v, want only {2002: v}", tables)
+	}
+	jp := job.GetJobProgress()
+	if _, ok := jp.TableMapping[1001]; ok {
+		t.Fatalf("TableMapping still contains 1001")
+	}
+	if _, ok := jp.TableCommitSeqMap[1001]; ok {
+		t.Fatalf("TableCommitSeqMap still contains 1001")
 	}
 }
