@@ -353,5 +353,5 @@ func (j *Job) startCcrResyncInternal(resync *ccrResync) error {
 	log.Warnf("start to sync table %s partitions %v again (replace: %t), they did not continue the ccr sources",
 		params.TableName, params.Partitions, params.Replace)
 	return j.newPartialSnapshotWithMeta(params.TableId, params.TableName, params.Partitions, params.Replace, params.IsView,
-		0, "", params.ExpectedPartitionIds)
+		false, 0, "", params.ExpectedPartitionIds)
 }

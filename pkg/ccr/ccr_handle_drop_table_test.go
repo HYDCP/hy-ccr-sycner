@@ -18,6 +18,7 @@ package ccr_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"math"
 	"path/filepath"
 	"sync"
@@ -320,5 +321,127 @@ func TestReplaceTableHandleVerifiesMappedDestTables(t *testing.T) {
 	}
 	if _, ok := jp.TableCommitSeqMap[1001]; ok {
 		t.Fatalf("TableCommitSeqMap still contains 1001")
+	}
+}
+
+// Exercises the registered pkg/ccr/handle ReplaceTableHandle.IsBinlogCommitted retry & restart
+// path (used by cmd/ccr_syncer regardless of feature_seperated_handles): a pre-DDL conflict on
+// independent table v:9001 must NOT trigger DBFullSync on Rollback + replay, and must complete
+// once v:9001 is removed.
+func TestReplaceTableHandleConflictRetryAndRestartProtectsIndependentTable(t *testing.T) {
+	for _, seperatedHandles := range []bool{false, true} {
+		for _, withRestart := range []bool{false, true} {
+			name := fmt.Sprintf("seperated=%t/restart=%t", seperatedHandles, withRestart)
+			t.Run(name, func(t *testing.T) {
+				defer ccr.SetFeatureSeperatedHandlesForTest(seperatedHandles)()
+
+				db, err := storage.NewSQLiteDB(filepath.Join(t.TempDir(), "replace_retry.db"))
+				if err != nil {
+					t.Fatalf("open sqlite: %v", err)
+				}
+				tables := map[int64]string{2001: "t", 2002: "u", 9001: "v"}
+				srcMeta := &fakeHandleMeta{tables: map[int64]string{}}
+				destMeta := &fakeHandleMeta{tables: tables}
+				specer := &fakeHandleSpecer{tables: tables}
+				factory := ccr.NewFactory(
+					&fakeHandleRpcFactory{},
+					&fakeHandleMetaFactory{src: srcMeta, dest: destMeta},
+					&fakeHandleSpecerFactory{spec: specer},
+					&fakeHandleThriftFactory{},
+				)
+
+				p := ccr.NewJobProgress("replace_retry_job", ccr.DBSync, db)
+				p.SyncState = ccr.DBTablesIncrementalSync
+				p.SubSyncState = ccr.Done
+				p.CommitSeq = 101
+				p.PrevCommitSeq = 101
+				p.TableMapping = map[int64]int64{1001: 2001, 1002: 2002}
+				p.TableNameMapping = map[int64]string{1001: "t", 1002: "u"}
+				p.TableCommitSeqMap = map[int64]int64{1001: math.MaxInt64}
+				p.Persist()
+
+				jobCfg, err := json.Marshal(map[string]any{
+					"name":      "replace_retry_job",
+					"sync_type": ccr.DBSync,
+					"src":       base.Spec{Frontend: base.Frontend{Host: "src", Port: "9030", ThriftPort: "9020"}, Database: "src_db"},
+					"dest":      base.Spec{Frontend: base.Frontend{Host: "dest", Port: "9030", ThriftPort: "9020"}, Database: "dest_db"},
+				})
+				if err != nil {
+					t.Fatalf("marshal job: %v", err)
+				}
+				newLoadedJob := func() *ccr.Job {
+					j, err := ccr.NewJobFromJson(string(jobCfg), db, factory)
+					if err != nil {
+						t.Fatalf("NewJobFromJson: %v", err)
+					}
+					if err := j.RecoverJobProgressForTest(); err != nil {
+						t.Fatalf("RecoverJobProgressForTest: %v", err)
+					}
+					return j
+				}
+				job := newLoadedJob()
+
+				raw, err := json.Marshal(&record.ReplaceTableRecord{
+					OriginTableId:   1001,
+					OriginTableName: "v",
+					NewTableId:      1002,
+					NewTableName:    "u",
+					SwapTable:       false,
+				})
+				if err != nil {
+					t.Fatalf("marshal ReplaceTableRecord: %v", err)
+				}
+				data := string(raw)
+				seq := int64(102)
+				typ := festruct.TBinlogType_REPLACE_TABLE
+				binlog := &festruct.TBinlog{CommitSeq: &seq, Type: &typ, Data: &data}
+
+				// Attempt 1: fails before DDL and persists ReplaceTableConflict.
+				if err := job.HandleBinlogForTest(binlog); err == nil {
+					t.Fatalf("expected attempt 1 to fail on independent v:9001")
+				}
+
+				// Rollback + repeated retries (optionally across restart) must NOT enter DBFullSync.
+				for round := 0; round < 2; round++ {
+					if withRestart {
+						job = newLoadedJob()
+					}
+					job.GetJobProgress().Rollback()
+					if withRestart {
+						job = newLoadedJob()
+					}
+					if err := job.HandleBinlogForTest(binlog); err == nil {
+						t.Fatalf("round %d expected replay to keep failing on independent v:9001", round)
+					}
+					if job.GetJobProgress().SyncState == ccr.DBFullSync {
+						t.Fatalf("round %d unexpectedly triggered DBFullSync", round)
+					}
+					if tables[2001] != "t" || tables[2002] != "u" || tables[9001] != "v" || len(tables) != 3 {
+						t.Fatalf("round %d dest tables modified unexpectedly: %v", round, tables)
+					}
+				}
+
+				// Remove independent v:9001 -> next replay succeeds and clears ReplaceTableConflict.
+				delete(tables, 9001)
+				if withRestart {
+					job = newLoadedJob()
+				}
+				job.GetJobProgress().Rollback()
+				if err := job.HandleBinlogForTest(binlog); err != nil {
+					t.Fatalf("expected replay to succeed after conflict resolved: %v", err)
+				}
+				job.GetJobProgress().Done()
+				if len(tables) != 1 || tables[2002] != "v" {
+					t.Fatalf("final dest tables = %v, want only {2002: v}", tables)
+				}
+				stored, err := ccr.NewJobProgressFromJson("replace_retry_job", db)
+				if err != nil {
+					t.Fatalf("load persisted progress: %v", err)
+				}
+				if stored.ReplaceTableConflict != nil {
+					t.Fatalf("persisted ReplaceTableConflict not cleared: %+v", stored.ReplaceTableConflict)
+				}
+			})
+		}
 	}
 }

@@ -172,9 +172,23 @@ type JobPartialSyncData struct {
 	IsView               bool             `json:"is_view"`
 	PartitionIds         []int64          `json:"partition_ids"`
 	Partitions           []string         `json:"partitions"`
+	Renamed              bool             `json:"renamed,omitempty"`
 	OldDestTableId       int64            `json:"old_dest_table_id,omitempty"`
 	OldDestTableName     string           `json:"old_dest_table_name,omitempty"`
 	ExpectedPartitionIds map[string]int64 `json:"expected_partition_ids,omitempty"`
+}
+
+type ReplaceTableConflict struct {
+	CommitSeq       int64  `json:"commit_seq"`
+	SrcTableId      int64  `json:"src_table_id"`
+	TargetTableName string `json:"target_table_name"`
+	ExpectedDestId  int64  `json:"expected_dest_id"`
+	ConflictDestId  int64  `json:"conflict_dest_id"`
+}
+
+type PendingDropDestTable struct {
+	DestTableId   int64  `json:"dest_table_id"`
+	DestTableName string `json:"dest_table_name"`
 }
 
 type JobProgress struct {
@@ -213,6 +227,16 @@ type JobProgress struct {
 	// restore reuse: the resync of the not continuous partitions of the committed txn, persisted with the commit and
 	// cleared when it is started, so that a restart in between still starts it
 	CcrResync *ccrResync `json:"ccr_resync,omitempty"`
+
+	// Persisted when a DB-level REPLACE_TABLE binlog is rejected before executing any target DDL
+	// due to a confirmed target table name conflict. Prevents automatic retry / restart recovery
+	// from treating the binlog as unknown state and triggering a full sync that would overwrite it.
+	ReplaceTableConflict *ReplaceTableConflict `json:"replace_table_conflict,omitempty"`
+
+	// Managed destination tables that may become orphaned after a fallback DBFullSync when
+	// CleanTables is false. Re-verified against the rebuilt TableMapping and live dest table
+	// ID/name before dropping in fullSync PersistRestoreInfo.
+	PendingDropDestTables []PendingDropDestTable `json:"pending_drop_dest_tables,omitempty"`
 
 	// The shadow indexes of the pending schema changes
 	ShadowIndexes map[int64]int64 `json:"shadow_index_map,omitempty"`
@@ -423,6 +447,7 @@ func (j *JobProgress) Done() {
 
 	j.SubSyncState = Done
 	j.PrevCommitSeq = j.CommitSeq
+	j.ReplaceTableConflict = nil
 
 	j.Persist()
 }

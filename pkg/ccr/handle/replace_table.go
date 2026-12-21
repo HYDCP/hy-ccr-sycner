@@ -18,14 +18,7 @@ type ReplaceTableHandle struct {
 }
 
 func (h *ReplaceTableHandle) IsBinlogCommitted(j *ccr.Job, r *record.ReplaceTableRecord) (bool, error) {
-	if j.SyncType == ccr.TableSync {
-		// A table sync job only switches to the new src table id and starts a full sync, it
-		// changes nothing in the dest cluster, so handle the binlog again.
-		return false, nil
-	}
-
-	// We can't determine whether the binlog is committed or not, trigger full sync.
-	return true, j.NewSnapshot(j.GetJobProgress().UnknownCommitSeq, "the REPLACE_TABLE binlog state is unknown")
+	return j.IsReplaceTableBinlogCommitted(j.GetJobProgress().UnknownCommitSeq, r)
 }
 
 func (h *ReplaceTableHandle) IsIdempotent() bool {
@@ -82,7 +75,7 @@ func (h *ReplaceTableHandle) Handle(j *ccr.Job, commitSeq int64, record *record.
 		}
 	}
 
-	fromName, toName, err := j.PrepareDestReplaceTables(record)
+	fromName, toName, err := j.PrepareDestReplaceTables(commitSeq, record)
 	if err != nil {
 		return err
 	}

@@ -162,6 +162,7 @@ type fakeE2ESpecer struct {
 	dest           *fakeDestCluster
 	onCreatePart   func(snapshotName, table string, partitions []string) error
 	onCreateFull   func(snapshotName string, tables []string) error
+	onGetAllTables func() ([]string, error)
 	onDropTable    func(tableName string) error
 	backupFinished bool
 }
@@ -171,6 +172,9 @@ func (s *fakeE2ESpecer) GetValidRestoreJob(string) (string, error) { return "", 
 func (s *fakeE2ESpecer) CheckBackupFinished(string) (bool, error)  { return true, nil }
 func (s *fakeE2ESpecer) CheckRestoreFinished(string) (bool, error) { return true, nil }
 func (s *fakeE2ESpecer) GetAllTables() ([]string, error) {
+	if s.onGetAllTables != nil {
+		return s.onGetAllTables()
+	}
 	if s.isSrc {
 		return []string{"u"}, nil
 	}
@@ -281,7 +285,7 @@ func (m *fakeE2EMeta) GetTables() (map[int64]*TableMeta, error) {
 	if m.dest != nil {
 		out := make(map[int64]*TableMeta)
 		for id, name := range m.dest.snapshotTables() {
-			out[id] = &TableMeta{Id: id, Name: name}
+			out[id] = &TableMeta{Id: id, Name: name, Type: record.TableTypeOlap}
 		}
 		return out, nil
 	}
@@ -289,7 +293,7 @@ func (m *fakeE2EMeta) GetTables() (map[int64]*TableMeta, error) {
 	defer m.mu.Unlock()
 	out := make(map[int64]*TableMeta, len(m.tableNames))
 	for id, name := range m.tableNames {
-		out[id] = &TableMeta{Id: id, Name: name}
+		out[id] = &TableMeta{Id: id, Name: name, Type: record.TableTypeOlap}
 	}
 	return out, nil
 }
@@ -340,11 +344,19 @@ func (f *fakeE2EMetaFactory) NewMeta(spec *base.Spec) Metaer {
 type fakeE2EFeRpc struct {
 	*fakeReviewFeRpc
 	dest             *fakeDestCluster
+	onGetBinlog      func(commitSeq int64) (*festruct.TGetBinlogResult_, error)
 	onGetSnapshot    func(snapshotName string) (*festruct.TGetSnapshotResult_, error)
 	onRestore        func(req *rpc.RestoreSnapshotRequest) (*festruct.TRestoreSnapshotResult_, error)
 	restoreCalls     int
 	lastRestoreReq   *rpc.RestoreSnapshotRequest
 	getSnapshotCalls int
+}
+
+func (f *fakeE2EFeRpc) GetBinlog(spec *base.Spec, commitSeq int64, batchSize int64) (*festruct.TGetBinlogResult_, error) {
+	if f.onGetBinlog != nil {
+		return f.onGetBinlog(commitSeq)
+	}
+	return f.fakeReviewFeRpc.GetBinlog(spec, commitSeq, batchSize)
 }
 
 func (f *fakeE2EFeRpc) GetSnapshot(spec *base.Spec, snapshotName string, compress bool) (*festruct.TGetSnapshotResult_, error) {
@@ -434,6 +446,9 @@ func makeSnapshotResp(t *testing.T, commitSeq int64, tableName string, tableId i
 				"id":         tableId,
 				"partitions": parts,
 			},
+		},
+		"new_backup_objects": map[string]any{
+			"views": []any{},
 		},
 		"table_commit_seq_map": map[string]int64{
 			fmt.Sprintf("%d", tableId): commitSeq,
@@ -1001,81 +1016,143 @@ func TestCcrResyncUnchangedPartitionIdStaysPartitionSync(t *testing.T) {
 }
 
 func TestCcrResyncPersistRestoreRefusesToOverwriteNewUnrelatedTable(t *testing.T) {
-	// P2-2: While rename partial sync (t -> u) runs, an unrelated table u:9001 is created on target.
-	// PersistRestoreInfo must re-check u's ID before ReplaceTable and stop without touching u:9001 or t:2001.
-	dest := newFakeDestCluster(map[int64]string{resyncDestTableId: "t"})
-	f := newResyncFixture(t)
-	f.srcMeta.tableNames[resyncSrcTableId] = "u"
-	f.destMeta.partitionNames[3001] = "p1"
-
-	srcSpec := &fakeE2ESpecer{
-		isSrc: true,
-		onCreatePart: func(snapshotName, table string, partitions []string) error {
-			if table == "t" {
-				return base.ErrBackupTableNotFound
-			}
-			return nil
+	// While rename partial sync (t -> u) runs, an unrelated table u:9001 is created on target.
+	// PersistRestoreInfo must re-check u's ID before ReplaceTable and stop without touching u:9001,
+	// even when OldDestTableId is 0 (old target table already gone, or new table with inverted
+	// index not yet in TableMapping) and across a restart after rename detection.
+	cases := []struct {
+		name           string
+		initialDest    map[int64]string
+		initialMapping map[int64]int64
+		withRestart    bool
+		expectOldTable bool
+	}{
+		{
+			name:           "old_dest_table_present",
+			initialDest:    map[int64]string{resyncDestTableId: "t"},
+			initialMapping: map[int64]int64{resyncSrcTableId: resyncDestTableId},
+			withRestart:    true,
+			expectOldTable: true,
+		},
+		{
+			name:           "old_dest_table_already_gone",
+			initialDest:    map[int64]string{},
+			initialMapping: map[int64]int64{resyncSrcTableId: resyncDestTableId},
+			withRestart:    true,
+			expectOldTable: false,
+		},
+		{
+			name:           "new_table_without_mapping_inverted_index",
+			initialDest:    map[int64]string{},
+			initialMapping: map[int64]int64{},
+			withRestart:    true,
+			expectOldTable: false,
 		},
 	}
-	destSpec := &fakeE2ESpecer{dest: dest}
-	fe := &fakeE2EFeRpc{
-		fakeReviewFeRpc: &fakeReviewFeRpc{fakeResyncFeRpc: f.fe, nextTxnId: 500},
-		dest:            dest,
-		onGetSnapshot: func(string) (*festruct.TGetSnapshotResult_, error) {
-			return makeSnapshotResp(t, 102, "u", resyncSrcTableId, map[string]int64{"p1": 4001}), nil
-		},
-		onRestore: func(req *rpc.RestoreSnapshotRequest) (*festruct.TRestoreSnapshotResult_, error) {
-			for _, ref := range req.TableRefs {
-				if ref.IsSetAliasName() && ref.GetAliasName() != "" {
-					dest.createTable(ref.GetAliasName())
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dest := newFakeDestCluster(tc.initialDest)
+			dest.nextTableId = 3000
+			f := newResyncFixture(t)
+			f.srcMeta.tableNames[resyncSrcTableId] = "u"
+			f.destMeta.partitionNames[3001] = "p1"
+
+			srcSpec := &fakeE2ESpecer{
+				isSrc: true,
+				onCreatePart: func(snapshotName, table string, partitions []string) error {
+					if table == "t" {
+						return base.ErrBackupTableNotFound
+					}
+					return nil
+				},
+			}
+			destSpec := &fakeE2ESpecer{dest: dest}
+			fe := &fakeE2EFeRpc{
+				fakeReviewFeRpc: &fakeReviewFeRpc{fakeResyncFeRpc: f.fe, nextTxnId: 500},
+				dest:            dest,
+				onGetSnapshot: func(string) (*festruct.TGetSnapshotResult_, error) {
+					return makeSnapshotResp(t, 102, "u", resyncSrcTableId, map[string]int64{"p1": 4001}), nil
+				},
+				onRestore: func(req *rpc.RestoreSnapshotRequest) (*festruct.TRestoreSnapshotResult_, error) {
+					for _, ref := range req.TableRefs {
+						if ref.IsSetAliasName() && ref.GetAliasName() != "" {
+							dest.createTable(ref.GetAliasName())
+						}
+					}
+					// Unrelated table u:9001 appears on target during restore!
+					dest.mu.Lock()
+					dest.tables[9001] = "u"
+					dest.mu.Unlock()
+					resp := festruct.NewTRestoreSnapshotResult_()
+					resp.Status = &tstatus.TStatus{StatusCode: tstatus.TStatusCode_OK}
+					return resp, nil
+				},
+			}
+			f.factory = NewFactory(
+				&fakeE2ERpcFactory{fe: fe},
+				&fakeE2EMetaFactory{
+					src:  &fakeE2EMeta{fakeResyncMeta: f.srcMeta},
+					dest: &fakeE2EMeta{fakeResyncMeta: f.destMeta, dest: dest},
+				},
+				&fakeE2ESpecerFactory{src: srcSpec, dest: destSpec},
+				&fakeReviewThriftMetaFactory{env: f.env},
+			)
+
+			j := f.newJob(DBSync, "", "", nil)
+			j.progress.TableMapping = tc.initialMapping
+			j.progress.TableNameMapping = map[int64]string{resyncSrcTableId: "t"}
+			j.progress.Persist()
+
+			if err := j.NewPartialSnapshot(resyncSrcTableId, "t", nil, true, false); err != nil {
+				t.Fatalf("NewPartialSnapshot: %v", err)
+			}
+			// Step 1: backup of "t" hits ErrBackupTableNotFound -> detects rename t -> u and persists Renamed=true.
+			if err := j.partialSync(); err != nil {
+				t.Fatalf("partialSync rename detection: %v", err)
+			}
+			if !j.progress.PartialSyncData.Renamed || j.progress.PartialSyncData.Table != "u" {
+				t.Fatalf("expected Renamed=true and Table=u, got %+v", j.progress.PartialSyncData)
+			}
+			if !tc.expectOldTable && j.progress.PartialSyncData.OldDestTableId != 0 {
+				t.Fatalf("expected OldDestTableId=0, got %d", j.progress.PartialSyncData.OldDestTableId)
+			}
+
+			if tc.withRestart {
+				j = f.restart(j)
+				if !j.progress.PartialSyncData.Renamed {
+					t.Fatalf("Renamed flag lost across restart: %+v", j.progress.PartialSyncData)
 				}
 			}
-			// Unrelated table u:9001 appears on target during restore!
-			dest.mu.Lock()
-			dest.tables[9001] = "u"
-			dest.mu.Unlock()
-			resp := festruct.NewTRestoreSnapshotResult_()
-			resp.Status = &tstatus.TStatus{StatusCode: tstatus.TStatusCode_OK}
-			return resp, nil
-		},
-	}
-	f.factory = NewFactory(
-		&fakeE2ERpcFactory{fe: fe},
-		&fakeE2EMetaFactory{
-			src:  &fakeE2EMeta{fakeResyncMeta: f.srcMeta},
-			dest: &fakeE2EMeta{fakeResyncMeta: f.destMeta, dest: dest},
-		},
-		&fakeE2ESpecerFactory{src: srcSpec, dest: destSpec},
-		&fakeReviewThriftMetaFactory{env: f.env},
-	)
 
-	j := f.newJob(DBSync, "", "", &ccrResync{
-		TableId:          resyncSrcTableId,
-		DestPartitionIds: []int64{3001},
-		SrcPartitionIds:  map[int64]int64{3001: 4001},
-	})
-	j.progress.TableNameMapping = map[int64]string{resyncSrcTableId: "t"}
-	j.progress.Persist()
-
-	if err := j.startCcrResync(); err != nil {
-		t.Fatalf("startCcrResync: %v", err)
-	}
-	var gotErr error
-	for step := 0; step < 15 && j.progress.SyncState == DBPartialSync; step++ {
-		if err := j.partialSync(); err != nil {
-			gotErr = err
-			break
-		}
-	}
-	if gotErr == nil {
-		t.Fatalf("expected PersistRestoreInfo to refuse overwriting unrelated table u:9001")
-	}
-	gotTables := dest.snapshotTables()
-	if gotTables[9001] != "u" || gotTables[resyncDestTableId] != "t" {
-		t.Fatalf("expected u:9001 and t:2001 intact, got %v", gotTables)
-	}
-	if len(j.progress.TableAliases) == 0 {
-		t.Fatalf("expected TableAliases preserved on refusal")
+			var gotErr error
+			for step := 0; step < 15 && j.progress.SyncState == DBPartialSync; step++ {
+				if err := j.partialSync(); err != nil {
+					gotErr = err
+					break
+				}
+			}
+			if gotErr == nil {
+				t.Fatalf("expected PersistRestoreInfo to refuse overwriting unrelated table u:9001")
+			}
+			gotTables := dest.snapshotTables()
+			if gotTables[9001] != "u" {
+				t.Fatalf("expected unrelated table u:9001 intact, got %v", gotTables)
+			}
+			if tc.expectOldTable && gotTables[resyncDestTableId] != "t" {
+				t.Fatalf("expected old table t:2001 intact, got %v", gotTables)
+			}
+			if dest.replaceCnt != 0 {
+				t.Fatalf("expected zero ReplaceTable calls, got %d", dest.replaceCnt)
+			}
+			if len(j.progress.TableAliases) == 0 {
+				t.Fatalf("expected TableAliases preserved on refusal")
+			}
+			alias := j.progress.TableAliases["u"]
+			if _, ok := dest.idByName(alias); !ok {
+				t.Fatalf("expected restored alias table %q preserved, got %v", alias, gotTables)
+			}
+		})
 	}
 }
 
