@@ -130,6 +130,16 @@ func (m *fakeResyncMeta) GetPartitionName(tableId, partitionId int64) (string, e
 	return name, nil
 }
 
+func (m *fakeResyncMeta) GetTables() (map[int64]*TableMeta, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make(map[int64]*TableMeta, len(m.tableNames))
+	for id, name := range m.tableNames {
+		out[id] = &TableMeta{Id: id, Name: name, Type: record.TableTypeOlap}
+	}
+	return out, nil
+}
+
 func (m *fakeResyncMeta) ClearTablesCache() {}
 
 type fakeResyncMetaFactory struct {

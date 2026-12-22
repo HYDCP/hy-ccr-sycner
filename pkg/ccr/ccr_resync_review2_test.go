@@ -83,6 +83,19 @@ func (c *fakeDestCluster) idByName(name string) (int64, bool) {
 	return 0, false
 }
 
+// exactExistsByName matches production Spec.CheckTableExistsByName (pkg/ccr/base/spec.go),
+// which compares table names with strict string equality even when lower_case_table_names!=0.
+func (c *fakeDestCluster) exactExistsByName(name string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, n := range c.tables {
+		if n == name {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *fakeDestCluster) nameById(id int64) string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -214,8 +227,8 @@ func (s *fakeE2ESpecer) CreateSnapshot(snapshotName string, tables []string) err
 	return nil
 }
 func (s *fakeE2ESpecer) CheckTableExistsByName(name string) (bool, error) {
-	_, ok := s.dest.idByName(name)
-	return ok, nil
+	// Mirror production Spec.CheckTableExistsByName (pkg/ccr/base/spec.go:707): strict `==` comparison.
+	return s.dest.exactExistsByName(name), nil
 }
 func (s *fakeE2ESpecer) RenameTableWithName(oldName, newName string) error {
 	return s.dest.rename(oldName, newName)
@@ -312,6 +325,13 @@ func (m *fakeE2EMeta) GetTables() (map[int64]*TableMeta, error) {
 		out[id] = &TableMeta{Id: id, Name: name, Type: record.TableTypeOlap}
 	}
 	return out, nil
+}
+
+func (m *fakeE2EMeta) IsTableNameCaseInsensitive() (bool, error) {
+	if m.dest != nil {
+		return m.dest.caseInsensitive, nil
+	}
+	return false, nil
 }
 
 func (m *fakeE2EMeta) ClearTable(string, string) {}
@@ -1235,4 +1255,134 @@ func TestCcrResyncRenamedViewFallsBackToFullSync(t *testing.T) {
 		t.Fatalf("partialSync(view): %v", err)
 	}
 	expectState(t, "after renamed view partialSync", j.progress, DBFullSync, BeginCreateSnapshot)
+}
+
+// Round 6 P1: When partition resync escalates to whole-table replace (e.g. after source
+// TRUNCATE PARTITION changes partition ID, with renamed=false and oldDestTableId=0), if the
+// downstream target table 2001 is dropped during restore and recreated as an independent table
+// t:2002, PersistRestoreInfo must still verify target table ID against TableMapping and refuse
+// to overwrite independent table 2002 across retries and restarts.
+func TestCcrResyncTruncateEscalationProtectsIndependentTable(t *testing.T) {
+	for _, pipeline := range []bool{false, true} {
+		name := "classic"
+		if pipeline {
+			name = "pipeline"
+		}
+		t.Run(name, func(t *testing.T) {
+			withFlag(t, resyncNotContinuousPartitions, true)
+			withPipelineCommit(t, pipeline)
+
+			dest := newFakeDestCluster(map[int64]string{
+				resyncDestTableId: "t", // 2001
+			})
+			dest.nextTableId = 2003
+			f := newResyncFixture(t)
+			f.destMeta.partitionNames[3001] = "p1"
+
+			srcSpec := &fakeE2ESpecer{isSrc: true}
+			destSpec := &fakeE2ESpecer{dest: dest}
+			srcMeta := &fakeE2EMeta{fakeResyncMeta: f.srcMeta}
+			destMeta := &fakeE2EMeta{fakeResyncMeta: f.destMeta, dest: dest}
+			replacedByIndep := false
+			var restoredAlias string
+			fe := &fakeE2EFeRpc{
+				fakeReviewFeRpc: &fakeReviewFeRpc{fakeResyncFeRpc: f.fe, nextTxnId: 500},
+				dest:            dest,
+				onGetSnapshot: func(string) (*festruct.TGetSnapshotResult_, error) {
+					// Partition p1 source ID changed 4001 -> 4002 after TRUNCATE PARTITION.
+					return makeSnapshotResp(t, 104, "t", resyncSrcTableId, map[string]int64{"p1": 4002}), nil
+				},
+				onRestore: func(req *rpc.RestoreSnapshotRequest) (*festruct.TRestoreSnapshotResult_, error) {
+					for _, ref := range req.TableRefs {
+						if ref.IsSetAliasName() && ref.GetAliasName() != "" {
+							restoredAlias = ref.GetAliasName()
+							if !replacedByIndep {
+								replacedByIndep = true
+								// During restore, downstream drops synced table t:2001 and creates
+								// an independent same-name table t:2002.
+								dest.mu.Lock()
+								delete(dest.tables, resyncDestTableId)
+								dest.tables[2002] = "t"
+								dest.mu.Unlock()
+							}
+							dest.createTable(restoredAlias)
+						}
+					}
+					resp := festruct.NewTRestoreSnapshotResult_()
+					resp.Status = &tstatus.TStatus{StatusCode: tstatus.TStatusCode_OK}
+					return resp, nil
+				},
+			}
+			f.factory = NewFactory(
+				&fakeE2ERpcFactory{fe: fe},
+				&fakeE2EMetaFactory{src: srcMeta, dest: destMeta},
+				&fakeE2ESpecerFactory{src: srcSpec, dest: destSpec},
+				&fakeReviewThriftMetaFactory{env: f.env},
+			)
+
+			sources := []*festruct.TCcrPartitionSource{ccrSource(3001, 4001)}
+			tableRecords := []*record.TableRecord{
+				{
+					Id:               resyncSrcTableId,
+					PartitionRecords: []record.PartitionRecord{{Id: 4001}},
+				},
+			}
+			j := f.newJob(DBSync, "", "", nil)
+			j.progress.TableNameMapping = map[int64]string{resyncSrcTableId: "t"}
+			resync := j.planCcrCommitResync(100, 700, tstatus.TStatusCode_OK, []int64{3001}, sources, tableRecords)
+			if resync == nil {
+				t.Fatalf("expected non-nil resync")
+			}
+			j.progress.CcrResync = resync
+			j.progress.Persist()
+
+			if err := j.startCcrResync(); err != nil {
+				t.Fatalf("startCcrResync: %v", err)
+			}
+
+			// Drive partialSync until PersistRestoreInfo rejects overwriting independent table t:2002.
+			var gotErr error
+			for step := 0; step < 20; step++ {
+				if err := j.partialSync(); err != nil {
+					gotErr = err
+					break
+				}
+				if j.progress.SyncState != DBPartialSync {
+					break
+				}
+			}
+			if gotErr == nil {
+				t.Fatalf("expected PersistRestoreInfo to refuse overwriting independent table t:2002, tables=%v", dest.snapshotTables())
+			}
+			expectState(t, "blocked at PersistRestoreInfo", j.progress, DBPartialSync, PersistRestoreInfo)
+			if j.progress.PartialSyncData.Renamed || j.progress.PartialSyncData.OldDestTableId != 0 {
+				t.Fatalf("expected non-renamed escalated partial sync (Renamed=false, OldDestTableId=0), got %+v", j.progress.PartialSyncData)
+			}
+			if got := dest.snapshotTables(); got[2002] != "t" || got[2003] != restoredAlias {
+				t.Fatalf("independent table t:2002 or alias modified on refusal: %v", got)
+			}
+
+			// Retry after restart must keep refusing while independent t:2002 exists.
+			j = f.restart(j)
+			if err := j.partialSync(); err == nil {
+				t.Fatalf("expected restarted PersistRestoreInfo to keep refusing independent table t:2002")
+			}
+			if got := dest.snapshotTables(); got[2002] != "t" || got[2003] != restoredAlias {
+				t.Fatalf("independent table t:2002 or alias modified after restart: %v", got)
+			}
+
+			// Once operator removes independent table t:2002, restore completes via RenameTableWithName.
+			dest.dropByName("t")
+			if err := j.partialSync(); err != nil {
+				t.Fatalf("partialSync after removing independent t:2002: %v", err)
+			}
+			expectState(t, "after independent table removed", j.progress, DBTablesIncrementalSync, Done)
+			if got := dest.snapshotTables(); len(got) != 1 || got[2003] != "t" {
+				t.Fatalf("final dest tables = %v, want {2003: t}", got)
+			}
+			if j.progress.TableMapping[resyncSrcTableId] != 2003 {
+				t.Fatalf("TableMapping[%d] = %d, want 2003", resyncSrcTableId, j.progress.TableMapping[resyncSrcTableId])
+			}
+		})
+	}
 }

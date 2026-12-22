@@ -17,9 +17,15 @@
 package ccr
 
 import (
+	"context"
+	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"math"
+	"strings"
 	"testing"
 
 	"github.com/selectdb/ccr_syncer/pkg/ccr/base"
@@ -1746,4 +1752,179 @@ func TestStartCcrResyncRestoresInMemoryResyncOnNewPartialSnapshotError(t *testin
 	expectResync(t, "in-memory CcrResync restored", j.progress.CcrResync, resync)
 	stored, _ := f.stored()
 	expectResync(t, "persisted CcrResync intact", stored.CcrResync, resync)
+}
+
+type stubConfigConnector struct {
+	queryFn func(query string) ([]string, [][]driver.Value, error)
+}
+
+func (c *stubConfigConnector) Connect(context.Context) (driver.Conn, error) {
+	return &stubConfigConn{queryFn: c.queryFn}, nil
+}
+func (c *stubConfigConnector) Driver() driver.Driver { return nil }
+
+type stubConfigConn struct {
+	queryFn func(query string) ([]string, [][]driver.Value, error)
+}
+
+func (c *stubConfigConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("unused") }
+func (c *stubConfigConn) Close() error                        { return nil }
+func (c *stubConfigConn) Begin() (driver.Tx, error)           { return nil, errors.New("unused") }
+func (c *stubConfigConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	cols, rows, err := c.queryFn(query)
+	if err != nil {
+		return nil, err
+	}
+	return &stubConfigRows{cols: cols, rows: rows}, nil
+}
+
+type stubConfigRows struct {
+	cols []string
+	rows [][]driver.Value
+	idx  int
+}
+
+func (r *stubConfigRows) Columns() []string { return r.cols }
+func (r *stubConfigRows) Close() error      { return nil }
+func (r *stubConfigRows) Next(dest []driver.Value) error {
+	if r.idx >= len(r.rows) {
+		return io.EOF
+	}
+	copy(dest, r.rows[r.idx])
+	r.idx++
+	return nil
+}
+
+// Round 6 P2: Production Meta.GetLowerCaseTableNames / IsTableNameCaseInsensitive queries
+// SHOW VARIABLES LIKE 'lower_case_table_names' (falling back to ADMIN SHOW FRONTEND CONFIG,
+// defaulting to 0), caches successful results, and does not cache transient errors.
+func TestMetaGetLowerCaseTableNames(t *testing.T) {
+	cases := []struct {
+		name            string
+		showVarVal      string
+		showVarFound    bool
+		adminCfgVal     string
+		adminCfgFound   bool
+		wantMode        int
+		wantInsensitive bool
+	}{
+		{
+			name:            "show_variables_0_case_sensitive",
+			showVarVal:      "0",
+			showVarFound:    true,
+			wantMode:        0,
+			wantInsensitive: false,
+		},
+		{
+			name:            "show_variables_1_case_insensitive",
+			showVarVal:      "1",
+			showVarFound:    true,
+			wantMode:        1,
+			wantInsensitive: true,
+		},
+		{
+			name:            "show_variables_2_case_insensitive",
+			showVarVal:      "2",
+			showVarFound:    true,
+			wantMode:        2,
+			wantInsensitive: true,
+		},
+		{
+			name:            "fallback_admin_config_1",
+			showVarFound:    false,
+			adminCfgVal:     "1",
+			adminCfgFound:   true,
+			wantMode:        1,
+			wantInsensitive: true,
+		},
+		{
+			name:            "both_empty_defaults_to_0",
+			showVarFound:    false,
+			adminCfgFound:   false,
+			wantMode:        0,
+			wantInsensitive: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var queries []string
+			db := sql.OpenDB(&stubConfigConnector{
+				queryFn: func(query string) ([]string, [][]driver.Value, error) {
+					queries = append(queries, query)
+					if strings.HasPrefix(query, "SHOW VARIABLES") {
+						if !tc.showVarFound {
+							return []string{"Variable_name", "Value"}, nil, nil
+						}
+						return []string{"Variable_name", "Value"}, [][]driver.Value{
+							{"lower_case_table_names", tc.showVarVal},
+						}, nil
+					}
+					if strings.HasPrefix(query, "ADMIN SHOW FRONTEND CONFIG") {
+						if !tc.adminCfgFound {
+							return []string{"Key", "Value"}, nil, nil
+						}
+						return []string{"Key", "Value"}, [][]driver.Value{
+							{"lower_case_table_names", tc.adminCfgVal},
+						}, nil
+					}
+					return nil, nil, fmt.Errorf("unexpected query: %s", query)
+				},
+			})
+			t.Cleanup(func() { _ = db.Close() })
+
+			meta := NewMeta(&base.Spec{})
+			meta.fetchLowerCaseTableNamesFn = func() (int, error) {
+				return queryLowerCaseTableNamesFromDB(db)
+			}
+
+			gotMode, err := meta.GetLowerCaseTableNames()
+			if err != nil {
+				t.Fatalf("GetLowerCaseTableNames: %v", err)
+			}
+			if gotMode != tc.wantMode {
+				t.Fatalf("mode = %d, want %d", gotMode, tc.wantMode)
+			}
+			gotInsensitive, err := meta.IsTableNameCaseInsensitive()
+			if err != nil {
+				t.Fatalf("IsTableNameCaseInsensitive: %v", err)
+			}
+			if gotInsensitive != tc.wantInsensitive {
+				t.Fatalf("insensitive = %t, want %t", gotInsensitive, tc.wantInsensitive)
+			}
+			// Second call must hit cache without issuing additional SQL queries.
+			queryCount := len(queries)
+			if _, err := meta.IsTableNameCaseInsensitive(); err != nil {
+				t.Fatalf("cached IsTableNameCaseInsensitive: %v", err)
+			}
+			if len(queries) != queryCount {
+				t.Fatalf("expected cached lookup (queries=%d), got %d", queryCount, len(queries))
+			}
+		})
+	}
+
+	t.Run("transient_error_not_cached", func(t *testing.T) {
+		calls := 0
+		meta := NewMeta(&base.Spec{})
+		meta.fetchLowerCaseTableNamesFn = func() (int, error) {
+			calls++
+			if calls == 1 {
+				return 0, errors.New("temporary fe error")
+			}
+			return 1, nil
+		}
+		if _, err := meta.IsTableNameCaseInsensitive(); err == nil {
+			t.Fatalf("expected first call error")
+		}
+		got, err := meta.IsTableNameCaseInsensitive()
+		if err != nil {
+			t.Fatalf("second call failed: %v", err)
+		}
+		if !got {
+			t.Fatalf("expected case-insensitive=true after retry")
+		}
+		if calls != 2 {
+			t.Fatalf("calls = %d, want 2", calls)
+		}
+	})
 }

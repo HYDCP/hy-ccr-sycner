@@ -1029,25 +1029,21 @@ func (j *Job) partialSync() error {
 			targetName = j.Dest.Table
 		}
 		if alias, ok := j.progress.TableAliases[table]; ok {
-			// check table exists to ensure the idempotent
-			if exist, err := j.IDest.CheckTableExistsByName(alias); err != nil {
-				return err
-			} else if exist {
-				if exists, err := j.IDest.CheckTableExistsByName(targetName); err != nil {
+			if j.SyncType == DBSync {
+				// Use live target table resolution (respecting lower_case_table_names) and always
+				// verify target table ownership before replacing an existing table in DBSync
+				// (covers rename recovery as well as partition resyncs escalated to whole-table
+				// replace after TRUNCATE/signature mismatch).
+				aliasId, aliasActualName, aliasExists, err := j.findLiveDestTableByName(alias)
+				if err != nil {
 					return err
-				} else if exists {
-					// Re-verify before replacing when restoring a renamed table: an unrelated table
-					// with targetName could have been created on the target while backup/restore ran.
-					if j.SyncType == DBSync && (renamed || oldDestTableId != 0) {
-						existingId, existingName, found, err := j.findDestTableByName(targetName)
-						if err != nil {
-							return err
-						}
-						if !found {
-							return xerror.Errorf(xerror.Normal,
-								"target table %s disappeared during rename partial sync verification for src table %d; retry",
-								targetName, tableId)
-						}
+				}
+				if aliasExists {
+					existingId, existingName, exists, err := j.findLiveDestTableByName(targetName)
+					if err != nil {
+						return err
+					}
+					if exists {
 						belongsToThisTable := oldDestTableId != 0 && existingId == oldDestTableId
 						if !belongsToThisTable {
 							if mappedId, ok := j.progress.TableMapping[tableId]; ok && mappedId > 0 && existingId == mappedId {
@@ -1058,36 +1054,56 @@ func (j *Job) partialSync() error {
 							if otherSrcId, managed := j.findManagedSrcTableByDestId(existingId); managed {
 								j.addPendingDropDestTable(oldDestTableId, oldDestTableName)
 								j.addPendingDropDestTable(existingId, existingName)
-								if aliasId, aliasActualName, aliasFound, err := j.findDestTableByName(alias); err != nil {
-									return err
-								} else if aliasFound {
-									j.addPendingDropDestTable(aliasId, aliasActualName)
-								}
-								info := fmt.Sprintf("force full sync, since renamed table %d (%s) conflicts with managed target table %s (dest id %d, src id %d) at PersistRestoreInfo",
+								j.addPendingDropDestTable(aliasId, aliasActualName)
+								info := fmt.Sprintf("force full sync, since partial sync table %d (%s) conflicts with managed target table %s (dest id %d, src id %d) at PersistRestoreInfo",
 									tableId, targetName, existingName, existingId, otherSrcId)
 								log.Warnf("%s", info)
 								return j.NewSnapshot(j.progress.CommitSeq, info)
 							}
 							return xerror.Errorf(xerror.Normal,
-								"refuse to replace unmanaged target table %s (id %d) during rename partial sync of src table %d (old dest id %d, manual intervention required)",
+								"refuse to replace unmanaged target table %s (id %d) during partial sync of src table %d (old dest id %d, manual intervention required)",
 								existingName, existingId, tableId, oldDestTableId)
 						}
+						log.Infof("partial sync swap table with alias, table: %s, alias: %s", existingName, aliasActualName)
+						swap := false // drop the old table
+						if err := j.IDest.ReplaceTable(aliasActualName, existingName, swap); err != nil {
+							return err
+						}
+					} else {
+						log.Infof("partial sync rename table alias %s to %s", aliasActualName, targetName)
+						if err := j.IDest.RenameTableWithName(aliasActualName, targetName); err != nil {
+							return err
+						}
 					}
-					log.Infof("partial sync swap table with alias, table: %s, alias: %s", targetName, alias)
-					swap := false // drop the old table
-					if err := j.IDest.ReplaceTable(alias, targetName, swap); err != nil {
-						return err
-					}
+					// Since the meta of dest table has been changed, refresh it.
+					j.destMeta.ClearTablesCache()
 				} else {
-					log.Infof("partial sync rename table alias %s to %s", alias, targetName)
-					if err := j.IDest.RenameTableWithName(alias, targetName); err != nil {
-						return err
-					}
+					log.Infof("partial sync the table alias has been swapped, table: %s, alias: %s", targetName, alias)
 				}
-				// Since the meta of dest table has been changed, refresh it.
-				j.destMeta.ClearTablesCache()
 			} else {
-				log.Infof("partial sync the table alias has been swapped, table: %s, alias: %s", targetName, alias)
+				// check table exists to ensure the idempotent
+				if exist, err := j.IDest.CheckTableExistsByName(alias); err != nil {
+					return err
+				} else if exist {
+					if exists, err := j.IDest.CheckTableExistsByName(targetName); err != nil {
+						return err
+					} else if exists {
+						log.Infof("partial sync swap table with alias, table: %s, alias: %s", targetName, alias)
+						swap := false // drop the old table
+						if err := j.IDest.ReplaceTable(alias, targetName, swap); err != nil {
+							return err
+						}
+					} else {
+						log.Infof("partial sync rename table alias %s to %s", alias, targetName)
+						if err := j.IDest.RenameTableWithName(alias, targetName); err != nil {
+							return err
+						}
+					}
+					// Since the meta of dest table has been changed, refresh it.
+					j.destMeta.ClearTablesCache()
+				} else {
+					log.Infof("partial sync the table alias has been swapped, table: %s, alias: %s", targetName, alias)
+				}
 			}
 
 			// Save the replace result
@@ -1109,7 +1125,7 @@ func (j *Job) partialSync() error {
 					return err
 				}
 				if actualOldName != "" {
-					oldNameMatches, err := j.destTableNameMatches(oldDestTableId, actualOldName, oldDestTableName)
+					oldNameMatches, err := j.destTableNameMatches(actualOldName, oldDestTableName)
 					if err != nil {
 						return err
 					}
@@ -1744,7 +1760,7 @@ func (j *Job) fullSyncWithPermit() error {
 					if actualName == "" {
 						continue
 					}
-					pendingNameMatches, err := j.destTableNameMatches(pending.DestTableId, actualName, pending.DestTableName)
+					pendingNameMatches, err := j.destTableNameMatches(actualName, pending.DestTableName)
 					if err != nil {
 						return err
 					}
@@ -2625,13 +2641,32 @@ func (j *Job) findManagedSrcTableByDestId(destTableId int64) (int64, bool) {
 	return 0, false
 }
 
-// findDestTableByName queries live target database tables and returns the table ID and actual
-// name matching tableName (preferring an exact match, then case-insensitive for
-// lower_case_table_names targets). Unlike destMeta.GetTableId, a missing table returns
-// found=false without an xerror.Meta error (which would otherwise trigger an automatic full sync
-// in handleError). Callers checking existence by name should prefer findLiveDestTableByName so
-// the target FE's own case-sensitivity rules decide whether tableName exists.
-func (j *Job) findDestTableByName(tableName string) (int64, string, bool, error) {
+// tableNameCaseChecker is optionally implemented by Metaer (production *Meta queries the FE's
+// lower_case_table_names setting) so table name comparison matches the target FE's rules.
+type tableNameCaseChecker interface {
+	IsTableNameCaseInsensitive() (bool, error)
+}
+
+func (j *Job) isDestTableNameCaseInsensitive() (bool, error) {
+	if checker, ok := j.destMeta.(tableNameCaseChecker); ok {
+		return checker.IsTableNameCaseInsensitive()
+	}
+	return false, nil
+}
+
+// findLiveDestTableByName queries live target database tables and resolves tableName according
+// to the target FE's lower_case_table_names setting:
+//   - lower_case_table_names == 0 (default): exact match only, so an unrelated differently-cased
+//     table (e.g. V vs v) never falsely matches.
+//   - lower_case_table_names == 1 or 2: exact match first, then case-insensitive match.
+//
+// Unlike destMeta.GetTableId, a missing table returns found=false without an xerror.Meta error
+// (which would otherwise trigger an automatic full sync in handleError).
+func (j *Job) findLiveDestTableByName(tableName string) (int64, string, bool, error) {
+	caseInsensitive, err := j.isDestTableNameCaseInsensitive()
+	if err != nil {
+		return 0, "", false, err
+	}
 	tables, err := j.destMeta.GetTables()
 	if err != nil {
 		return 0, "", false, err
@@ -2645,7 +2680,7 @@ func (j *Job) findDestTableByName(tableName string) (int64, string, bool, error)
 		if tbl.Name == tableName {
 			return id, tbl.Name, true, nil
 		}
-		if ciId == 0 && strings.EqualFold(tbl.Name, tableName) {
+		if caseInsensitive && ciId == 0 && strings.EqualFold(tbl.Name, tableName) {
 			ciId = id
 			ciName = tbl.Name
 		}
@@ -2656,37 +2691,16 @@ func (j *Job) findDestTableByName(tableName string) (int64, string, bool, error)
 	return 0, "", false, nil
 }
 
-// findLiveDestTableByName checks whether tableName exists according to the target FE's
-// case-sensitivity semantics (CheckTableExistsByName) before resolving its live ID and actual
-// name. On case-sensitive targets (lower_case_table_names=0), an unrelated differently-cased
-// table (e.g. V vs v) will not falsely match.
-func (j *Job) findLiveDestTableByName(tableName string) (int64, string, bool, error) {
-	exists, err := j.IDest.CheckTableExistsByName(tableName)
-	if err != nil {
-		return 0, "", false, err
-	}
-	if !exists {
-		return 0, "", false, nil
-	}
-	return j.findDestTableByName(tableName)
-}
-
-// destTableNameMatches reports whether actualName (the live name of destTableId) represents the
-// same table name as expectedName under the target FE's case-sensitivity rules.
-func (j *Job) destTableNameMatches(destTableId int64, actualName, expectedName string) (bool, error) {
+// destTableNameMatches reports whether actualName represents the same table name as expectedName
+// under the target FE's lower_case_table_names configuration.
+func (j *Job) destTableNameMatches(actualName, expectedName string) (bool, error) {
 	if actualName == expectedName {
 		return true, nil
 	}
 	if !strings.EqualFold(actualName, expectedName) {
 		return false, nil
 	}
-	// Only letter case differs: consult the target FE to distinguish lower_case_table_names=1/2
-	// (expectedName resolves to destTableId) from case-sensitive lower_case_table_names=0.
-	existingId, _, found, err := j.findLiveDestTableByName(expectedName)
-	if err != nil {
-		return false, err
-	}
-	return found && existingId == destTableId, nil
+	return j.isDestTableNameCaseInsensitive()
 }
 
 func (j *Job) addPendingDropDestTable(destTableId int64, destTableName string) {
@@ -2760,13 +2774,13 @@ func (j *Job) ResolveDestDropTableName(dropTable *record.DropTable) (string, boo
 		return "", true, nil
 	}
 	expectedName := j.progress.TableNameMapping[dropTable.TableId]
-	matchBinlog, err := j.destTableNameMatches(destTableId, actualName, dropTable.TableName)
+	matchBinlog, err := j.destTableNameMatches(actualName, dropTable.TableName)
 	if err != nil {
 		return "", false, err
 	}
 	matchMapped := false
 	if !matchBinlog && expectedName != "" {
-		matchMapped, err = j.destTableNameMatches(destTableId, actualName, expectedName)
+		matchMapped, err = j.destTableNameMatches(actualName, expectedName)
 		if err != nil {
 			return "", false, err
 		}
@@ -3407,11 +3421,11 @@ func (j *Job) PrepareDestReplaceTables(commitSeq int64, r *record.ReplaceTableRe
 			newDestId, r.NewTableId, r.NewTableName)
 	}
 
-	originMatches, err := j.destTableNameMatches(originDestId, actualOriginName, r.OriginTableName)
+	originMatches, err := j.destTableNameMatches(actualOriginName, r.OriginTableName)
 	if err != nil {
 		return "", "", err
 	}
-	newMatches, err := j.destTableNameMatches(newDestId, actualNewName, r.NewTableName)
+	newMatches, err := j.destTableNameMatches(actualNewName, r.NewTableName)
 	if err != nil {
 		return "", "", err
 	}
@@ -3467,7 +3481,7 @@ func (j *Job) PrepareDestReplaceTables(commitSeq int64, r *record.ReplaceTableRe
 	expectedOriginName := j.progress.TableNameMapping[r.OriginTableId]
 	expectedMatches := false
 	if expectedOriginName != "" {
-		expectedMatches, err = j.destTableNameMatches(originDestId, actualOriginName, expectedOriginName)
+		expectedMatches, err = j.destTableNameMatches(actualOriginName, expectedOriginName)
 		if err != nil {
 			return "", "", err
 		}
