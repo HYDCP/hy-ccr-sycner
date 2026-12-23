@@ -19,6 +19,7 @@ package ccr_test
 import (
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"path/filepath"
 	"testing"
@@ -222,6 +223,10 @@ type getBinlogReq struct {
 }
 
 type fakeReplaceFeRpc struct {
+	expiry                    int64
+	backups, restores, checks int
+	mismatch, evicted         bool
+	alias, replaced           string
 	rpc.IFeRpc
 	snapshotJobInfo []byte
 	getBinlogReqs   []getBinlogReq
@@ -240,10 +245,17 @@ func (f *fakeReplaceFeRpc) GetSnapshot(spec *base.Spec, labelName string, compre
 		JobInfo:    append([]byte(nil), f.snapshotJobInfo...),
 		Meta:       []byte("{}"),
 		Compressed: &compressed,
+		ExpiredAt:  &f.expiry,
 	}, nil
 }
 
 func (f *fakeReplaceFeRpc) RestoreSnapshot(spec *base.Spec, req *rpc.RestoreSnapshotRequest) (*festruct.TRestoreSnapshotResult_, error) {
+	f.restores++
+	for _, ref := range req.TableRefs {
+		if ref.GetAliasName() != "" {
+			f.alias = ref.GetAliasName()
+		}
+	}
 	return &festruct.TRestoreSnapshotResult_{
 		Status: &tstatus.TStatus{StatusCode: tstatus.TStatusCode_OK},
 	}, nil
@@ -275,19 +287,42 @@ func (f *fakeReplaceRpcFactory) NewFeRpc(spec *base.Spec) (rpc.IFeRpc, error) {
 
 type fakeReplaceSpecer struct {
 	base.Specer
+	fe *fakeReplaceFeRpc
 }
 
 func (s *fakeReplaceSpecer) GetValidBackupJob(string) (string, error)          { return "", nil }
-func (s *fakeReplaceSpecer) CreateSnapshot(string, []string) error             { return nil }
+func (s *fakeReplaceSpecer) CreateSnapshot(string, []string) error             { s.fe.backups++; return nil }
 func (s *fakeReplaceSpecer) CheckBackupFinished(string) (bool, error)          { return true, nil }
 func (s *fakeReplaceSpecer) GetValidRestoreJob(string) (string, error)         { return "", nil }
 func (s *fakeReplaceSpecer) IsEnableRestoreSnapshotCompression() (bool, error) { return false, nil }
-func (s *fakeReplaceSpecer) CheckRestoreFinished(string) (bool, error)         { return true, nil }
+func (s *fakeReplaceSpecer) CheckRestoreFinished(string) (bool, error) {
+	s.fe.checks++
+	if s.fe.evicted {
+		return false, errors.New("no restore state found")
+	}
+	if s.fe.mismatch && s.fe.checks == 1 {
+		return false, base.ErrRestoreSignatureNotMatched
+	}
+	return true, nil
+}
+func (s *fakeReplaceSpecer) CancelRestoreIfExists(string) error { return nil }
+func (s *fakeReplaceSpecer) CheckTableExistsByName(name string) (bool, error) {
+	return name == s.fe.alias, nil
+}
+func (s *fakeReplaceSpecer) ReplaceTable(alias, target string, swap bool) error {
+	if alias != s.fe.alias || target != "tbl" || swap {
+		return errors.New("unexpected alias replacement")
+	}
+	s.fe.replaced = alias
+	s.fe.alias = ""
+	return nil
+}
+func (m *fakeReplaceMeta) ClearTablesCache() {}
 
-type fakeReplaceSpecerFactory struct{}
+type fakeReplaceSpecerFactory struct{ fe *fakeReplaceFeRpc }
 
 func (f *fakeReplaceSpecerFactory) NewSpecer(spec *base.Spec) base.Specer {
-	return &fakeReplaceSpecer{}
+	return &fakeReplaceSpecer{fe: f.fe}
 }
 
 type fakeReplaceMeta struct {
@@ -348,7 +383,7 @@ func newReplaceFullSyncEnv(t *testing.T) *replaceFullSyncEnv {
 	factory := ccr.NewFactory(
 		&fakeReplaceRpcFactory{feRpc: feRpc},
 		&fakeReplaceMetaFactory{srcMeta: srcMeta, destMeta: destMeta},
-		&fakeReplaceSpecerFactory{},
+		&fakeReplaceSpecerFactory{fe: feRpc},
 		nil,
 	)
 
@@ -478,4 +513,49 @@ func TestReplaceTableInTableSyncBlocksPersistRestoreInfoUntilSrcTableIdPersisted
 		tableId:       replaceNewTableId,
 		prevCommitSeq: replaceSnapshotSeq,
 	}, env.feRpc.getBinlogReqs[0])
+}
+
+func TestReplaceTableRetriesOnlyMetadataAfterRestore(t *testing.T) {
+	for _, scenario := range []string{"expired", "evicted", "expired-alias"} {
+		t.Run(scenario, func(t *testing.T) {
+			env := newReplaceFullSyncEnv(t)
+			fe := env.feRpc
+			fe.mismatch = scenario == "expired-alias"
+			if fe.mismatch {
+				const name = "feature_restore_replace_diff_schema"
+				old := flag.Lookup(name).Value.String()
+				defer flag.Set(name, old)
+				require.NoError(t, flag.Set(name, "false"))
+			}
+			env.db.failUpdateJob = true
+			require.NoError(t, env.job.HandleBinlogForTest(newReplaceTableBinlog()))
+			require.NoError(t, env.job.SyncOnceForTest())
+			require.NoError(t, env.job.SyncOnceForTest())
+			if fe.mismatch {
+				require.NoError(t, env.job.SyncOnceForTest())
+			}
+			require.ErrorContains(t, env.job.SyncOnceForTest(), "before PersistRestoreInfo")
+			alias := fe.alias
+			expected := 1
+			if fe.mismatch {
+				require.NotEmpty(t, alias)
+				expected++
+			}
+			if scenario == "evicted" {
+				fe.evicted = true
+			} else {
+				fe.expiry = 1
+			}
+			env.db.failUpdateJob = false
+			require.NoError(t, env.job.SyncOnceForTest())
+			require.NoError(t, env.job.SyncOnceForTest())
+			require.Equal(t, 1, fe.backups)
+			require.Equal(t, expected, fe.restores)
+			require.Equal(t, expected, fe.checks)
+			require.Equal(t, alias, fe.replaced)
+			require.Empty(t, fe.alias)
+			require.NotEmpty(t, fe.getBinlogReqs)
+			require.Equal(t, getBinlogReq{tableId: replaceNewTableId, prevCommitSeq: replaceSnapshotSeq}, fe.getBinlogReqs[0])
+		})
+	}
 }

@@ -1069,6 +1069,7 @@ func (j *Job) fullSyncWithPermit() error {
 		TableNameMapping  map[int64]string              `json:"table_name_mapping"`
 		Views             []string                      `json:"views"`
 		RestoreLabel      string                        `json:"restore_label"`
+		restoreFinished   bool
 	}
 
 	switch j.progress.SubSyncState {
@@ -1404,7 +1405,7 @@ func (j *Job) fullSyncWithPermit() error {
 		tableNameMapping := inMemoryData.TableNameMapping
 		snapshotResp := inMemoryData.SnapshotResp
 
-		if snapshotResp.GetExpiredAt() > 0 && time.Now().UnixMilli() > snapshotResp.GetExpiredAt() {
+		if !inMemoryData.restoreFinished && snapshotResp.GetExpiredAt() > 0 && time.Now().UnixMilli() > snapshotResp.GetExpiredAt() {
 			log.Warnf("cancel the expired restore job %s", restoreSnapshotName)
 			if err := j.IDest.CancelRestoreIfExists(restoreSnapshotName); err != nil {
 				return err
@@ -1422,7 +1423,11 @@ func (j *Job) fullSyncWithPermit() error {
 				return nil
 			}
 
-			restoreFinished, err := j.IDest.CheckRestoreFinished(restoreSnapshotName)
+			restoreFinished := inMemoryData.restoreFinished
+			var err error
+			if !restoreFinished {
+				restoreFinished, err = j.IDest.CheckRestoreFinished(restoreSnapshotName)
+			}
 			if err != nil && errors.Is(err, base.ErrRestoreSignatureNotMatched) {
 				// We need rebuild the exists table.
 				var tableName string
@@ -1508,6 +1513,8 @@ func (j *Job) fullSyncWithPermit() error {
 						return nil
 					}
 					if err := j.persistJob(); err != nil {
+						// Retry only the metadata write. The snapshot and FE restore record may expire.
+						inMemoryData.restoreFinished = true
 						return xerror.Wrapf(err, xerror.Normal, "persist job %s with src table id %d before PersistRestoreInfo failed", j.Name, j.Src.TableId)
 					}
 				}
