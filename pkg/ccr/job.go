@@ -248,6 +248,11 @@ type Job struct {
 	currentRestoreName string `json:"-"`
 	syncPermitKey      string `json:"-"`
 
+	// Set when ResetSrcTableIdAndNewSnapshot failed to persist the new src table id;
+	// cleared once persistJob succeeds. Full sync must persist it before advancing to
+	// PersistRestoreInfo so a restart at that checkpoint cannot reload the old id.
+	srcTableIdPersistPending bool `json:"-"`
+
 	// Context for cancellation on deletion
 	ctx    context.Context    `json:"-"`
 	cancel context.CancelFunc `json:"-"`
@@ -744,12 +749,11 @@ func (j *Job) partialSync() error {
 				info = fmt.Sprintf("partial sync table `%s` id not match, reset src table id from %d to %d",
 					table, j.Src.TableId, backupObject.Id)
 				log.Infof("force full sync, because %s", info)
-				j.Src.TableId = backupObject.Id
-			} else {
-				info = fmt.Sprintf("partial sync table `%s` id not match, table id %d, backup object id %d",
-					table, tableId, backupObject.Id)
-				log.Warnf("force full sync, because %s", info)
+				return j.ResetSrcTableIdAndNewSnapshot(backupObject.Id, j.progress.CommitSeq, info)
 			}
+			info = fmt.Sprintf("partial sync table `%s` id not match, table id %d, backup object id %d",
+				table, tableId, backupObject.Id)
+			log.Warnf("force full sync, because %s", info)
 			return j.NewSnapshot(j.progress.CommitSeq, info)
 		} else if commitSeq, ok := tableCommitSeqMap[backupObject.Id]; !ok {
 			return xerror.Errorf(xerror.Normal, "commit seq not found, table id %d, table name: %s", backupObject.Id, table)
@@ -1065,6 +1069,7 @@ func (j *Job) fullSyncWithPermit() error {
 		TableNameMapping  map[int64]string              `json:"table_name_mapping"`
 		Views             []string                      `json:"views"`
 		RestoreLabel      string                        `json:"restore_label"`
+		restoreFinished   bool
 	}
 
 	switch j.progress.SubSyncState {
@@ -1214,11 +1219,11 @@ func (j *Job) fullSyncWithPermit() error {
 				info := fmt.Sprintf("full sync table %s id not match, force full sync. table id %d, backup object id %d",
 					j.Src.Table, j.Src.TableId, backupObject.Id)
 				log.Warnf("%s", info)
-				j.Src.TableId = backupObject.Id
-				return j.NewSnapshot(j.progress.CommitSeq, info)
+				return j.ResetSrcTableIdAndNewSnapshot(backupObject.Id, j.progress.CommitSeq, info)
 			} else if _, ok := tableCommitSeqMap[j.Src.TableId]; !ok {
 				return xerror.Errorf(xerror.Normal, "table id %d, commit seq not found", j.Src.TableId)
 			}
+			j.tryPersistPendingSrcTableId()
 		} else {
 			// save the view ids in the table commit seq map, to build the view mapping latter.
 			for _, view := range backupJobInfo.NewBackupObjects.Views {
@@ -1400,7 +1405,7 @@ func (j *Job) fullSyncWithPermit() error {
 		tableNameMapping := inMemoryData.TableNameMapping
 		snapshotResp := inMemoryData.SnapshotResp
 
-		if snapshotResp.GetExpiredAt() > 0 && time.Now().UnixMilli() > snapshotResp.GetExpiredAt() {
+		if !inMemoryData.restoreFinished && snapshotResp.GetExpiredAt() > 0 && time.Now().UnixMilli() > snapshotResp.GetExpiredAt() {
 			log.Warnf("cancel the expired restore job %s", restoreSnapshotName)
 			if err := j.IDest.CancelRestoreIfExists(restoreSnapshotName); err != nil {
 				return err
@@ -1418,7 +1423,11 @@ func (j *Job) fullSyncWithPermit() error {
 				return nil
 			}
 
-			restoreFinished, err := j.IDest.CheckRestoreFinished(restoreSnapshotName)
+			restoreFinished := inMemoryData.restoreFinished
+			var err error
+			if !restoreFinished {
+				restoreFinished, err = j.IDest.CheckRestoreFinished(restoreSnapshotName)
+			}
 			if err != nil && errors.Is(err, base.ErrRestoreSignatureNotMatched) {
 				// We need rebuild the exists table.
 				var tableName string
@@ -1498,6 +1507,17 @@ func (j *Job) fullSyncWithPermit() error {
 				j.progress.TableCommitSeqMap = tableCommitSeqMap // persist in CommitNext
 				j.progress.TableNameMapping = tableNameMapping
 			case TableSync:
+				if j.srcTableIdPersistPending {
+					if j.isDeleted.Load() {
+						log.Infof("job %s is deleted, skip persisting src table id %d", j.Name, j.Src.TableId)
+						return nil
+					}
+					if err := j.persistJob(); err != nil {
+						// Retry only the metadata write. The snapshot and FE restore record may expire.
+						inMemoryData.restoreFinished = true
+						return xerror.Wrapf(err, xerror.Normal, "persist job %s with src table id %d before PersistRestoreInfo failed", j.Name, j.Src.TableId)
+					}
+				}
 				commitSeq = tableCommitSeqMap[j.Src.TableId]
 			}
 
@@ -1626,6 +1646,7 @@ func (j *Job) persistJob() error {
 		return err
 	}
 
+	j.srcTableIdPersistPending = false
 	return nil
 }
 
@@ -2893,8 +2914,7 @@ func (j *Job) handleReplaceTable(binlog *festruct.TBinlog) error {
 		info := fmt.Sprintf("replace table %s with fullsync in table sync, reset src table id from %d to %d, swap: %t",
 			record.OriginTableName, record.OriginTableId, record.NewTableId, record.SwapTable)
 		log.Infof("%s", info)
-		j.Src.TableId = record.NewTableId
-		return j.NewSnapshot(commitSeq, info)
+		return j.ResetSrcTableIdAndNewSnapshot(record.NewTableId, commitSeq, info)
 	}
 
 	if isAsyncMv, err := j.IsMaterializedViewTable(record.OriginTableId); err != nil {
@@ -3642,6 +3662,14 @@ func (j *Job) determineBinlogState(binlog *festruct.TBinlog) (bool, error) {
 	}
 
 	if binlogType == festruct.TBinlogType_REPLACE_TABLE {
+		// Only reached when the REPLACE_TABLE handle of pkg/ccr/handle is not registered;
+		// ccr_syncer always registers it, see ReplaceTableHandle.IsBinlogCommitted. Keep both
+		// in sync.
+		if j.SyncType == TableSync {
+			// A table sync job only switches to the new src table id and starts a full sync,
+			// it changes nothing in the dest cluster, so handle the binlog again.
+			return false, nil
+		}
 		// We can't determine whether the binlog is committed or not, trigger full sync.
 		return true, j.NewSnapshot(commitSeq, "the REPLACE_TABLE binlog state is unknown")
 	}
@@ -4171,6 +4199,47 @@ func (j *Job) NewSnapshot(commitSeq int64, fullSyncInfo string) error {
 		err := xerror.Panicf(xerror.Normal, "unknown table sync type: %v", j.SyncType)
 		log.Fatalf("new snapshot: %+v", err)
 		return err
+	}
+}
+
+// ResetSrcTableIdAndNewSnapshot switches a table sync job to a new src table id (e.g. the
+// table was replaced) and starts a full sync, persisting both the progress and the job info.
+//
+// Readers of the stored job info (get_lag, job_list, the metrics collector) and a restarted
+// syncer would otherwise keep using the old, dropped table id until the full sync finishes.
+//
+// The progress is persisted first: if the syncer stops before the job info is persisted, it
+// restarts in full sync with the old table id, and the table id check in GetSnapshotInfo
+// switches to the new id again. Persisting the job info first would instead resume the
+// incremental sync with the new table id, which skips the REPLACE_TABLE binlog (the source FE
+// records it only under the old table id) and never triggers the full sync.
+//
+// If the initial persistJob fails, srcTableIdPersistPending stays set so the full sync
+// retries persisting the new table id and refuses to advance to PersistRestoreInfo until it
+// is stored (restarting at PersistRestoreInfo would skip GetSnapshotInfo).
+func (j *Job) ResetSrcTableIdAndNewSnapshot(tableId int64, commitSeq int64, fullSyncInfo string) error {
+	j.Src.TableId = tableId
+	j.srcTableIdPersistPending = true
+	if err := j.NewSnapshot(commitSeq, fullSyncInfo); err != nil {
+		return err
+	}
+
+	j.tryPersistPendingSrcTableId()
+	return nil
+}
+
+func (j *Job) tryPersistPendingSrcTableId() {
+	if !j.srcTableIdPersistPending {
+		return
+	}
+	if j.isDeleted.Load() {
+		log.Infof("job %s is deleted, skip persisting src table id %d", j.Name, j.Src.TableId)
+		return
+	}
+	if err := j.persistJob(); err != nil {
+		// Not fatal yet: full sync retries before advancing to PersistRestoreInfo, and a
+		// restart before that checkpoint reloads the old id and re-checks it in GetSnapshotInfo.
+		log.Warnf("persist job %s with src table id %d failed: %+v", j.Name, j.Src.TableId, err)
 	}
 }
 
