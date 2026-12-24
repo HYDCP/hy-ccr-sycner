@@ -21,10 +21,19 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
+
+	log "github.com/sirupsen/logrus"
 
 	"github.com/selectdb/ccr_syncer/pkg/ccr/record"
 	"github.com/selectdb/ccr_syncer/pkg/xerror"
 )
+
+// SQL CREATE requires a leading letter on Doris clusters with strict names.
+// Older checkpoints used the restore-only convention with leading underscores.
+const createAliasPrefix = "ccr_create_"
+
+var createAliasPattern = regexp.MustCompile("^(?:__)?" + createAliasPrefix + "[0-9a-f]{32}$")
 
 var createHeader = regexp.MustCompile("(?i)^\\s*CREATE\\s+TABLE\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?`([^`]+)`\\s*")
 
@@ -45,7 +54,7 @@ func (j *Job) createOwnedTable(seq int64, table *record.CreateTable) (int64, err
 		if _, err := rand.Read(token[:]); err != nil {
 			return 0, err
 		}
-		p = &PendingCreate{CommitSeq: seq, SrcID: table.TableId, Name: table.TableName, Alias: fmt.Sprintf("__ccr_create_%x", token)}
+		p = &PendingCreate{CommitSeq: seq, SrcID: table.TableId, Name: table.TableName, Alias: fmt.Sprintf("%s%x", createAliasPrefix, token)}
 		j.progress.PendingCreate = p
 		j.progress.Persist()
 	} else {
@@ -65,6 +74,11 @@ func (j *Job) createOwnedTable(seq int64, table *record.CreateTable) (int64, err
 		}
 	}
 	if !exists && p.DestID == 0 {
+		if strings.HasPrefix(p.Alias, "__"+createAliasPrefix) {
+			// The previous FE may have rejected the old name before creating anything.
+			p.Alias = strings.TrimPrefix(p.Alias, "__")
+			j.progress.Persist()
+		}
 		staged := *table
 		staged.TableName = p.Alias
 		staged.Sql = "CREATE TABLE `" + p.Alias + "` " + table.Sql[len(header[0]):]
@@ -130,5 +144,55 @@ func (j *Job) checkReplaceSnapshotTargets(names map[int64]string, aliases map[st
 		}
 		return xerror.Errorf(xerror.Normal, "refuse REPLACE full restore over unmanaged target table %s (id %d)", t.Name, id)
 	}
+	return nil
+}
+
+func (j *Job) retryCreateCleanup() {
+	if len(j.progress.PendingCreateCleanup) > 0 && !time.Now().Before(j.nextCreateCleanup) {
+		j.cleanupCreateAliases()
+	}
+}
+
+// Retry independently of binlog replay. A failed DROP may have taken effect,
+// so always read the current identity again, including after a restart.
+func (j *Job) cleanupCreateAliases() {
+	pending := j.progress.PendingCreateCleanup
+	if len(pending) == 0 {
+		return
+	}
+	j.nextCreateCleanup = time.Now().Add(time.Minute)
+	remaining := make([]PendingCreate, 0, len(pending))
+	for _, p := range pending {
+		if err := j.cleanupCreateAlias(p); err != nil {
+			log.Warnf("job %s retaining CREATE cleanup for %q (source %d, commit %d, expected id %d): %v", j.Name, p.Alias, p.SrcID, p.CommitSeq, p.DestID, err)
+			remaining = append(remaining, p)
+		}
+	}
+	if len(remaining) != len(pending) {
+		j.progress.PendingCreateCleanup = remaining
+		j.progress.Persist()
+	}
+}
+
+func (j *Job) cleanupCreateAlias(p PendingCreate) error {
+	if !createAliasPattern.MatchString(p.Alias) || p.Alias == p.Name {
+		return fmt.Errorf("invalid CREATE alias")
+	}
+	id, name, found, err := j.findLiveDestTableByName(p.Alias)
+	if err != nil || !found {
+		return err
+	}
+	// A lost CREATE reply can leave only the random name. Never infer a
+	// destructive operation's authorization from a name observed after the fact.
+	if p.DestID <= 0 || id != p.DestID || name != p.Alias {
+		return fmt.Errorf("cannot verify ownership of %q (live id %d); manual review required", name, id)
+	}
+	if _, active := j.findManagedSrcTableByDestId(id); active {
+		return fmt.Errorf("table %d is in the active mapping", id)
+	}
+	if err := j.IDest.DropTable(name, false); err != nil {
+		return err
+	}
+	j.destMeta.ClearTablesCache()
 	return nil
 }

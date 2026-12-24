@@ -231,6 +231,8 @@ type Job struct {
 
 	factory *Factory `json:"-"`
 
+	nextCreateCleanup time.Time
+
 	progress   *JobProgress `json:"-"`
 	db         storage.DB   `json:"-"`
 	jobFactory *JobFactory  `json:"-"`
@@ -1806,11 +1808,16 @@ func (j *Job) fullSyncWithPermit() error {
 			}
 
 			j.progress.GuardReplaceRestore = false
-			j.progress.PendingCreate = nil
+			if p := j.progress.PendingCreate; p != nil {
+				// Commit the handoff with the new mappings before attempting any DROP.
+				j.progress.PendingCreateCleanup = append(j.progress.PendingCreateCleanup, *p)
+				j.progress.PendingCreate = nil
+			}
 			j.progress.TableMapping = tableMapping
 			j.progress.ShadowIndexes = nil
 			j.progress.PartitionCommitSeqMap = nil
 			j.progress.NextWithPersist(j.progress.CommitSeq, DBTablesIncrementalSync, Done, "")
+			j.cleanupCreateAliases()
 		case TableSync:
 			if destTable, err := j.destMeta.UpdateTable(j.Dest.Table, 0); err != nil {
 				return err
@@ -4842,6 +4849,9 @@ func (j *Job) dbTablesIncrementalSync() error {
 }
 
 func (j *Job) dbSync() error {
+	if j.isIncrementalSync() && j.progress.IsDone() {
+		j.retryCreateCleanup()
+	}
 	switch j.progress.SyncState {
 	case DBFullSync:
 		log.Trace("run db full sync")

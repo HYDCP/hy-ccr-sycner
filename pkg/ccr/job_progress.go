@@ -238,8 +238,10 @@ type JobProgress struct {
 	// cleared when it is started, so that a restart in between still starts it
 	CcrResync *ccrResync `json:"ccr_resync,omitempty"`
 
-	PendingCreate       *PendingCreate `json:"pending_create,omitempty"`
-	GuardReplaceRestore bool           `json:"guard_replace_restore,omitempty"`
+	// Full sync supersedes CREATE replay, but private tables may survive CleanTables=false.
+	PendingCreateCleanup []PendingCreate `json:"pending_create_cleanup,omitempty"`
+	PendingCreate        *PendingCreate  `json:"pending_create,omitempty"`
+	GuardReplaceRestore  bool            `json:"guard_replace_restore,omitempty"`
 
 	// Persisted when a DB-level REPLACE_TABLE binlog is rejected before executing any target DDL
 	// due to a confirmed target table name conflict. Prevents automatic retry / restart recovery

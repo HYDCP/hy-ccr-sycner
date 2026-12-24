@@ -328,6 +328,8 @@ func (j *Job) pipelineSync() error {
 				// No more binlogs, no running txns, yield the pipeline.
 				// update the progress, event if the binlog is skipped by the launchTxn.
 				j.progress.DoneSubCheckpoint(CommitPipeline, data)
+				// An idle pipeline can stay in CommitPipeline indefinitely without reaching Done.
+				j.retryCreateCleanup()
 				return nil
 			} else {
 				// Wait for the txns to be committed.

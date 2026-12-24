@@ -59,6 +59,7 @@ func (s *lostReplySpec) RenameTableWithName(from, to string) error {
 func ownershipFixture(t *testing.T) (*resyncFixture, *Job, *fakeE2EFeRpc) {
 	f := newResyncFixture(t)
 	dest := newFakeDestCluster(map[int64]string{2001: "t", 2002: "u", 9001: "v"})
+	dest.nextTableId = 10001
 	fe := &fakeE2EFeRpc{fakeReviewFeRpc: &fakeReviewFeRpc{fakeResyncFeRpc: f.fe, nextTxnId: 500}, dest: dest}
 	f.factory = NewFactory(&fakeE2ERpcFactory{fe: fe},
 		&fakeE2EMetaFactory{src: &fakeE2EMeta{fakeResyncMeta: f.srcMeta}, dest: &fakeE2EMeta{fakeResyncMeta: f.destMeta, dest: dest}},
@@ -186,5 +187,154 @@ func TestReplaceSnapshotOwnership(t *testing.T) {
 				t.Fatalf("resolved conflict: %v, restores=%d", err, fe.restoreCalls)
 			}
 		})
+	}
+}
+
+// Stop after the ID checkpoint, before the private table is published.
+type blockedRenameSpec struct{ *lostReplySpec }
+
+func (s *blockedRenameSpec) RenameTableWithName(string, string) error { return io.ErrClosedPipe }
+
+func TestCreateCleanupAfterForcedFullSync(t *testing.T) {
+	withFlag(t, &featureCleanTableAndPartitions, false)
+	withFlag(t, resyncNotContinuousPartitions, false)
+	for _, pipeline := range []bool{false, true} {
+		for _, scenario := range []string{"unknown", "missing", "known", "reused", "retry", "lostDrop"} {
+			t.Run(fmt.Sprintf("pipeline=%t/%s", pipeline, scenario), func(t *testing.T) {
+				withFlag(t, &featurePipelineCommit, pipeline)
+				f, j, fe := ownershipFixture(t)
+				dest := j.IDest.(*fakeE2ESpecer)
+				spec := &lostReplySpec{fakeE2ESpecer: dest}
+				if scenario == "unknown" || scenario == "missing" {
+					spec.lose = "create"
+				}
+				j.IDest = &blockedRenameSpec{spec}
+				f.srcMeta.tableNames[1003] = "x"
+				b := makeCreateTableBinlog(t, 102, 1003, "x")
+				if err, _ := j.handleBinlog(b); err == nil {
+					t.Fatal("expected interrupted CREATE")
+				}
+				saved, _ := f.stored()
+				if saved.PendingCreate == nil || len(spec.created) != 1 {
+					t.Fatal("missing CREATE side effect or checkpoint")
+				}
+				p := *saved.PendingCreate
+				id := spec.created[0]
+				if !strings.HasPrefix(p.Alias, "ccr_create_") || fe.dest.nameById(id) != p.Alias || ((scenario == "unknown" || scenario == "missing") != (p.DestID == 0)) {
+					t.Fatalf("bad checkpoint %+v", p)
+				}
+				switch scenario {
+				case "missing":
+					fe.dest.dropByName(p.Alias)
+				case "reused":
+					fe.dest.dropByName(p.Alias)
+					id = fe.dest.createTable(p.Alias)
+				case "retry", "lostDrop":
+					dest.onDropTable = func(name string) error {
+						stored, _ := f.stored()
+						if name != p.Alias || len(stored.PendingCreateCleanup) != 1 || stored.PendingCreate != nil || !stored.IsDone() {
+							t.Fatal("DROP before durable handoff")
+						}
+						if scenario == "lostDrop" {
+							fe.dest.dropByName(name)
+						}
+						return io.ErrUnexpectedEOF
+					}
+				}
+				fe.onGetSnapshot = func(string) (*festruct.TGetSnapshotResult_, error) {
+					return makeSnapshotResp(t, 103, "x", 1003, map[string]int64{"p": 4001}), nil
+				}
+				fe.onGetBinlog = func(int64) (*festruct.TGetBinlogResult_, error) {
+					r := festruct.NewTGetBinlogResult_()
+					r.Status = &tstatus.TStatus{StatusCode: tstatus.TStatusCode_BINLOG_TOO_NEW_COMMIT_SEQ}
+					return r, nil
+				}
+				public := fe.dest.createTable("x")
+				j.Extra.SkipBinlog = true
+				j.Extra.SkipBy = SkipByFullSync
+				for step := 0; step < 16 && (fe.restoreCalls == 0 || j.progress.SyncState == DBFullSync); step++ {
+					if err := j.sync(); err != nil {
+						t.Fatal(err)
+					}
+				}
+				saved, _ = f.stored()
+				if fe.restoreCalls != 1 || fe.lastRestoreReq.CleanTables || !saved.IsDone() || saved.PendingCreate != nil || saved.TableMapping[1003] != public {
+					t.Fatalf("unexpected full sync result: %+v", saved)
+				}
+				check := func(want bool) {
+					t.Helper()
+					s, _ := f.stored()
+					if want && (len(s.PendingCreateCleanup) != 1 || s.PendingCreateCleanup[0] != p) || !want && len(s.PendingCreateCleanup) != 0 {
+						t.Fatalf("cleanup=%+v, want pending=%t", s.PendingCreateCleanup, want)
+					}
+					if fe.dest.nameById(public) != "x" {
+						t.Fatal("public table lost")
+					}
+				}
+				check(scenario != "known" && scenario != "missing")
+				dest.onDropTable = nil
+				j = f.restart(j)
+				if err := j.sync(); err != nil {
+					t.Fatal(err)
+				}
+				unresolved := scenario == "unknown" || scenario == "reused"
+				check(unresolved)
+				if unresolved {
+					if fe.dest.nameById(id) != p.Alias {
+						t.Fatal("deleted unverified table")
+					}
+					fe.dest.dropByName(p.Alias)
+					j = f.restart(j)
+					if err := j.sync(); err != nil {
+						t.Fatal(err)
+					}
+					check(false)
+				} else if fe.dest.exactExistsByName(p.Alias) {
+					t.Fatal("alias leaked")
+				}
+			})
+		}
+	}
+}
+
+func TestLegacyCreateAliasCleanup(t *testing.T) {
+	f, j, fe := ownershipFixture(t)
+	old := PendingCreate{SrcID: 1003, CommitSeq: 102, Name: "x", Alias: "__ccr_create_" + strings.Repeat("a", 32)}
+	old.DestID = fe.dest.createTable(old.Alias)
+	active := PendingCreate{SrcID: 1004, CommitSeq: 103, Name: "y", Alias: "ccr_create_" + strings.Repeat("b", 32)}
+	active.DestID = fe.dest.createTable(active.Alias)
+	j.progress.TableMapping[1004] = active.DestID
+	j.progress.PendingCreateCleanup = []PendingCreate{old, active}
+	j.progress.Persist()
+	j = f.restart(j)
+	j.cleanupCreateAliases()
+	s, _ := f.stored()
+	if fe.dest.exactExistsByName(old.Alias) || fe.dest.nameById(active.DestID) != active.Alias || len(s.PendingCreateCleanup) != 1 || s.PendingCreateCleanup[0] != active {
+		t.Fatalf("unexpected cleanup %+v", s.PendingCreateCleanup)
+	}
+}
+
+func TestLegacyRejectedCreateAliasReplay(t *testing.T) {
+	f, j, fe := ownershipFixture(t)
+	j.progress.StartHandle(102)
+	j.progress.PendingCreate = &PendingCreate{SrcID: 1003, CommitSeq: 102, Name: "x", Alias: "__ccr_create_" + strings.Repeat("a", 32)}
+	j.progress.Persist()
+	j = f.restart(j)
+	spec := &lostReplySpec{fakeE2ESpecer: j.IDest.(*fakeE2ESpecer), lose: "create"}
+	j.IDest = spec
+	b := makeCreateTableBinlog(t, 102, 1003, "x")
+	if err := j.handleCreateTable(b); err == nil {
+		t.Fatal("expected lost reply")
+	}
+	j = f.restart(j)
+	if !strings.HasPrefix(j.progress.PendingCreate.Alias, "ccr_create_") {
+		t.Fatal("new SQL alias not persisted")
+	}
+	if err := j.handleCreateTable(b); err != nil {
+		t.Fatal(err)
+	}
+	j.progress.Done()
+	if len(spec.created) != 1 || fe.dest.nameById(spec.created[0]) != "x" {
+		t.Fatal("failed to publish staged table")
 	}
 }
