@@ -165,6 +165,14 @@ func (j *Job) checkReplaceSnapshotTargets(names map[int64]string, aliases map[st
 	return nil
 }
 
+// Persist the handoff together with the replacement mapping before any DROP.
+func (p *JobProgress) queuePendingCreateCleanup() {
+	if p.PendingCreate != nil {
+		p.PendingCreateCleanup = append(p.PendingCreateCleanup, *p.PendingCreate)
+		p.PendingCreate = nil
+	}
+}
+
 func (j *Job) retryCreateCleanup() {
 	if len(j.progress.PendingCreateCleanup) > 0 && !time.Now().Before(j.nextCreateCleanup) {
 		j.cleanupCreateAliases()

@@ -1168,7 +1168,18 @@ func (j *Job) partialSync() error {
 				j.progress.TableMapping = make(map[int64]int64)
 			}
 			j.progress.TableMapping[tableId] = destTable.Id
+			// A whole-table snapshot covering CREATE supersedes an unpublished
+			// alias. Save its identity with the mapping before replay can clear it.
+			p := j.progress.PendingCreate
+			tookOverCreate := p != nil && p.SrcID == tableId && len(partitions) == 0 &&
+				j.progress.TableCommitSeqMap[tableId] >= p.CommitSeq
+			if tookOverCreate {
+				j.progress.queuePendingCreateCleanup()
+			}
 			j.progress.NextWithPersist(j.progress.CommitSeq, DBTablesIncrementalSync, Done, "")
+			if tookOverCreate {
+				j.cleanupCreateAliases()
+			}
 		case TableSync:
 			var commitSeq int64
 			if len(partitions) > 0 {
@@ -1816,11 +1827,7 @@ func (j *Job) fullSyncWithPermit() error {
 			}
 
 			j.progress.GuardReplaceRestore = false
-			if p := j.progress.PendingCreate; p != nil {
-				// Commit the handoff with the new mappings before attempting any DROP.
-				j.progress.PendingCreateCleanup = append(j.progress.PendingCreateCleanup, *p)
-				j.progress.PendingCreate = nil
-			}
+			j.progress.queuePendingCreateCleanup()
 			j.progress.TableMapping = tableMapping
 			j.progress.ShadowIndexes = nil
 			j.progress.PartitionCommitSeqMap = nil
@@ -3430,6 +3437,11 @@ func (j *Job) checkReplaceTableTargetUnmanagedConflict(commitSeq, srcTableId int
 		j.addPendingDropDestTable(existingId, existingName)
 		return nil
 	}
+	if retained, err := j.matchesRetainedDestTable(existingId, existingName); err != nil {
+		return err
+	} else if retained {
+		return nil
+	}
 	expectedDestId := j.progress.TableMapping[srcTableId]
 	j.recordReplaceTableConflict(commitSeq, srcTableId, targetTableName, expectedDestId, existingId)
 	return xerror.Errorf(xerror.Normal,
@@ -3455,6 +3467,13 @@ func (j *Job) IsReplaceTableBinlogCommitted(commitSeq int64, r *record.ReplaceTa
 			return false, err
 		}
 		if exists && existingId != conflict.ExpectedDestId {
+			// Older syncers recorded a retained table as an independent conflict.
+			if retained, err := j.matchesRetainedDestTable(existingId, existingName); err != nil {
+				return false, err
+			} else if retained {
+				err := j.startGuardedReplaceFullSync(commitSeq, r, errRetainedReplaceTarget.Error())
+				return err == nil, err
+			}
 			if conflict.ConflictDestId != existingId {
 				conflict.ConflictDestId = existingId
 				j.progress.Persist()
@@ -3469,28 +3488,36 @@ func (j *Job) IsReplaceTableBinlogCommitted(commitSeq int64, r *record.ReplaceTa
 		return false, nil
 	}
 
+	err := j.startGuardedReplaceFullSync(commitSeq, r, "the REPLACE_TABLE binlog state is unknown")
+	return err == nil, err
+}
+
+// Recheck REPLACE target names before scheduling cleanup. The snapshot may
+// contain later names, so the restore must also verify its actual targets.
+func (j *Job) startGuardedReplaceFullSync(commitSeq int64, r *record.ReplaceTableRecord, reason string) error {
 	originDestId := j.progress.TableMapping[r.OriginTableId]
 	newDestId := j.progress.TableMapping[r.NewTableId]
 	if err := j.checkReplaceTableTargetUnmanagedConflict(commitSeq, r.OriginTableId, r.OriginTableName, originDestId, newDestId); err != nil {
-		return false, err
+		return err
 	}
 	if r.SwapTable {
 		if err := j.checkReplaceTableTargetUnmanagedConflict(commitSeq, r.NewTableId, r.NewTableName, originDestId, newDestId); err != nil {
-			return false, err
+			return err
 		}
 	}
 
 	if err := j.recordPendingDropDestTableBySrcId(r.OriginTableId); err != nil {
-		return false, err
+		return err
 	}
 	if err := j.recordPendingDropDestTableBySrcId(r.NewTableId); err != nil {
-		return false, err
+		return err
 	}
 
-	// We can't determine whether the binlog is committed or not, trigger full sync.
 	j.progress.GuardReplaceRestore = true
-	return true, j.NewSnapshot(commitSeq, "the REPLACE_TABLE binlog state is unknown")
+	return j.NewSnapshot(commitSeq, reason)
 }
+
+var errRetainedReplaceTarget = errors.New("REPLACE target is a retained managed table")
 
 // PrepareDestReplaceTables verifies both source tables of a DB-level REPLACE_TABLE binlog against
 // TableMapping and the live target table names before executing ReplaceTable. If an earlier
@@ -3585,6 +3612,13 @@ func (j *Job) PrepareDestReplaceTables(commitSeq int64, r *record.ReplaceTableRe
 	if existingId, existingName, exists, err := j.findLiveDestTableByName(r.OriginTableName); err != nil {
 		return "", "", err
 	} else if exists && existingId != originDestId {
+		// The old table still occupies the public name. A direct RENAME
+		// would collide even though the job owns it.
+		if retained, err := j.matchesRetainedDestTable(existingId, existingName); err != nil {
+			return "", "", err
+		} else if retained {
+			return "", "", errRetainedReplaceTarget
+		}
 		if _, managed := j.findManagedSrcTableByDestId(existingId); !managed {
 			j.recordReplaceTableConflict(commitSeq, r.OriginTableId, r.OriginTableName, originDestId, existingId)
 		}
@@ -3744,6 +3778,9 @@ func (j *Job) HandleReplaceTableRecord(commitSeq int64, r *record.ReplaceTableRe
 	}
 
 	fromName, toName, err := j.PrepareDestReplaceTables(commitSeq, r)
+	if err == errRetainedReplaceTarget {
+		return j.startGuardedReplaceFullSync(commitSeq, r, err.Error())
+	}
 	if err != nil {
 		return err
 	}

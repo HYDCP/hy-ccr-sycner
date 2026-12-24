@@ -481,6 +481,22 @@ func (m skipSourceMeta) UpdateTable(_ string, id int64) (*TableMeta, error) {
 	return &TableMeta{Id: id, Name: name}, err
 }
 
+func skipCreateWithPartialSync(t *testing.T, f *resyncFixture, j *Job, fe *fakeE2EFeRpc) *Job {
+	t.Helper()
+	j.srcMeta = skipSourceMeta{j.srcMeta}
+	if err := j.SkipBinlog(SkipBinlogParams{SkipBy: SkipByPartialSync, SkipTable: "x", SkipTableId: 1003}); err != nil {
+		t.Fatal(err)
+	}
+	j.consumeInterruptSignals()
+	for i := 0; i < 2 && j.isIncrementalSync(); i++ {
+		if err := j.sync(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return restartBeforePartialSwap(t, f, j, fe, "x", 102)
+
+}
+
 func TestPartialSyncAfterLostRenameReply(t *testing.T) {
 	withFlag(t, resyncNotContinuousPartitions, false)
 	for _, pipeline := range []bool{false, true} {
@@ -512,17 +528,7 @@ func TestPartialSyncAfterLostRenameReply(t *testing.T) {
 					fe.dest.dropByName("x")
 					id = fe.dest.createTable("x")
 				}
-				j.srcMeta = skipSourceMeta{j.srcMeta}
-				if err := j.SkipBinlog(SkipBinlogParams{SkipBy: SkipByPartialSync, SkipTable: "x", SkipTableId: 1003}); err != nil {
-					t.Fatal(err)
-				}
-				j.consumeInterruptSignals()
-				for i := 0; i < 2 && j.isIncrementalSync(); i++ {
-					if err := j.sync(); err != nil {
-						t.Fatal(err)
-					}
-				}
-				j = restartBeforePartialSwap(t, f, j, fe, "x", 102)
+				j = skipCreateWithPartialSync(t, f, j, fe)
 				err := j.sync()
 				stored, _ := f.stored()
 				if conflict != "none" {
@@ -547,6 +553,226 @@ func TestPartialSyncAfterLostRenameReply(t *testing.T) {
 				stored, _ = f.stored()
 				if stored.PrevCommitSeq != 103 || stored.TableMapping[1003] != 10002 || stored.TableMapping[1004] != 10003 {
 					t.Fatalf("replay: %+v", stored)
+				}
+			})
+		}
+	}
+}
+
+func TestPartialSyncTakesOverStagedCreate(t *testing.T) {
+	withFlag(t, resyncNotContinuousPartitions, false)
+	for _, pipeline := range []bool{false, true} {
+		for _, scenario := range []string{"known", "retry", "reused", "unknown", "missing", "active", "unrelated"} {
+			t.Run(fmt.Sprintf("pipeline=%t/%s", pipeline, scenario), func(t *testing.T) {
+				withFlag(t, &featurePipelineCommit, pipeline)
+				f, j, fe := ownershipFixture(t)
+				f.srcMeta.tableNames[1003] = "x"
+				spec := &lostReplySpec{fakeE2ESpecer: j.IDest.(*fakeE2ESpecer)}
+				if scenario == "unknown" {
+					spec.lose = "create"
+				}
+				j.IDest = &blockedRenameSpec{spec}
+				serveOwnershipBinlogs(fe, makeCreateTableBinlog(t, 102, 1003, "x"), makeCreateTableBinlog(t, 103, 1004, "y"))
+				if err := j.sync(); err == nil || len(spec.created) != 1 {
+					t.Fatalf("expected interrupted CREATE: %v", err)
+				}
+				j = f.restart(j)
+				if j.progress.PendingCreate == nil {
+					t.Fatal("missing staged CREATE checkpoint")
+				}
+				if scenario == "unrelated" {
+					j.progress.PendingCreate.SrcID = 1005
+				}
+				p := *j.progress.PendingCreate
+				id := spec.created[0]
+				if fe.dest.nameById(id) != p.Alias || (p.DestID == 0) != (scenario == "unknown") {
+					t.Fatalf("bad CREATE checkpoint: %+v", p)
+				}
+				j = skipCreateWithPartialSync(t, f, j, fe)
+				switch scenario {
+				case "reused":
+					fe.dest.dropByName(p.Alias)
+					id = fe.dest.createTable(p.Alias)
+				case "missing":
+					fe.dest.dropByName(p.Alias)
+				case "active":
+					j.progress.TableMapping[1005] = id
+				}
+				spec.onDropTable = func(name string) error {
+					s, _ := f.stored()
+					if name != p.Alias || s.PendingCreate != nil || len(s.PendingCreateCleanup) != 1 || s.PendingCreateCleanup[0] != p || s.TableMapping[1003] != 10002 || !s.IsDone() {
+						t.Fatalf("DROP before durable handoff: %s, %+v", name, s)
+					}
+					if scenario == "retry" {
+						return io.ErrUnexpectedEOF
+					}
+					return nil
+				}
+				if err := j.sync(); err != nil {
+					t.Fatal(err)
+				}
+				stored, _ := f.stored()
+				if scenario == "unrelated" {
+					if stored.PendingCreate == nil || *stored.PendingCreate != p || len(stored.PendingCreateCleanup) != 0 || fe.dest.nameById(id) != p.Alias {
+						t.Fatalf("unrelated CREATE changed: %+v", stored.PendingCreate)
+					}
+					return
+				}
+				if stored.PendingCreate != nil || stored.TableMapping[1003] != 10002 || fe.dest.nameById(10002) != "x" {
+					t.Fatalf("partial sync did not take over CREATE: pending=%+v, mapping=%v", stored.PendingCreate, stored.TableMapping)
+				}
+				if scenario == "known" || scenario == "missing" {
+					if len(stored.PendingCreateCleanup) != 0 || fe.dest.nameById(id) != "" {
+						t.Fatalf("stale alias after cleanup: %+v", stored.PendingCreateCleanup)
+					}
+				} else if len(stored.PendingCreateCleanup) != 1 || stored.PendingCreateCleanup[0] != p || fe.dest.nameById(id) != p.Alias {
+					t.Fatalf("lost cleanup checkpoint: %+v, tables=%v", stored.PendingCreateCleanup, fe.dest.snapshotTables())
+				}
+				spec.onDropTable = nil
+				j = f.restart(j)
+				j.IDest = spec
+				for step := 0; step < 5 && j.progress.PrevCommitSeq < 103; step++ {
+					if err := j.sync(); err != nil {
+						t.Fatal(err)
+					}
+				}
+				stored, _ = f.stored()
+				unverified := scenario == "reused" || scenario == "unknown" || scenario == "active"
+				if stored.PrevCommitSeq != 103 || stored.TableMapping[1003] != 10002 || fe.dest.nameById(10002) != "x" || stored.TableMapping[1004] == 0 ||
+					(len(stored.PendingCreateCleanup) > 0) != unverified || (fe.dest.nameById(id) == p.Alias) != unverified {
+					t.Fatalf("progress=%+v, cleanup=%+v, tables=%v", stored, stored.PendingCreateCleanup, fe.dest.snapshotTables())
+				}
+			})
+		}
+	}
+}
+
+func TestReplaceAfterSkippedRenameWithRetainedTarget(t *testing.T) {
+	withFlag(t, resyncNotContinuousPartitions, false)
+	withFlag(t, &featureCleanTableAndPartitions, false)
+	for _, pipeline := range []bool{false, true} {
+		for _, scenario := range []string{"first", "legacy conflict", "unknown outcome", "different ID", "different recorded name", "changed before restore"} {
+			t.Run(fmt.Sprintf("pipeline=%t/%s", pipeline, scenario), func(t *testing.T) {
+				withFlag(t, &featurePipelineCommit, pipeline)
+				f, j, fe := ownershipFixture(t)
+				j.progress.TableMapping[1003] = 9001
+				j.progress.TableNameMapping[1003] = "v"
+				f.srcMeta.tableNames[1001] = "t"
+				f.srcMeta.tableNames[1002] = "u"
+				src := j.ISrc.(*fakeE2ESpecer)
+				src.onGetAllTables = func() ([]string, error) { return []string{"t", "u"}, nil }
+				fe.onGetSnapshot = func(string) (*festruct.TGetSnapshotResult_, error) {
+					resp := makeSnapshotResp(t, 102, "t", 1001, nil)
+					resp.JobInfo = []byte(`{
+						"name":"snap","db":"src_db","db_id":1,"status":"OK",
+						"backup_objects":{"t":{"id":1001,"partitions":{}},"u":{"id":1002,"partitions":{}}},
+						"new_backup_objects":{"views":[]},"table_commit_seq_map":{"1001":102,"1002":102}
+					}`)
+					return resp, nil
+				}
+				if err := j.NewSnapshot(101, "source dropped v"); err != nil {
+					t.Fatal(err)
+				}
+				for n := 0; n < 12 && j.progress.SyncState == DBFullSync; n++ {
+					if err := j.sync(); err != nil {
+						t.Fatal(err)
+					}
+				}
+				j = f.restart(j)
+				if fe.restoreCalls != 1 || fe.lastRestoreReq.CleanTables || j.progress.RetainedManagedDestTables[9001] != "v" || j.progress.TableMapping[1003] != 0 {
+					t.Fatalf("missing retained v: %+v", j.progress)
+				}
+				// The partial backup misses t. Its drop sequence covers RENAME at 103 but not REPLACE at 104.
+				f.factory.ThriftMetaFactory = &fakeReviewThriftMetaFactory{env: f.env, droppedTables: map[int64]struct{}{1001: {}}, droppedTableMap: map[int64]int64{1001: 104}}
+				src.onCreatePart = func(string, string, []string) error { return base.ErrBackupTableNotFound }
+				delete(f.srcMeta.tableNames, 1001)
+				f.srcMeta.tableNames[1002] = "v"
+				src.onGetAllTables = func() ([]string, error) { return []string{"v"}, nil }
+				if err := j.NewPartialSnapshot(1001, "t", []string{"p1"}, false, false); err != nil {
+					t.Fatal(err)
+				}
+				if err := j.sync(); err != nil {
+					t.Fatal(err)
+				}
+				if err, _ := j.handleBinlog(makeRenameTableBinlog(t, 103, 1001, "t", "v")); err != nil || fe.dest.nameById(2001) != "t" || j.progress.PrevCommitSeq != 103 {
+					t.Fatalf("skipped rename: %v, tables=%v", err, fe.dest.snapshotTables())
+				}
+				serveOwnershipBinlogs(fe, makeReplaceTableBinlog(t, 104, 1001, "v", 1002, "u", false), makeCreateTableBinlog(t, 105, 1004, "y"))
+				id := int64(9001)
+				switch scenario {
+				case "legacy conflict", "unknown outcome":
+					j.progress.StartHandle(104)
+					if scenario == "legacy conflict" {
+						j.recordReplaceTableConflict(104, 1001, "v", 2001, 9001)
+					}
+					j = f.restart(j)
+					if err := j.sync(); err != nil || j.progress.UnknownCommitSeq != 104 {
+						t.Fatalf("rollback: %v", err)
+					}
+				case "different ID":
+					fe.dest.dropByName("v")
+					id = fe.dest.createTable("v")
+				case "different recorded name":
+					j.progress.RetainedManagedDestTables[9001] = "other"
+				}
+				err := j.sync()
+				if scenario == "different ID" || scenario == "different recorded name" {
+					for attempt := 0; attempt <= 2; attempt++ {
+						if attempt > 0 {
+							j = f.restart(j)
+							if err := j.sync(); err != nil {
+								t.Fatal(err)
+							}
+							err = j.sync()
+						}
+						if err == nil || j.progress.ReplaceTableConflict == nil || j.progress.PrevCommitSeq != 103 || fe.restoreCalls != 1 || fe.dest.nameById(id) != "v" {
+							t.Fatalf("unmanaged v accepted: %v, tables=%v", err, fe.dest.snapshotTables())
+						}
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				j = f.restart(j)
+				if j.progress.SyncState != DBFullSync || !j.progress.GuardReplaceRestore || j.progress.ReplaceTableConflict != nil {
+					t.Fatalf("expected guarded full sync: %+v", j.progress)
+				}
+				if scenario == "changed before restore" {
+					fe.dest.dropByName("v")
+					id = fe.dest.createTable("v")
+				}
+				fe.onGetSnapshot = func(string) (*festruct.TGetSnapshotResult_, error) {
+					return makeSnapshotResp(t, 104, "v", 1002, map[string]int64{"p": 4002}), nil
+				}
+				fe.onRestore = func(*rpc.RestoreSnapshotRequest) (*festruct.TRestoreSnapshotResult_, error) {
+					fe.dest.dropByName("v")
+					fe.dest.createTable("v")
+					resp := festruct.NewTRestoreSnapshotResult_()
+					resp.Status = &tstatus.TStatus{StatusCode: tstatus.TStatusCode_OK}
+					return resp, nil
+				}
+				for n := 0; n < 12 && j.progress.SyncState == DBFullSync && err == nil; n++ {
+					err = j.sync()
+				}
+				if scenario == "changed before restore" {
+					if err == nil || !strings.Contains(err.Error(), "unmanaged target table v") || fe.restoreCalls != 1 || fe.dest.nameById(id) != "v" {
+						t.Fatalf("restore not blocked: %v, tables=%v", err, fe.dest.snapshotTables())
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				j = f.restart(j)
+				j.IDest = &lostReplySpec{fakeE2ESpecer: j.IDest.(*fakeE2ESpecer)}
+				if err := j.sync(); err != nil {
+					t.Fatal(err)
+				}
+				s, _ := f.stored()
+				if s.PrevCommitSeq != 105 || s.TableMapping[1002] != 10001 || s.TableMapping[1001] != 0 || s.TableMapping[1004] == 0 ||
+					len(s.PendingDropDestTables) != 0 || s.GuardReplaceRestore || fe.restoreCalls != 2 || len(fe.dest.snapshotTables()) != 2 || fe.dest.nameById(10001) != "v" {
+					t.Fatalf("incomplete recovery: %+v, mapping=%v, tables=%v", s, s.TableMapping, fe.dest.snapshotTables())
 				}
 			})
 		}
