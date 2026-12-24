@@ -1544,6 +1544,11 @@ func (j *Job) fullSyncWithPermit() error {
 		if featureRestoreReplaceDiffSchema {
 			restoreReq.ForceReplace = true
 		}
+		if j.progress.GuardReplaceRestore {
+			if err := j.checkReplaceSnapshotTargets(tableNameMapping, j.progress.TableAliases); err != nil {
+				return err
+			}
+		}
 		restoreResp, err := destRpc.RestoreSnapshot(dest, &restoreReq)
 		if err != nil {
 			return err
@@ -1694,6 +1699,11 @@ func (j *Job) fullSyncWithPermit() error {
 				if exist, err := j.IDest.CheckTableExistsByName(alias); err != nil {
 					return err
 				} else if exist {
+					if j.progress.GuardReplaceRestore {
+						if err := j.checkReplaceSnapshotTargets(map[int64]string{0: targetName}, nil); err != nil {
+							return err
+						}
+					}
 					log.Infof("fullsync swap table with alias, table: %s, alias: %s", targetName, alias)
 					swap := false // drop the old table
 					if err := j.IDest.ReplaceTable(alias, targetName, swap); err != nil {
@@ -1795,6 +1805,8 @@ func (j *Job) fullSyncWithPermit() error {
 				return err
 			}
 
+			j.progress.GuardReplaceRestore = false
+			j.progress.PendingCreate = nil
 			j.progress.TableMapping = tableMapping
 			j.progress.ShadowIndexes = nil
 			j.progress.PartitionCommitSeqMap = nil
@@ -2533,6 +2545,17 @@ func (j *Job) handleCreateTable(binlog *festruct.TBinlog) error {
 		return nil
 	}
 
+	return j.ApplyCreateTable(binlog.GetCommitSeq(), createTable)
+}
+
+// ApplyCreateTable is shared by the inline and registered DDL handlers.
+func (j *Job) ApplyCreateTable(commitSeq int64, createTable *record.CreateTable) error {
+	if j.SyncType != DBSync {
+		return xerror.Errorf(xerror.Normal, "invalid sync type: %v", j.SyncType)
+	}
+	if p := j.progress.PendingCreate; p != nil && (p.CommitSeq != commitSeq || p.SrcID != createTable.TableId || p.Name != createTable.TableName) {
+		return xerror.Errorf(xerror.Normal, "pending CREATE %d does not match binlog %d", p.CommitSeq, commitSeq)
+	}
 	if createTable.IsCreateElasticSearch() {
 		log.Warnf("create table with elasticsearch is not supported yet, skip this binlog")
 		return nil
@@ -2548,7 +2571,7 @@ func (j *Job) handleCreateTable(binlog *festruct.TBinlog) error {
 		if createTable.IsCreateView() && len(tableName) > 0 {
 			// drop view if exists
 			log.Infof("feature_create_view_drop_exists is enabled, try drop view %s before creating", tableName)
-			if err = j.IDest.DropView(tableName); err != nil {
+			if err := j.IDest.DropView(tableName); err != nil {
 				return xerror.Wrapf(err, xerror.Normal, "drop view before create view %s, table id=%d",
 					tableName, createTable.TableId)
 			}
@@ -2556,7 +2579,7 @@ func (j *Job) handleCreateTable(binlog *festruct.TBinlog) error {
 	}
 
 	if createTable.IsCreateTableWithInvertedIndex() {
-		log.Infof("create table %s with inverted index, force partial snapshot, commit seq : %d", createTable.TableName, binlog.GetCommitSeq())
+		log.Infof("create table %s with inverted index, force partial snapshot, commit seq : %d", createTable.TableName, commitSeq)
 		// we need to force replace table to ensure the index id is consistent
 		return j.NewPartialSnapshot(createTable.TableId, createTable.TableName, nil, true, false)
 	}
@@ -2566,12 +2589,12 @@ func (j *Job) handleCreateTable(binlog *festruct.TBinlog) error {
 	// If the dest table already exists, we need to do a partial snapshot.
 	//
 	// See test_cds_fullsync_tbl_drop_create.groovy for details
-	if j.SyncType == DBSync && !createTable.IsCreateView() {
+	if j.progress.PendingCreate == nil && !createTable.IsCreateView() {
 		if exists, err := j.IDest.CheckTableExistsByName(createTable.TableName); err != nil {
 			return err
 		} else if exists {
 			log.Warnf("the dest table %s already exists, force partial snapshot, commit seq: %d",
-				createTable.TableName, binlog.GetCommitSeq())
+				createTable.TableName, commitSeq)
 			replace := true
 			isView := false
 			return j.NewPartialSnapshot(createTable.TableId, createTable.TableName, nil, replace, isView)
@@ -2587,7 +2610,17 @@ func (j *Job) handleCreateTable(binlog *festruct.TBinlog) error {
 		createTable.Sql = ResetReplicationNumFromCreateTableSql(createTable.Sql, j.ReplicationNum)
 	}
 
-	if err = j.IDest.CreateTableOrView(createTable, j.Src.Database); err != nil {
+	var err error
+	var destTableId int64
+	if !createTable.IsCreateView() && (createTable.TableType == "" || createTable.TableType == record.TableTypeOlap) && createTable.TableName != "" {
+		if !createHeader.MatchString(createTable.Sql) {
+			return j.NewPartialSnapshot(createTable.TableId, createTable.TableName, nil, true, false)
+		}
+		destTableId, err = j.createOwnedTable(commitSeq, createTable)
+	} else {
+		err = j.IDest.CreateTableOrView(createTable, j.Src.Database)
+	}
+	if err != nil {
 		errMsg := err.Error()
 		if strings.Contains(errMsg, "Can not found function") {
 			log.Warnf("skip creating table/view because the UDF function is not supported yet: %s", errMsg)
@@ -2597,14 +2630,16 @@ func (j *Job) handleCreateTable(binlog *festruct.TBinlog) error {
 			return nil
 		} else if createTable.IsCreateView() && strings.Contains(errMsg, "Unknown column") {
 			log.Warnf("create view but the column is not found, trigger partial snapshot, commit seq: %d, msg: %s",
-				binlog.GetCommitSeq(), errMsg)
+				commitSeq, errMsg)
 			replace := false // new view no need to replace
 			isView := true
 			return j.NewPartialSnapshot(createTable.TableId, createTable.TableName, nil, replace, isView)
 		}
 		if len(createTable.TableName) > 0 && IsSessionVariableRequired(errMsg) { // ignore doris 2.0.3
+			// FE rejected CREATE before any table was created. The partial snapshot takes over.
+			j.progress.PendingCreate = nil
 			log.Infof("a session variable is required to create table %s, force partial snapshot, commit seq: %d, msg: %s",
-				createTable.TableName, binlog.GetCommitSeq(), errMsg)
+				createTable.TableName, commitSeq, errMsg)
 			replace := false // new table no need to replace
 			isView := false
 			return j.NewPartialSnapshot(createTable.TableId, createTable.TableName, nil, replace, isView)
@@ -2627,8 +2662,9 @@ func (j *Job) handleCreateTable(binlog *festruct.TBinlog) error {
 		}
 	}
 
-	var destTableId int64
-	destTableId, err = j.destMeta.GetTableId(srcTableName)
+	if destTableId == 0 {
+		destTableId, err = j.destMeta.GetTableId(srcTableName)
+	}
 	if err != nil {
 		return err
 	}
@@ -3437,6 +3473,7 @@ func (j *Job) IsReplaceTableBinlogCommitted(commitSeq int64, r *record.ReplaceTa
 	}
 
 	// We can't determine whether the binlog is committed or not, trigger full sync.
+	j.progress.GuardReplaceRestore = true
 	return true, j.NewSnapshot(commitSeq, "the REPLACE_TABLE binlog state is unknown")
 }
 
@@ -3601,6 +3638,7 @@ func (j *Job) startSwapReplacePartialSync(commitSeq, targetSrcId, otherSrcId int
 			info := fmt.Sprintf("force full sync, since swap replace table %d -> %s conflicts with managed target table %s (dest id %d, src id %d)",
 				targetSrcId, targetTableName, existingName, existingId, conflictingSrcId)
 			log.Warnf("%s", info)
+			j.progress.GuardReplaceRestore = true
 			return j.NewSnapshot(commitSeq, info)
 		}
 		j.recordReplaceTableConflict(commitSeq, targetSrcId, targetTableName, oldDestTableId, existingId)

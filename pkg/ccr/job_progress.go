@@ -178,6 +178,16 @@ type JobPartialSyncData struct {
 	ExpectedPartitionIds map[string]int64 `json:"expected_partition_ids,omitempty"`
 }
 
+// PendingCreate records the private CREATE name before DDL and the observed
+// destination ID before RENAME. Both checkpoints survive binlog rollback.
+type PendingCreate struct {
+	CommitSeq int64  `json:"commit_seq"`
+	SrcID     int64  `json:"src_id"`
+	Name      string `json:"name"`
+	Alias     string `json:"alias"`
+	DestID    int64  `json:"dest_id,omitempty"`
+}
+
 type ReplaceTableConflict struct {
 	CommitSeq       int64  `json:"commit_seq"`
 	SrcTableId      int64  `json:"src_table_id"`
@@ -227,6 +237,9 @@ type JobProgress struct {
 	// restore reuse: the resync of the not continuous partitions of the committed txn, persisted with the commit and
 	// cleared when it is started, so that a restart in between still starts it
 	CcrResync *ccrResync `json:"ccr_resync,omitempty"`
+
+	PendingCreate       *PendingCreate `json:"pending_create,omitempty"`
+	GuardReplaceRestore bool           `json:"guard_replace_restore,omitempty"`
 
 	// Persisted when a DB-level REPLACE_TABLE binlog is rejected before executing any target DDL
 	// due to a confirmed target table name conflict. Prevents automatic retry / restart recovery
@@ -454,6 +467,9 @@ func (j *JobProgress) Done() {
 	j.SubSyncState = Done
 	j.PrevCommitSeq = j.CommitSeq
 	j.ReplaceTableConflict = nil
+	if p := j.PendingCreate; p != nil && p.CommitSeq <= j.CommitSeq {
+		j.PendingCreate = nil
+	}
 
 	j.Persist()
 }
