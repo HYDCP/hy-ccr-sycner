@@ -238,6 +238,12 @@ type JobProgress struct {
 	// ID/name before dropping in fullSync PersistRestoreInfo.
 	PendingDropDestTables []PendingDropDestTable `json:"pending_drop_dest_tables,omitempty"`
 
+	// Formerly managed destination tables still present on target after a DBSync full sync
+	// (when CleanTables is false). Used by subsequent DBPartialSync PersistRestoreInfo to
+	// verify ownership (e.g. drop -> full sync -> recreate same-name table) while still
+	// protecting unrelated independent tables.
+	RetainedManagedDestTables map[int64]string `json:"retained_managed_dest_tables,omitempty"`
+
 	// The shadow indexes of the pending schema changes
 	ShadowIndexes map[int64]int64 `json:"shadow_index_map,omitempty"`
 

@@ -1051,6 +1051,14 @@ func (j *Job) partialSync() error {
 							}
 						}
 						if !belongsToThisTable {
+							if name := j.progress.RetainedManagedDestTables[existingId]; existingId > 0 && name != "" {
+								belongsToThisTable, err = j.destTableNameMatches(existingName, name)
+								if err != nil {
+									return err
+								}
+							}
+						}
+						if !belongsToThisTable {
 							if otherSrcId, managed := j.findManagedSrcTableByDestId(existingId); managed {
 								j.addPendingDropDestTable(oldDestTableId, oldDestTableName)
 								j.addPendingDropDestTable(existingId, existingName)
@@ -1069,6 +1077,7 @@ func (j *Job) partialSync() error {
 						if err := j.IDest.ReplaceTable(aliasActualName, existingName, swap); err != nil {
 							return err
 						}
+						delete(j.progress.RetainedManagedDestTables, existingId)
 					} else {
 						log.Infof("partial sync rename table alias %s to %s", aliasActualName, targetName)
 						if err := j.IDest.RenameTableWithName(aliasActualName, targetName); err != nil {
@@ -1144,6 +1153,7 @@ func (j *Job) partialSync() error {
 				j.progress.PartialSyncData.OldDestTableId = 0
 				j.progress.PartialSyncData.OldDestTableName = ""
 			}
+			delete(j.progress.RetainedManagedDestTables, destTable.Id)
 			if len(j.progress.TableMapping) == 0 {
 				j.progress.TableMapping = make(map[int64]int64)
 			}
@@ -1650,6 +1660,7 @@ func (j *Job) fullSyncWithPermit() error {
 				if snapshotResp.GetCommitSeq() > 0 {
 					commitSeq = utils.Min(commitSeq, snapshotResp.GetCommitSeq())
 				}
+				j.snapshotManagedDestTablesForFullSync()
 				j.progress.TableCommitSeqMap = tableCommitSeqMap // persist in CommitNext
 				j.progress.TableNameMapping = tableNameMapping
 			case TableSync:
@@ -1739,13 +1750,14 @@ func (j *Job) fullSyncWithPermit() error {
 				tableMapping[srcTableId] = destTableId
 			}
 
-			if len(j.progress.PendingDropDestTables) > 0 {
-				activeDestIds := make(map[int64]struct{}, len(tableMapping))
-				for _, destId := range tableMapping {
-					if destId > 0 {
-						activeDestIds[destId] = struct{}{}
-					}
+			activeDestIds := make(map[int64]struct{}, len(tableMapping))
+			for _, destId := range tableMapping {
+				if destId > 0 {
+					activeDestIds[destId] = struct{}{}
 				}
+			}
+
+			if len(j.progress.PendingDropDestTables) > 0 {
 				for _, pending := range j.progress.PendingDropDestTables {
 					if pending.DestTableId <= 0 {
 						continue
@@ -1777,6 +1789,10 @@ func (j *Job) fullSyncWithPermit() error {
 					j.destMeta.ClearTablesCache()
 				}
 				j.progress.PendingDropDestTables = nil
+			}
+
+			if err := j.pruneRetainedManagedDestTablesAfterFullSync(activeDestIds); err != nil {
+				return err
 			}
 
 			j.progress.TableMapping = tableMapping
@@ -2717,6 +2733,53 @@ func (j *Job) addPendingDropDestTable(destTableId int64, destTableName string) {
 		DestTableId:   destTableId,
 		DestTableName: destTableName,
 	})
+}
+
+// Capture names before the new snapshot overwrites TableNameMapping. An ID
+// without its original name cannot prove ownership after a target-side rename.
+func (j *Job) snapshotManagedDestTablesForFullSync() {
+	retained := j.progress.RetainedManagedDestTables
+	if retained == nil {
+		retained = make(map[int64]string)
+	}
+	for srcID, id := range j.progress.TableMapping {
+		if id > 0 {
+			if name := j.progress.TableNameMapping[srcID]; name != "" {
+				retained[id] = name
+			}
+		}
+	}
+	j.progress.RetainedManagedDestTables = retained
+}
+
+func (j *Job) pruneRetainedManagedDestTablesAfterFullSync(active map[int64]struct{}) error {
+	retained := j.progress.RetainedManagedDestTables
+	for id := range active {
+		delete(retained, id)
+	}
+	if len(retained) == 0 {
+		return nil
+	}
+	// Read the destination database once, even when many tables were dropped.
+	tables, err := j.destMeta.GetTables()
+	if err != nil {
+		return err
+	}
+	for id, name := range retained {
+		table := tables[id]
+		if id <= 0 || name == "" || table == nil {
+			delete(retained, id)
+			continue
+		}
+		matches, err := j.destTableNameMatches(table.Name, name)
+		if err != nil {
+			return err
+		}
+		if !matches {
+			delete(retained, id)
+		}
+	}
+	return nil
 }
 
 func (j *Job) recordPendingDropDestTableBySrcId(srcTableId int64) error {

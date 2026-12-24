@@ -1928,3 +1928,378 @@ func TestMetaGetLowerCaseTableNames(t *testing.T) {
 		}
 	})
 }
+
+func makeCreateTableBinlog(t *testing.T, commitSeq, tableId int64, tableName string) *festruct.TBinlog {
+	t.Helper()
+	raw, err := json.Marshal(&record.CreateTable{
+		DbId:      100,
+		TableId:   tableId,
+		DbName:    "src_db",
+		TableName: tableName,
+		Sql:       fmt.Sprintf("CREATE TABLE `%s` (`k` int) DISTRIBUTED BY HASH(`k`) BUCKETS 1", tableName),
+	})
+	if err != nil {
+		t.Fatalf("marshal CreateTable: %v", err)
+	}
+	data := string(raw)
+	typ := festruct.TBinlogType_CREATE_TABLE
+	return &festruct.TBinlog{
+		CommitSeq: &commitSeq,
+		Type:      &typ,
+		Data:      &data,
+	}
+}
+
+// Round 7 P1: Matches regression-test/suites/cross_ds/fullsync/tbl_drop_create:
+//  1. DBSync manages t(1001->2001) and u(1002->2002); independent table indep(9001) also exists on target.
+//  2. Source drops u(1002) and runs full sync with default CleanTables=false.
+//     Target keeps old managed u(2002), while TableMapping is rebuilt to {1001: 2001}.
+//     Full sync must retain formerly managed {2002, "u"} across persistence, restarts, and subsequent full syncs.
+//  3. Source recreates u(1003) at commitSeq 102; handleCreateTable sees target u exists and starts
+//     alias partial sync. PersistRestoreInfo must recognize u(2002) as a retained managed table,
+//     replace it with the restored table (10002), clear the retained entry, update TableMapping[1003]=10002,
+//     and advance commitSeq to 102 while keeping independent table indep(9001) untouched.
+func TestCcrResyncFullSyncDropAndRecreateSameNameTableSucceeds(t *testing.T) {
+	withFlag(t, resyncNotContinuousPartitions, false)
+	oldClean := featureCleanTableAndPartitions
+	oldPipeline := featurePipelineCommit
+	t.Cleanup(func() {
+		featureCleanTableAndPartitions = oldClean
+		featurePipelineCommit = oldPipeline
+	})
+	featureCleanTableAndPartitions = false
+
+	for _, pipeline := range []bool{false, true} {
+		for _, withRestart := range []bool{false, true} {
+			name := fmt.Sprintf("pipeline=%t/restart=%t", pipeline, withRestart)
+			t.Run(name, func(t *testing.T) {
+				featurePipelineCommit = pipeline
+
+				dest := newFakeDestCluster(map[int64]string{
+					2001: "t",
+					2002: "u",
+					9001: "indep",
+				})
+				f := newResyncFixture(t)
+				f.srcMeta.tableNames[1001] = "t"
+
+				fullSyncCount := 0
+				createSent := false
+				srcSpec := &fakeE2ESpecer{
+					isSrc: true,
+					onGetAllTables: func() ([]string, error) {
+						return []string{"t"}, nil
+					},
+				}
+				destSpec := &fakeE2ESpecer{dest: dest}
+				fe := &fakeE2EFeRpc{
+					fakeReviewFeRpc: &fakeReviewFeRpc{fakeResyncFeRpc: f.fe, nextTxnId: 500},
+					dest:            dest,
+					onGetSnapshot: func(label string) (*festruct.TGetSnapshotResult_, error) {
+						if strings.HasPrefix(label, "ccrs_") {
+							fullSyncCount++
+							return makeSnapshotResp(t, 101, "t", 1001, map[string]int64{"p1": 4001}), nil
+						}
+						return makeSnapshotResp(t, 102, "u", 1003, map[string]int64{"p1": 4003}), nil
+					},
+					onRestore: func(req *rpc.RestoreSnapshotRequest) (*festruct.TRestoreSnapshotResult_, error) {
+						if req.CleanTables {
+							t.Fatalf("expected CleanTables=false")
+						}
+						dest.mu.Lock()
+						if strings.HasPrefix(req.SnapshotName, "ccrp_") {
+							for _, ref := range req.TableRefs {
+								name := ref.GetTable()
+								if ref.IsSetAliasName() && ref.GetAliasName() != "" {
+									name = ref.GetAliasName()
+								}
+								dest.tables[10002] = name
+							}
+						}
+						dest.mu.Unlock()
+						resp := festruct.NewTRestoreSnapshotResult_()
+						resp.Status = &tstatus.TStatus{StatusCode: tstatus.TStatusCode_OK}
+						return resp, nil
+					},
+					onGetBinlog: func(prevSeq int64) (*festruct.TGetBinlogResult_, error) {
+						resp := festruct.NewTGetBinlogResult_()
+						if prevSeq == 101 && !createSent {
+							createSent = true
+							resp.Status = &tstatus.TStatus{StatusCode: tstatus.TStatusCode_OK}
+							resp.Binlogs = []*festruct.TBinlog{makeCreateTableBinlog(t, 102, 1003, "u")}
+							return resp, nil
+						}
+						resp.Status = &tstatus.TStatus{StatusCode: tstatus.TStatusCode_BINLOG_TOO_NEW_COMMIT_SEQ}
+						return resp, nil
+					},
+				}
+				f.factory = NewFactory(
+					&fakeE2ERpcFactory{fe: fe},
+					&fakeE2EMetaFactory{
+						src:  &fakeE2EMeta{fakeResyncMeta: f.srcMeta},
+						dest: &fakeE2EMeta{fakeResyncMeta: f.destMeta, dest: dest},
+					},
+					&fakeE2ESpecerFactory{src: srcSpec, dest: destSpec},
+					&fakeReviewThriftMetaFactory{env: f.env},
+				)
+
+				j := f.newJob(DBSync, "", "", nil)
+				j.progress.CommitSeq = 100
+				j.progress.PrevCommitSeq = 100
+				j.progress.TableMapping = map[int64]int64{1001: 2001, 1002: 2002}
+				j.progress.TableNameMapping = map[int64]string{1001: "t", 1002: "u"}
+				j.progress.Persist()
+
+				// Trigger force full sync (same as helper.force_fullsync after dropping u).
+				if err := j.NewSnapshot(100, "force full sync after dropping u"); err != nil {
+					t.Fatalf("NewSnapshot: %v", err)
+				}
+				for step := 0; step < 10 && j.progress.SyncState == DBFullSync; step++ {
+					if err := j.sync(); err != nil {
+						t.Fatalf("fullSync #1 step %d: %v", step, err)
+					}
+				}
+				expectState(t, "after fullSync #1", j.progress, DBTablesIncrementalSync, Done)
+				if len(j.progress.RetainedManagedDestTables) != 1 ||
+					j.progress.RetainedManagedDestTables[2002] != "u" {
+					t.Fatalf("RetainedManagedDestTables after fullSync #1 = %+v, want [{2002 u}]",
+						j.progress.RetainedManagedDestTables)
+				}
+
+				// A second full sync before recreate must preserve the still-existing retained table {2002, "u"}.
+				if err := j.NewSnapshot(101, "second full sync before recreate"); err != nil {
+					t.Fatalf("NewSnapshot #2: %v", err)
+				}
+				for step := 0; step < 10 && j.progress.SyncState == DBFullSync; step++ {
+					if err := j.sync(); err != nil {
+						t.Fatalf("fullSync #2 step %d: %v", step, err)
+					}
+				}
+				expectState(t, "after fullSync #2", j.progress, DBTablesIncrementalSync, Done)
+				if fullSyncCount != 2 {
+					t.Fatalf("fullSyncCount = %d, want 2", fullSyncCount)
+				}
+
+				if withRestart {
+					j = f.restart(j)
+				}
+				if len(j.progress.RetainedManagedDestTables) != 1 ||
+					j.progress.RetainedManagedDestTables[2002] != "u" {
+					t.Fatalf("RetainedManagedDestTables lost before recreate: %+v", j.progress.RetainedManagedDestTables)
+				}
+
+				// Now source creates u(1003) at commitSeq 102; drive incremental -> DBPartialSync -> incremental.
+				f.srcMeta.tableNames[1003] = "u"
+				for step := 0; step < 12; step++ {
+					if err := j.sync(); err != nil {
+						t.Fatalf("recreate sync step %d (state=%s/%s): %v",
+							step, j.progress.SyncState, j.progress.SubSyncState, err)
+					}
+					if withRestart && j.progress.SyncState == DBPartialSync && j.progress.SubSyncState == PersistRestoreInfo {
+						j = f.restart(j)
+					}
+					if j.progress.SyncState == DBTablesIncrementalSync && j.progress.SubSyncState == Done &&
+						j.progress.PrevCommitSeq == 102 && j.progress.CommitSeq == 102 {
+						break
+					}
+				}
+
+				expectState(t, "after recreate partial sync", j.progress, DBTablesIncrementalSync, Done)
+				if j.progress.PrevCommitSeq != 102 || j.progress.CommitSeq != 102 {
+					t.Fatalf("commit seq = (prev=%d, cur=%d), want (102, 102)",
+						j.progress.PrevCommitSeq, j.progress.CommitSeq)
+				}
+				if j.progress.TableMapping[1001] != 2001 || j.progress.TableMapping[1003] != 10002 {
+					t.Fatalf("TableMapping = %v, want {1001: 2001, 1003: 10002}", j.progress.TableMapping)
+				}
+				if len(j.progress.RetainedManagedDestTables) != 0 {
+					t.Fatalf("RetainedManagedDestTables = %+v, want empty", j.progress.RetainedManagedDestTables)
+				}
+				gotTables := dest.snapshotTables()
+				if len(gotTables) != 3 || gotTables[2001] != "t" || gotTables[10002] != "u" || gotTables[9001] != "indep" {
+					t.Fatalf("final dest tables = %v, want {2001: t, 10002: u, 9001: indep}", gotTables)
+				}
+				stored, _ := f.stored()
+				if stored.TableMapping[1003] != 10002 || len(stored.RetainedManagedDestTables) != 0 {
+					t.Fatalf("persisted progress mismatch: mapping=%v retained=%+v",
+						stored.TableMapping, stored.RetainedManagedDestTables)
+				}
+			})
+		}
+	}
+}
+
+// Round 7 P1 negative controls: retaining formerly managed tables across full sync must NEVER
+// allow replacing an unrelated independent table, a same-name independent replacement after the
+// old managed table was dropped, or an old managed table that was manually renamed on target.
+func TestCcrResyncFullSyncDropAndRecreateStillProtectsIndependentTable(t *testing.T) {
+	withFlag(t, resyncNotContinuousPartitions, false)
+	oldClean := featureCleanTableAndPartitions
+	oldPipeline := featurePipelineCommit
+	t.Cleanup(func() {
+		featureCleanTableAndPartitions = oldClean
+		featurePipelineCommit = oldPipeline
+	})
+	featureCleanTableAndPartitions = false
+	featurePipelineCommit = false
+
+	cases := []struct {
+		name              string
+		initDestTables    map[int64]string
+		initMapping       map[int64]int64
+		initNameMapping   map[int64]string
+		afterFullSyncHook func(dest *fakeDestCluster)
+		recreateSrcId     int64
+		recreateName      string
+		wantProtectedId   int64
+	}{
+		{
+			name:            "never_managed_independent_table",
+			initDestTables:  map[int64]string{2001: "t", 9002: "u"},
+			initMapping:     map[int64]int64{1001: 2001},
+			initNameMapping: map[int64]string{1001: "t"},
+			recreateSrcId:   1003,
+			recreateName:    "u",
+			wantProtectedId: 9002,
+		},
+		{
+			name:            "missing_original_name_cannot_authorize_replacement",
+			initDestTables:  map[int64]string{2001: "t", 2002: "u"},
+			initMapping:     map[int64]int64{1001: 2001, 1002: 2002},
+			initNameMapping: map[int64]string{1001: "t"},
+			recreateSrcId:   1003,
+			recreateName:    "u",
+			wantProtectedId: 2002,
+		},
+		{
+			name:            "retained_table_replaced_by_independent_table",
+			initDestTables:  map[int64]string{2001: "t", 2002: "u"},
+			initMapping:     map[int64]int64{1001: 2001, 1002: 2002},
+			initNameMapping: map[int64]string{1001: "t", 1002: "u"},
+			afterFullSyncHook: func(dest *fakeDestCluster) {
+				dest.mu.Lock()
+				delete(dest.tables, 2002)
+				dest.tables[9002] = "u"
+				dest.mu.Unlock()
+			},
+			recreateSrcId:   1003,
+			recreateName:    "u",
+			wantProtectedId: 9002,
+		},
+		{
+			name:            "retained_table_manually_renamed_on_target",
+			initDestTables:  map[int64]string{2001: "t", 2002: "u"},
+			initMapping:     map[int64]int64{1001: 2001, 1002: 2002},
+			initNameMapping: map[int64]string{1001: "t", 1002: "u"},
+			afterFullSyncHook: func(dest *fakeDestCluster) {
+				dest.mu.Lock()
+				dest.tables[2002] = "manual_u"
+				dest.mu.Unlock()
+			},
+			recreateSrcId:   1004,
+			recreateName:    "manual_u",
+			wantProtectedId: 2002,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dest := newFakeDestCluster(tc.initDestTables)
+			f := newResyncFixture(t)
+			f.srcMeta.tableNames[1001] = "t"
+
+			createSent := false
+			srcSpec := &fakeE2ESpecer{
+				isSrc: true,
+				onGetAllTables: func() ([]string, error) {
+					return []string{"t"}, nil
+				},
+			}
+			destSpec := &fakeE2ESpecer{dest: dest}
+			fe := &fakeE2EFeRpc{
+				fakeReviewFeRpc: &fakeReviewFeRpc{fakeResyncFeRpc: f.fe, nextTxnId: 500},
+				dest:            dest,
+				onGetSnapshot: func(label string) (*festruct.TGetSnapshotResult_, error) {
+					if strings.HasPrefix(label, "ccrs_") {
+						return makeSnapshotResp(t, 101, "t", 1001, map[string]int64{"p1": 4001}), nil
+					}
+					return makeSnapshotResp(t, 102, tc.recreateName, tc.recreateSrcId, map[string]int64{"p1": 4003}), nil
+				},
+				onRestore: func(req *rpc.RestoreSnapshotRequest) (*festruct.TRestoreSnapshotResult_, error) {
+					dest.mu.Lock()
+					if strings.HasPrefix(req.SnapshotName, "ccrp_") {
+						for _, ref := range req.TableRefs {
+							name := ref.GetTable()
+							if ref.IsSetAliasName() && ref.GetAliasName() != "" {
+								name = ref.GetAliasName()
+							}
+							dest.tables[10002] = name
+						}
+					}
+					dest.mu.Unlock()
+					resp := festruct.NewTRestoreSnapshotResult_()
+					resp.Status = &tstatus.TStatus{StatusCode: tstatus.TStatusCode_OK}
+					return resp, nil
+				},
+				onGetBinlog: func(prevSeq int64) (*festruct.TGetBinlogResult_, error) {
+					resp := festruct.NewTGetBinlogResult_()
+					if prevSeq == 101 && !createSent {
+						createSent = true
+						resp.Status = &tstatus.TStatus{StatusCode: tstatus.TStatusCode_OK}
+						resp.Binlogs = []*festruct.TBinlog{makeCreateTableBinlog(t, 102, tc.recreateSrcId, tc.recreateName)}
+						return resp, nil
+					}
+					resp.Status = &tstatus.TStatus{StatusCode: tstatus.TStatusCode_BINLOG_TOO_NEW_COMMIT_SEQ}
+					return resp, nil
+				},
+			}
+			f.factory = NewFactory(
+				&fakeE2ERpcFactory{fe: fe},
+				&fakeE2EMetaFactory{
+					src:  &fakeE2EMeta{fakeResyncMeta: f.srcMeta},
+					dest: &fakeE2EMeta{fakeResyncMeta: f.destMeta, dest: dest},
+				},
+				&fakeE2ESpecerFactory{src: srcSpec, dest: destSpec},
+				&fakeReviewThriftMetaFactory{env: f.env},
+			)
+
+			j := f.newJob(DBSync, "", "", nil)
+			j.progress.CommitSeq = 100
+			j.progress.PrevCommitSeq = 100
+			j.progress.TableMapping = tc.initMapping
+			j.progress.TableNameMapping = tc.initNameMapping
+			j.progress.Persist()
+
+			if err := j.NewSnapshot(100, "full sync"); err != nil {
+				t.Fatalf("NewSnapshot: %v", err)
+			}
+			for step := 0; step < 10 && j.progress.SyncState == DBFullSync; step++ {
+				if err := j.sync(); err != nil {
+					t.Fatalf("fullSync step %d: %v", step, err)
+				}
+			}
+			expectState(t, "after fullSync", j.progress, DBTablesIncrementalSync, Done)
+
+			if tc.afterFullSyncHook != nil {
+				tc.afterFullSyncHook(dest)
+			}
+
+			f.srcMeta.tableNames[tc.recreateSrcId] = tc.recreateName
+			var gotErr error
+			for step := 0; step < 10; step++ {
+				if err := j.sync(); err != nil {
+					gotErr = err
+					break
+				}
+			}
+			if gotErr == nil || !strings.Contains(gotErr.Error(), "refuse to replace unmanaged target table") {
+				t.Fatalf("expected unmanaged target table refusal, got: %v", gotErr)
+			}
+			gotTables := dest.snapshotTables()
+			if gotTables[tc.wantProtectedId] != tc.recreateName {
+				t.Fatalf("protected table id %d (%s) was altered or removed: %v",
+					tc.wantProtectedId, tc.recreateName, gotTables)
+			}
+		})
+	}
+}
