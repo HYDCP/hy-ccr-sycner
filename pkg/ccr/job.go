@@ -649,9 +649,15 @@ func (j *Job) handlePartialSyncTableNotFound() error {
 				log.Warnf("%s", info)
 				return j.NewSnapshot(j.progress.CommitSeq, info)
 			}
-			return xerror.Errorf(xerror.Normal,
-				"cannot partial sync renamed table %d (%s -> %s): unmanaged target table %s (id %d) already exists and differs from mapped target id %d (manual intervention required)",
-				tableId, table, newTableName, existingName, existingId, oldDestTableId)
+			// A full sync can keep the old target after removing its active mapping.
+			// Do not carry this approval forward: the target may change during restore.
+			if retained, err := j.matchesRetainedDestTable(existingId, existingName); err != nil {
+				return err
+			} else if !retained {
+				return xerror.Errorf(xerror.Normal,
+					"cannot partial sync renamed table %d (%s -> %s): unmanaged target table %s (id %d) already exists and differs from mapped target id %d (manual intervention required)",
+					tableId, table, newTableName, existingName, existingId, oldDestTableId)
+			}
 		}
 		log.Warnf("force new partial snapshot, since table %d has renamed from %s to %s (old dest table %s:%d)",
 			tableId, table, newTableName, oldDestTableName, oldDestTableId)
@@ -1046,18 +1052,16 @@ func (j *Job) partialSync() error {
 						return err
 					}
 					if exists {
-						belongsToThisTable := oldDestTableId != 0 && existingId == oldDestTableId
-						if !belongsToThisTable {
-							if mappedId, ok := j.progress.TableMapping[tableId]; ok && mappedId > 0 && existingId == mappedId {
-								belongsToThisTable = true
-							}
+						publishedCreate, err := j.matchesPublishedCreate(tableId, existingId, existingName)
+						if err != nil {
+							return err
 						}
+						belongsToThisTable := publishedCreate || (existingId > 0 &&
+							(existingId == oldDestTableId || existingId == j.progress.TableMapping[tableId]))
 						if !belongsToThisTable {
-							if name := j.progress.RetainedManagedDestTables[existingId]; existingId > 0 && name != "" {
-								belongsToThisTable, err = j.destTableNameMatches(existingName, name)
-								if err != nil {
-									return err
-								}
+							belongsToThisTable, err = j.matchesRetainedDestTable(existingId, existingName)
+							if err != nil {
+								return err
 							}
 						}
 						if !belongsToThisTable {
@@ -1078,6 +1082,10 @@ func (j *Job) partialSync() error {
 						swap := false // drop the old table
 						if err := j.IDest.ReplaceTable(aliasActualName, existingName, swap); err != nil {
 							return err
+						}
+						if publishedCreate {
+							// Retire the verified CREATE with the successful alias swap checkpoint.
+							j.progress.PendingCreate = nil
 						}
 						delete(j.progress.RetainedManagedDestTables, existingId)
 					} else {

@@ -37,6 +37,24 @@ var createAliasPattern = regexp.MustCompile("^(?:__)?" + createAliasPrefix + "[0
 
 var createHeader = regexp.MustCompile("(?i)^\\s*CREATE\\s+TABLE\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?`([^`]+)`\\s*")
 
+func (j *Job) matchesRetainedDestTable(id int64, name string) (bool, error) {
+	recorded := j.progress.RetainedManagedDestTables[id]
+	if id <= 0 || recorded == "" {
+		return false, nil
+	}
+	return j.destTableNameMatches(name, recorded)
+}
+
+// A manual partial sync can run before CREATE replay after a lost RENAME reply.
+// Only the ID persisted before publication proves ownership at the public name.
+func (j *Job) matchesPublishedCreate(srcID, destID int64, name string) (bool, error) {
+	p := j.progress.PendingCreate
+	if p == nil || p.SrcID != srcID || p.DestID <= 0 || p.DestID != destID || p.Name == "" {
+		return false, nil
+	}
+	return j.destTableNameMatches(name, p.Name)
+}
+
 // A lost CREATE reply leaves no reliable identity at the public name.
 // Use an unguessable per-operation name, then checkpoint its FE ID before
 // publishing it with a non-overwriting RENAME. Never adopt a public name alone.
