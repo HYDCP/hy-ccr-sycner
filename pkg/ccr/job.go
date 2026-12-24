@@ -3396,12 +3396,15 @@ func (j *Job) handleRenameTable(binlog *festruct.TBinlog) error {
 	}
 
 	j.destMeta.GetTables()
+	j.recordTableRename(renameTable)
+	return nil
+}
+
+func (j *Job) recordTableRename(r *record.RenameTable) {
 	if j.progress.TableNameMapping == nil {
 		j.progress.TableNameMapping = make(map[int64]string)
 	}
-	j.progress.TableNameMapping[renameTable.TableId] = renameTable.NewTableName
-
-	return nil
+	j.progress.TableNameMapping[r.TableId] = r.NewTableName
 }
 
 // IsTableSyncedForReplace reports whether tableId has already been synced up to commitSeq by a
@@ -3440,6 +3443,9 @@ func (j *Job) checkReplaceTableTargetUnmanagedConflict(commitSeq, srcTableId int
 	if retained, err := j.matchesRetainedDestTable(existingId, existingName); err != nil {
 		return err
 	} else if retained {
+		// A later rename can leave this name out of the full snapshot.
+		// Cleanup rechecks the ID, name and active mappings after restore.
+		j.addPendingDropDestTable(existingId, existingName)
 		return nil
 	}
 	expectedDestId := j.progress.TableMapping[srcTableId]
@@ -4315,13 +4321,26 @@ func (j *Job) isDropRollupCommitted(record *record.DropRollup) (bool, error) {
 	return true, nil
 }
 
-func (j *Job) isRenameTableCommitted(record *record.RenameTable) (bool, error) {
-	showResult, err := j.destMeta.ShowTables()
-	if err != nil {
+func (j *Job) isRenameTableCommitted(r *record.RenameTable) (bool, error) {
+	if j.SyncType != DBSync || r.NewTableName == "" {
+		return false, nil
+	}
+	// A retained or independent table may already occupy the new name.
+	// Never reconstruct the expected ID from that name on an ambiguous retry.
+	id, name, found, err := j.findLiveDestTableByName(r.NewTableName)
+	if err != nil || !found {
 		return false, err
 	}
+	expected := j.progress.TableMapping[r.TableId]
+	if expected <= 0 || id != expected {
+		return false, xerror.Errorf(xerror.Normal,
+			"cannot confirm RENAME of source table %d: target %s has id %d, mapped id %d",
+			r.TableId, name, id, expected)
+	}
 
-	return utils.Contains(showResult, record.NewTableName), nil
+	// The FE committed the rename but the original reply never arrived.
+	j.recordTableRename(r)
+	return true, nil
 }
 
 func (j *Job) isModifyTableInvertedIndicesCommitted(record *record.ModifyTableAddOrDropInvertedIndices) (bool, error) {
@@ -4551,6 +4570,10 @@ func (j *Job) determineBinlogState(binlog *festruct.TBinlog) (bool, error) {
 		renameTable, err := record.NewRenameTableFromJson(binlog.GetData())
 		if err != nil {
 			return false, err
+		}
+		// A newer snapshot may already cover this rename and subsequent DDL.
+		if j.IsBinlogCommitted(renameTable.TableId, commitSeq) {
+			return true, nil
 		}
 		return j.isRenameTableCommitted(renameTable)
 	case festruct.TBinlogType_RENAME_PARTITION:

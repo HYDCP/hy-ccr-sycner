@@ -651,7 +651,8 @@ func TestReplaceAfterSkippedRenameWithRetainedTarget(t *testing.T) {
 	withFlag(t, resyncNotContinuousPartitions, false)
 	withFlag(t, &featureCleanTableAndPartitions, false)
 	for _, pipeline := range []bool{false, true} {
-		for _, scenario := range []string{"first", "legacy conflict", "unknown outcome", "different ID", "different recorded name", "changed before restore"} {
+		for _, scenario := range []string{"first", "legacy conflict", "unknown outcome", "different ID", "different recorded name", "changed before restore",
+			"rename back", "lost rename reply", "reused name", "retained renamed"} {
 			t.Run(fmt.Sprintf("pipeline=%t/%s", pipeline, scenario), func(t *testing.T) {
 				withFlag(t, &featurePipelineCommit, pipeline)
 				f, j, fe := ownershipFixture(t)
@@ -738,6 +739,11 @@ func TestReplaceAfterSkippedRenameWithRetainedTarget(t *testing.T) {
 				if j.progress.SyncState != DBFullSync || !j.progress.GuardReplaceRestore || j.progress.ReplaceTableConflict != nil {
 					t.Fatalf("expected guarded full sync: %+v", j.progress)
 				}
+				switch scenario {
+				case "rename back", "lost rename reply", "reused name", "retained renamed":
+					checkRenameBackAfterReplace(t, f, j, fe, scenario)
+					return
+				}
 				if scenario == "changed before restore" {
 					fe.dest.dropByName("v")
 					id = fe.dest.createTable("v")
@@ -773,6 +779,147 @@ func TestReplaceAfterSkippedRenameWithRetainedTarget(t *testing.T) {
 				if s.PrevCommitSeq != 105 || s.TableMapping[1002] != 10001 || s.TableMapping[1001] != 0 || s.TableMapping[1004] == 0 ||
 					len(s.PendingDropDestTables) != 0 || s.GuardReplaceRestore || fe.restoreCalls != 2 || len(fe.dest.snapshotTables()) != 2 || fe.dest.nameById(10001) != "v" {
 					t.Fatalf("incomplete recovery: %+v, mapping=%v, tables=%v", s, s.TableMapping, fe.dest.snapshotTables())
+				}
+			})
+		}
+	}
+}
+
+// The DDL reached FE but its response never reached the syncer.
+type lostRenameBinlogReply struct{ *fakeE2ESpecer }
+
+func (s *lostRenameBinlogReply) RenameTable(name string, r *record.RenameTable) error {
+	if err := s.fakeE2ESpecer.RenameTable(name, r); err != nil {
+		return err
+	}
+	return io.ErrUnexpectedEOF
+}
+
+func checkRenameBackAfterReplace(t *testing.T, f *resyncFixture, j *Job, fe *fakeE2EFeRpc, scenario string) {
+	t.Helper()
+	dest := fe.dest
+	// 105 precedes BACKUP. With CleanTables=false, RESTORE of w does not touch v.
+	f.srcMeta.tableNames[1002] = "w"
+	j.ISrc.(*fakeE2ESpecer).onGetAllTables = func() ([]string, error) { return []string{"w"}, nil }
+	fe.onGetSnapshot = func(string) (*festruct.TGetSnapshotResult_, error) {
+		return makeSnapshotResp(t, 105, "w", 1002, map[string]int64{"p": 4002}), nil
+	}
+	var restored, independent int64
+	fe.onRestore = func(req *rpc.RestoreSnapshotRequest) (*festruct.TRestoreSnapshotResult_, error) {
+		if req.CleanTables {
+			t.Fatal("unexpected CleanTables")
+		}
+		restored = dest.createTable("w")
+		// Change the old identity between the preflight and obsolete-table cleanup.
+		switch scenario {
+		case "reused name":
+			dest.dropByName("v")
+			independent = dest.createTable("v")
+		case "retained renamed":
+			if err := dest.rename("v", "moved"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		resp := festruct.NewTRestoreSnapshotResult_()
+		resp.Status = &tstatus.TStatus{StatusCode: tstatus.TStatusCode_OK}
+		return resp, nil
+	}
+	serveOwnershipBinlogs(fe, makeRenameTableBinlog(t, 105, 1002, "v", "w"))
+	for step := 0; step < 15 && (j.progress.SyncState == DBFullSync || j.progress.PrevCommitSeq < 105); step++ {
+		if err := j.sync(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	j = f.restart(j)
+	if restored <= 0 || j.progress.PrevCommitSeq != 105 || j.progress.TableMapping[1002] != restored || dest.nameById(restored) != "w" || fe.restoreCalls != 2 {
+		t.Fatalf("after restore: %+v, tables=%v", j.progress, dest.snapshotTables())
+	}
+	if independent != 0 && dest.nameById(independent) != "v" {
+		t.Fatal("deleted replacement table")
+	}
+	if scenario == "retained renamed" && dest.nameById(9001) != "moved" {
+		t.Fatal("deleted renamed table")
+	}
+	f.srcMeta.tableNames[1002] = "v"
+	serveOwnershipBinlogs(fe, makeRenameTableBinlog(t, 106, 1002, "w", "v"))
+	if scenario == "lost rename reply" {
+		j.IDest = &lostRenameBinlogReply{j.IDest.(*fakeE2ESpecer)}
+	}
+	before := dest.renameCnt
+	first := j.sync()
+	if scenario == "lost rename reply" && (first == nil || !strings.Contains(first.Error(), "unexpected EOF") || dest.nameById(restored) != "v") {
+		t.Fatalf("expected lost RENAME reply: %v, tables=%v", first, dest.snapshotTables())
+	}
+	if independent != 0 && first == nil {
+		t.Fatal("expected RENAME conflict")
+	}
+	if first != nil {
+		j = f.restart(j)
+		if err := j.sync(); err != nil || j.progress.UnknownCommitSeq != 106 {
+			t.Fatalf("rollback: %v, progress=%+v", err, j.progress)
+		}
+		j = f.restart(j)
+		err := j.sync()
+		if independent != 0 {
+			s, _ := f.stored()
+			if err == nil || s.PrevCommitSeq != 105 || dest.nameById(independent) != "v" || dest.nameById(restored) != "w" || s.TableMapping[1002] != restored {
+				t.Fatalf("conflict replay: %v, seq=%d, mapping=%v, tables=%v", err, s.PrevCommitSeq, s.TableMapping, dest.snapshotTables())
+			}
+			// Moving the independent table out of the way makes the original
+			// RENAME safe to retry. The failed attempt must not consume 106.
+			if err := dest.rename("v", "independent"); err != nil {
+				t.Fatal(err)
+			}
+			before = dest.renameCnt
+			j = f.restart(j)
+			if err := j.sync(); err != nil {
+				t.Fatal(err)
+			}
+			if err := j.sync(); err != nil || dest.nameById(independent) != "independent" {
+				t.Fatalf("retry after resolving conflict: %v, tables=%v", err, dest.snapshotTables())
+			}
+		} else if err != nil {
+			t.Fatal(err)
+		}
+	}
+	s, _ := f.stored()
+	id, _ := dest.idByName("v")
+	if s.PrevCommitSeq != 106 || id != restored || id != s.TableMapping[1002] || s.TableNameMapping[1002] != "v" || dest.renameCnt != before+1 {
+		t.Fatalf("first=%v, seq=%d, v=%d, mapping=%v, names=%v, tables=%v", first, s.PrevCommitSeq, id, s.TableMapping, s.TableNameMapping, dest.snapshotTables())
+	}
+}
+
+func TestRenameReplayOwnership(t *testing.T) {
+	for _, pipeline := range []bool{false, true} {
+		for _, scenario := range []string{"missing mapping", "covered by snapshot"} {
+			t.Run(fmt.Sprintf("pipeline=%t/%s", pipeline, scenario), func(t *testing.T) {
+				withFlag(t, &featurePipelineCommit, pipeline)
+				f, j, fe := ownershipFixture(t)
+				// An unrelated v exists. Its name must never supply a missing
+				// mapping or override the name captured by a newer snapshot.
+				serveOwnershipBinlogs(fe, makeRenameTableBinlog(t, 102, 1001, "t", "v"))
+				if scenario == "missing mapping" {
+					delete(j.progress.TableMapping, 1001)
+				} else {
+					j.progress.SyncState = DBTablesIncrementalSync
+					j.progress.TableCommitSeqMap = map[int64]int64{1001: 103}
+				}
+				j.progress.StartHandle(102)
+				j = f.restart(j)
+				if err := j.sync(); err != nil || j.progress.UnknownCommitSeq != 102 {
+					t.Fatalf("rollback: %v, progress=%+v", err, j.progress)
+				}
+				err := j.sync()
+				s, _ := f.stored()
+				if scenario == "missing mapping" {
+					if err == nil || s.PrevCommitSeq != 101 || s.TableMapping[1001] != 0 {
+						t.Fatalf("unverified rename: %v, mapping=%v, seq=%d", err, s.TableMapping, s.PrevCommitSeq)
+					}
+				} else if err != nil || s.PrevCommitSeq != 102 || s.TableNameMapping[1001] != "t" || s.TableMapping[1001] != 2001 {
+					t.Fatalf("covered rename: %v, progress=%+v", err, s)
+				}
+				if fe.dest.nameById(9001) != "v" || fe.dest.renameCnt != 0 {
+					t.Fatal("modified unrelated table")
 				}
 			})
 		}
