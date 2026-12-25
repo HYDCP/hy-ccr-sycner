@@ -76,3 +76,8 @@ func SetFeatureSeperatedHandlesForTest(enable bool) func() {
 	featureSeperatedHandles = enable
 	return func() { featureSeperatedHandles = prev }
 }
+
+// RecoverJobProgressForTest exposes recoverJobProgress for external-package tests (e.g. ccr_test).
+func (j *Job) RecoverJobProgressForTest() error {
+	return j.recoverJobProgress()
+}

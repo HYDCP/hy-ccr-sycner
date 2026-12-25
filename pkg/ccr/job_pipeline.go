@@ -42,7 +42,8 @@ type TxnContext struct {
 	// The txn label
 	Label string `json:"label"`
 	// The txn commit info
-	CommitInfos []*ttypes.TTabletCommitInfo `json:"commit_infos"`
+	CommitInfos []*ttypes.TTabletCommitInfo     `json:"commit_infos"`
+	CcrSources  []*festruct.TCcrPartitionSource `json:"ccr_sources,omitempty"`
 	// Is txn insert? (which contains sub txn info)
 	IsTxnInsert bool `json:"is_txn_insert"`
 	// The sub txn info of the txn insert
@@ -64,6 +65,10 @@ type TxnContext struct {
 type TxnIngestResult struct {
 	// The ingesting txn context
 	Context *TxnContext
+	// The ingest outputs returned to the main goroutine to avoid racing with PersistInMemoryData
+	CommitInfos []*ttypes.TTabletCommitInfo
+	CcrSources  []*festruct.TCcrPartitionSource
+	SubTxnInfos []*festruct.TSubTxnInfo
 	// The ingesting error
 	Err error
 }
@@ -148,11 +153,22 @@ func (ctx *JobPipelineContext) getNextUpsertBinlog() *festruct.TBinlog {
 	return binlog
 }
 
+func applyTxnIngestResult(result TxnIngestResult) (*TxnContext, error) {
+	if result.Err == nil && result.Context != nil {
+		result.Context.CommitInfos = result.CommitInfos
+		result.Context.CcrSources = result.CcrSources
+		if result.Context.IsTxnInsert {
+			result.Context.SubTxnInfos = result.SubTxnInfos
+		}
+	}
+	return result.Context, result.Err
+}
+
 func (ctx *JobPipelineContext) takeNextCommitableTxn(wait bool) (*TxnContext, error) {
 	if !wait {
 		select {
 		case result := <-ctx.CommitCh:
-			return result.Context, result.Err
+			return applyTxnIngestResult(result)
 		default:
 			return nil, nil
 		}
@@ -162,7 +178,7 @@ func (ctx *JobPipelineContext) takeNextCommitableTxn(wait bool) (*TxnContext, er
 	defer timer.Stop()
 	select {
 	case result := <-ctx.CommitCh:
-		return result.Context, result.Err
+		return applyTxnIngestResult(result)
 	case <-timer.C:
 		return nil, nil
 	}
@@ -195,13 +211,6 @@ func (j *Job) pipelineSync() error {
 			log.Tracef("pipeline sync: done")
 			j.initializePipelineContext()
 
-			// Trigger a partial snapshot
-			if j.Extra.PartialSnapshotParams != nil {
-				j.resetPipeline()
-				params := j.Extra.PartialSnapshotParams
-				return j.NewPartialSnapshot(params.TableId, params.TableName, params.Partitions, params.Replace, params.IsView)
-			}
-
 			// For compatible with the old version, we need to check the upsert binlog progress.
 			if !j.progress.IsDone() {
 				log.Infof("job progress is not done, need recover. state: %s, prevCommitSeq: %d, commitSeq: %d",
@@ -215,6 +224,22 @@ func (j *Job) pipelineSync() error {
 			} else if exit {
 				j.resetPipeline()
 				return nil
+			}
+
+			// Sync again the not continuous partitions of a committed txn, the later txns are rolled back.
+			// After the skip the user required: a full sync covers the resync.
+			// Before PartialSnapshotParams: a full-sync CcrResync covers a later txn's partial snapshot
+			// and waits for PrevTxnId to become visible first.
+			if j.progress.CcrResync != nil {
+				j.resetPipeline()
+				return j.startCcrResync()
+			}
+
+			// Trigger a partial snapshot
+			if j.Extra.PartialSnapshotParams != nil {
+				j.resetPipeline()
+				params := j.Extra.PartialSnapshotParams
+				return j.NewPartialSnapshot(params.TableId, params.TableName, params.Partitions, params.Replace, params.IsView)
 			}
 
 			// Step launch transaction if no binlogs or the next binlog is an upsert binlog.
@@ -303,6 +328,8 @@ func (j *Job) pipelineSync() error {
 				// No more binlogs, no running txns, yield the pipeline.
 				// update the progress, event if the binlog is skipped by the launchTxn.
 				j.progress.DoneSubCheckpoint(CommitPipeline, data)
+				// An idle pipeline can stay in CommitPipeline indefinitely without reaching Done.
+				j.retryCreateCleanup()
 				return nil
 			} else {
 				// Wait for the txns to be committed.
@@ -315,13 +342,22 @@ func (j *Job) pipelineSync() error {
 				return xerror.Errorf(xerror.Normal, "commitable txn is nil but state is commit pipeline transaction")
 			}
 
-			if err := j.commitTxn(data.CommitableTxn); err != nil {
+			resync, err := j.commitTxn(data.CommitableTxn)
+			if err != nil {
 				j.resetPipeline() // reset the pipeline context, to force the pipeline to rollback.
 				return err
 			}
 
 			data.consumeCommitableTxn()
-			j.progress.DoneSubCheckpoint(CommitPipeline, data)
+			nextState := CommitPipeline
+			if resync != nil {
+				// Persist the resync and the rollback of the later txns with the commit, a restart then rolls them
+				// back and starts the resync. Reset the pipeline first, to stop the ingesting of them.
+				j.progress.CcrResync = resync
+				j.resetPipeline()
+				nextState = RollbackPipeline
+			}
+			j.progress.DoneSubCheckpoint(nextState, data)
 
 			// release the binlogs before PrevCommitSeq.
 			if err := j.lockBinlog(j.progress.PrevCommitSeq); err != nil {
@@ -340,8 +376,21 @@ func (j *Job) pipelineSync() error {
 			// Rollback all the inflighting txns in the pipeline
 			data := j.progress.InMemoryData.(*PipelineInMemoryData)
 			for _, ctx := range data.RunningTxnList {
-				if err := j.rollbackTxn(ctx); err != nil {
+				resync, err := j.rollbackTxn(ctx)
+				if err != nil {
 					return err
+				}
+				if resync != nil {
+					// The txn was found committed and the result of its commit was not received, so all its
+					// partitions are to be synced again. rollbackTxn applied the txn, so persist the resync with its
+					// commit seq right away, as the commit does, and not after the rollback of the later txns: that
+					// may fail, and the retry may find the txn visible by then, which the target FE does not know to
+					// roll back, so nothing would plan the resync again. The prev commit seq moves too, otherwise the
+					// Done state finds the progress not done and rolls the commit seq back, to handle the committed
+					// txn again. The state stays to roll back the later txns, and the Done state it ends with starts
+					// the resync before it handles any binlog, so no later txn is committed before it.
+					j.progress.CcrResync = mergeCcrResync(j.progress.CcrResync, resync)
+					j.progress.DoneSubCheckpoint(RollbackPipeline, data)
 				}
 			}
 			j.progress.NextSubCheckpoint(Done, nil)
@@ -716,19 +765,23 @@ func (j *Job) launchIngestJob(ctx *TxnContext) error {
 	// Try ingesting the binlogs in async
 	commitCh := j.pipelineCtx.CommitCh
 	cancelCtx := j.pipelineCtx.Context
+	isTxnInsert := ctx.IsTxnInsert
 	go func() {
-		// ATTN: this function is called in a goroutine, so we need to be careful about the context.
+		// ATTN: this function is called in a goroutine, so do not mutate ctx fields that
+		// PersistInMemoryData may concurrently marshal on the main goroutine.
 		ingestJob.Ingest(cancelCtx)
 		err := ingestJob.Error()
+		res := TxnIngestResult{Context: ctx, Err: err}
 		if err == nil {
-			ctx.CommitInfos = ingestJob.GetTabletCommitInfos()
-			if ctx.IsTxnInsert {
-				ctx.SubTxnInfos = ingestJob.GetSubTxnInfos()
+			res.CommitInfos = ingestJob.GetTabletCommitInfos()
+			res.CcrSources = ingestJob.CcrPartitionSources()
+			if isTxnInsert {
+				res.SubTxnInfos = ingestJob.GetSubTxnInfos()
 			}
 		}
 
 		ctx.Link.Done(func() {
-			commitCh <- TxnIngestResult{Context: ctx, Err: err}
+			commitCh <- res
 		})
 	}()
 	return nil
@@ -778,27 +831,31 @@ func (j *Job) prepareIngestJob(ctx *TxnContext) (*IngestBinlogJob, error) {
 	return job, nil
 }
 
-func (j *Job) commitTxn(ctx *TxnContext) error {
+// commitTxn commits the txn, and returns the resync of its partitions that do not continue their CCR sources, if any.
+// They are the partitions the target FE reported, and all the partitions with a CCR source when the commit returned
+// before the txn was visible, as the FE could not tell the final result then.
+func (j *Job) commitTxn(ctx *TxnContext) (*ccrResync, error) {
 	dest := &j.Dest
 	txnId := ctx.TxnId
 	commitInfos := ctx.CommitInfos
 
 	destRpc, err := j.factory.NewFeRpc(dest)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	isTxnInsert := ctx.IsTxnInsert
 	subTxnInfos := ctx.SubTxnInfos
+	ccrSources := ccrSourcesToCommit(isTxnInsert, ctx.CcrSources)
 	var resp *festruct.TCommitTxnResult_
 	if isTxnInsert {
 		resp, err = commitSortedTxnInsert(destRpc, dest, txnId, subTxnInfos)
 	} else {
-		onlyCommitTxn := featureSkipWaitingTxnPublish
-		resp, err = destRpc.CommitTransaction(dest, txnId, commitInfos, onlyCommitTxn)
+		// with the resync, the FE waits for the txn to be visible, to tell the final result
+		resp, err = destRpc.CommitTransaction(dest, txnId, commitInfos, ccrOnlyCommit(ccrSources), ccrSources...)
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 	log.Tracef("commit txn %d resp: %v", txnId, resp)
 
@@ -826,7 +883,7 @@ func (j *Job) commitTxn(ctx *TxnContext) error {
 			select {
 			case <-waitCtx.Done():
 				log.Warnf("failpoint: publish_wait_test cancelled for job %s: %v", j.Name, waitCtx.Err())
-				return waitCtx.Err()
+				return nil, waitCtx.Err()
 			case <-time.After(30 * time.Second):
 				log.Infof("failpoint: publish_wait_test wait completed for job %s", j.Name)
 			}
@@ -834,17 +891,18 @@ func (j *Job) commitTxn(ctx *TxnContext) error {
 
 		if err := dest.WaitTransactionDoneWithContext(waitCtx, txnId); err != nil {
 			log.Warnf("wait transaction %d cancelled: %v", txnId, err)
-			return err
+			return nil, err
 		}
 	} else if statusCode != tstatus.TStatusCode_OK {
 		err := xerror.Errorf(xerror.Normal, "commit txn failed, status: %v", resp.Status)
-		return err
+		return nil, err
 	}
 
 	log.Infof("commit txn %d success, commit seq: %d", txnId, ctx.CommitSeq)
 
 	j.applyTxn(ctx)
-	return nil
+	return j.planCcrCommitResync(ctx.CommitSeq, txnId, statusCode, resp.GetCcrNotContinuousPartitionIds(),
+		ccrSources, ctx.TableRecords), nil
 }
 
 func (j *Job) applyTxn(ctx *TxnContext) {
@@ -873,17 +931,20 @@ func (j *Job) applyTxn(ctx *TxnContext) {
 	j.afterHandleBinlog(commitSeq)
 }
 
-func (j *Job) rollbackTxn(ctx *TxnContext) error {
+// rollbackTxn rolls the txn back. A txn that turns out to be committed already is applied instead, and the resync of
+// its partitions is returned, if any: the result of its commit was not received (the rpc failed, or the syncer
+// restarted before it persisted the commit), so it is not known whether they continue their CCR sources.
+func (j *Job) rollbackTxn(ctx *TxnContext) (*ccrResync, error) {
 	dest := &j.Dest
 	destRpc, err := j.factory.NewFeRpc(dest)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	txnId := ctx.TxnId
 	resp, err := destRpc.RollbackTransaction(dest, txnId)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if resp.Status.GetStatusCode() != tstatus.TStatusCode_OK {
 		if isTxnNotFound(resp.Status) {
@@ -893,9 +954,11 @@ func (j *Job) rollbackTxn(ctx *TxnContext) error {
 		} else if isTxnCommitted(resp.Status) {
 			log.Infof("txn already committed, txnId: %d", txnId)
 			j.applyTxn(ctx)
-			return nil
+			return j.planCcrUnknownResultResync(ctx.CommitSeq, txnId,
+				"the txn was found committed by its rollback, the result of its commit was not received", nil,
+				ccrSourcesToCommit(ctx.IsTxnInsert, ctx.CcrSources), ctx.TableRecords), nil
 		} else {
-			return xerror.Errorf(xerror.Normal, "rollback txn failed, status: %v", resp.Status)
+			return nil, xerror.Errorf(xerror.Normal, "rollback txn failed, status: %v", resp.Status)
 		}
 	}
 
@@ -904,5 +967,5 @@ func (j *Job) rollbackTxn(ctx *TxnContext) error {
 	}
 
 	log.Infof("rollback txn %d success", txnId)
-	return nil
+	return nil, nil
 }

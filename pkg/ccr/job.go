@@ -117,7 +117,8 @@ func init() {
 	flag.BoolVar(&featureIdempotentDDL, "feature_idempotent_ddl", true,
 		"enable idempotent ddl by checking the dest table schema before rolling back")
 	flag.BoolVar(&featureSkipWaitingTxnPublish, "feature_skip_waiting_txn_publish", true,
-		"skip waiting for the txn publish")
+		"skip waiting for the txn publish, except for the commits that carry CCR sources "+
+			"when resync_not_continuous_partitions is on")
 	flag.BoolVar(&featureSkipCheckAsyncMvTable, "feature_skip_check_async_mv_table", true,
 		"skip checking async mv table, the async mv binlogs will be filtered by doris")
 	flag.BoolVar(&featurePipelineCommit, "feature_pipeline_commit", true,
@@ -177,11 +178,12 @@ func (j JobState) String() string {
 }
 
 type PartialSnapshotParams struct {
-	TableId    int64    `json:"table_id"`
-	TableName  string   `json:"table"`
-	Partitions []string `json:"partitions"`
-	IsView     bool     `json:"is_view"`
-	Replace    bool     `json:"replace"`
+	TableId              int64            `json:"table_id"`
+	TableName            string           `json:"table"`
+	Partitions           []string         `json:"partitions"`
+	IsView               bool             `json:"is_view"`
+	Replace              bool             `json:"replace"`
+	ExpectedPartitionIds map[string]int64 `json:"expected_partition_ids,omitempty"`
 }
 
 type JobExtra struct {
@@ -228,6 +230,8 @@ type Job struct {
 	Extra    JobExtra    `json:"extra"`
 
 	factory *Factory `json:"-"`
+
+	nextCreateCleanup time.Time
 
 	progress   *JobProgress `json:"-"`
 	db         storage.DB   `json:"-"`
@@ -515,17 +519,21 @@ func (j *Job) releasePermit() {
 	j.syncPermitKey = ""
 }
 
-func (j *Job) isTableDropped(tableId int64) (bool, error) {
+func (j *Job) checkTableDropped(tableId int64) (bool, int64, error) {
 	// Keep compatible with the old version, which doesn't have the table id in partial sync data.
 	if tableId == 0 {
-		return false, nil
+		return false, 0, nil
 	}
 
 	srcMeta, err := j.getSourceThriftMeta(tableId)
 	if err != nil {
-		return false, err
+		return false, 0, err
 	}
-	return srcMeta.IsTableDropped(tableId), nil
+	dropSeq := srcMeta.GetDroppedTableMap()[tableId]
+	if srcMeta.IsTableDropped(tableId) || dropSeq > 0 {
+		return true, dropSeq, nil
+	}
+	return false, 0, nil
 }
 
 func (j *Job) getSourceThriftMeta(tableId int64) (*ThriftMeta, error) {
@@ -570,33 +578,92 @@ func (j *Job) handlePartialSyncTableNotFound() error {
 	tableId := j.progress.PartialSyncData.TableId
 	table := j.progress.PartialSyncData.Table
 
-	if dropped, err := j.isTableDropped(tableId); err != nil {
+	if dropped, dropSeq, err := j.checkTableDropped(tableId); err != nil {
 		return err
 	} else if dropped && j.SyncType == TableSync {
 		return xerror.Errorf(xerror.Normal, "table sync but table %s has been dropped, table id %d",
 			table, tableId)
 	} else if dropped {
 		// skip this partial sync because table has been dropped
-		log.Warnf("skip this partial sync because table %s has been dropped, table id: %d", table, tableId)
+		log.Warnf("skip this partial sync because table %s has been dropped, table id: %d, drop seq: %d",
+			table, tableId, dropSeq)
 		nextCommitSeq := j.progress.CommitSeq
-		// Since we don't know the commit seq of the drop table binlog, we set it to the max value to
-		// skip all binlogs.
-		//
-		// FIXME: it will skip drop table binlog too.
 		if len(j.progress.TableCommitSeqMap) == 0 {
 			j.progress.TableCommitSeqMap = make(map[int64]int64)
 		}
-		j.progress.TableCommitSeqMap[tableId] = math.MaxInt64
+		if dropSeq > 0 {
+			// Skip binlogs strictly before DROP_TABLE so the DROP_TABLE binlog itself still runs
+			// and drops the target table along with its mapping.
+			skipUntil := dropSeq - 1
+			if existing, ok := j.progress.TableCommitSeqMap[tableId]; !ok || existing == math.MaxInt64 || existing < skipUntil {
+				j.progress.TableCommitSeqMap[tableId] = skipUntil
+			}
+		} else {
+			// Fallback for older FE without dropped_table_map: use MaxInt64 to skip non-drop
+			// binlogs; isDropTableBinlogCommitted still lets the DROP_TABLE binlog run and clean it up.
+			j.progress.TableCommitSeqMap[tableId] = math.MaxInt64
+		}
 		j.progress.NextWithPersist(nextCommitSeq, DBTablesIncrementalSync, Done, "")
 		return nil
 	} else if newTableName, err := j.srcMeta.GetTableNameById(tableId); err != nil {
 		return err
 	} else if j.SyncType == DBSync {
-		// The table might be renamed, so we need to update the table name.
-		log.Warnf("force new partial snapshot, since table %d has renamed from %s to %s", tableId, table, newTableName)
+		if j.progress.PartialSyncData.IsView {
+			info := fmt.Sprintf("force full sync, since view %d has renamed from %s to %s during partial sync",
+				tableId, table, newTableName)
+			log.Warnf("%s", info)
+			return j.NewSnapshot(j.progress.CommitSeq, info)
+		}
+		if newTableName == "" {
+			return xerror.Errorf(xerror.Normal, "source table %d name is empty during partial sync", tableId)
+		}
+		// Preserve the original target table ID and name across rename retries so PersistRestoreInfo
+		// can verify and drop the old target table after restoring under the new name.
+		oldDestTableId := j.progress.PartialSyncData.OldDestTableId
+		oldDestTableName := j.progress.PartialSyncData.OldDestTableName
+		if oldDestTableId == 0 {
+			if mappedId, ok := j.progress.TableMapping[tableId]; ok && mappedId > 0 {
+				actualOldName, err := j.destMeta.GetTableNameById(mappedId)
+				if err != nil {
+					return err
+				}
+				if actualOldName != "" {
+					oldDestTableId = mappedId
+					oldDestTableName = actualOldName
+				}
+			}
+		}
+		// Check whether newTableName already exists on target.
+		// If it belongs to another synced table in TableMapping (e.g. REPLACE swap=false on u->t,
+		// DROP v + RENAME t->v, or RENAME t->t_old + RENAME u->t), fall back to full sync so the
+		// job does not deadlock waiting for later binlogs. If it is an unmanaged independent table,
+		// refuse to overwrite it and require manual intervention.
+		if existingId, existingName, found, err := j.findLiveDestTableByName(newTableName); err != nil {
+			return err
+		} else if found && existingId != 0 && existingId != oldDestTableId {
+			if otherSrcId, managed := j.findManagedSrcTableByDestId(existingId); managed {
+				j.addPendingDropDestTable(oldDestTableId, oldDestTableName)
+				j.addPendingDropDestTable(existingId, existingName)
+				info := fmt.Sprintf("force full sync, since renamed table %d (%s -> %s) conflicts with managed target table %s (dest id %d, src id %d)",
+					tableId, table, newTableName, existingName, existingId, otherSrcId)
+				log.Warnf("%s", info)
+				return j.NewSnapshot(j.progress.CommitSeq, info)
+			}
+			// A full sync can keep the old target after removing its active mapping.
+			// Do not carry this approval forward: the target may change during restore.
+			if retained, err := j.matchesRetainedDestTable(existingId, existingName); err != nil {
+				return err
+			} else if !retained {
+				return j.ownershipConflict("PARTIAL_RENAME", tableId, oldDestTableId, existingId, existingName,
+					"cannot partial sync renamed table %d (%s -> %s): unmanaged target table %s (id %d) already exists and differs from mapped target id %d (manual intervention required)",
+					tableId, table, newTableName, existingName, existingId, oldDestTableId)
+			}
+		}
+		log.Warnf("force new partial snapshot, since table %d has renamed from %s to %s (old dest table %s:%d)",
+			tableId, table, newTableName, oldDestTableName, oldDestTableId)
 		replace := true // replace the old data to avoid blocking reading
 		isView := false
-		return j.NewPartialSnapshot(tableId, newTableName, nil, replace, isView)
+		return j.newPartialSnapshotWithMeta(tableId, newTableName, nil, replace, isView, true, oldDestTableId, oldDestTableName, nil)
 	} else {
 		return xerror.Errorf(xerror.Normal, "table sync but table has renamed from %s to %s, table id %d",
 			table, newTableName, tableId)
@@ -621,12 +688,17 @@ func (j *Job) partialSync() error {
 	tableId := j.progress.PartialSyncData.TableId
 	table := j.progress.PartialSyncData.Table
 	partitions := j.progress.PartialSyncData.Partitions
+	renamed := j.progress.PartialSyncData.Renamed
+	oldDestTableId := j.progress.PartialSyncData.OldDestTableId
+	oldDestTableName := j.progress.PartialSyncData.OldDestTableName
+	expectedPartitionIds := j.progress.PartialSyncData.ExpectedPartitionIds
 	switch j.progress.SubSyncState {
 	case Done:
 		log.Infof("partial sync status: done")
 		withAlias := len(j.progress.TableAliases) > 0
 		isView := j.progress.PartialSyncData.IsView
-		if err := j.NewPartialSnapshot(tableId, table, partitions, withAlias, isView); err != nil {
+		if err := j.newPartialSnapshotWithMeta(tableId, table, partitions, withAlias, isView,
+			renamed, oldDestTableId, oldDestTableName, expectedPartitionIds); err != nil {
 			return err
 		}
 
@@ -655,7 +727,7 @@ func (j *Job) partialSync() error {
 			log.Warnf("partial sync status: partition not found in the upstream, step to table partial sync")
 			replace := true // replace the old data to avoid blocking reading
 			isView := false // partition not found, so it's not a view
-			return j.NewPartialSnapshot(tableId, table, nil, replace, isView)
+			return j.newPartialSnapshotWithMeta(tableId, table, nil, replace, isView, renamed, oldDestTableId, oldDestTableName, nil)
 		} else if err != nil && err == base.ErrBackupTableNotFound {
 			return j.handlePartialSyncTableNotFound()
 		} else if err != nil {
@@ -709,7 +781,8 @@ func (j *Job) partialSync() error {
 				snapshotResp.Status.GetStatusCode())
 			replace := len(j.progress.TableAliases) > 0
 			isView := j.progress.PartialSyncData.IsView
-			return j.NewPartialSnapshot(tableId, table, partitions, replace, isView)
+			return j.newPartialSnapshotWithMeta(tableId, table, partitions, replace, isView,
+				renamed, oldDestTableId, oldDestTableName, expectedPartitionIds)
 		} else if snapshotResp.Status.GetStatusCode() != tstatus.TStatusCode_OK {
 			err = xerror.Errorf(xerror.FE, "get snapshot failed, status: %v", snapshotResp.Status)
 			return err
@@ -746,6 +819,13 @@ func (j *Job) partialSync() error {
 				log.Infof("force full sync, because %s", info)
 				return j.ResetSrcTableIdAndNewSnapshot(backupObject.Id, j.progress.CommitSeq, info)
 			}
+			if err := j.recordPendingDropDestTableBySrcId(tableId); err != nil {
+				return err
+			}
+			if err := j.recordPendingDropDestTableBySrcId(backupObject.Id); err != nil {
+				return err
+			}
+			j.addPendingDropDestTable(oldDestTableId, oldDestTableName)
 			info = fmt.Sprintf("partial sync table `%s` id not match, table id %d, backup object id %d",
 				table, tableId, backupObject.Id)
 			log.Warnf("force full sync, because %s", info)
@@ -756,6 +836,10 @@ func (j *Job) partialSync() error {
 			for _, name := range partitions {
 				if part, ok := backupObject.Partitions[name]; !ok {
 					return xerror.Errorf(xerror.Normal, "partition %s not found in backup objects", name)
+				} else if expectedId := expectedPartitionIds[name]; expectedId != 0 && part.Id != expectedId {
+					log.Warnf("partial sync partition %s of table %s changed source id from %d to %d before backup, step to table partial sync",
+						name, table, expectedId, part.Id)
+					return j.newPartialSnapshotWithMeta(tableId, table, nil, true, false, renamed, oldDestTableId, oldDestTableName, nil)
 				} else {
 					partitionCommitSeqMap[part.Id] = commitSeq
 				}
@@ -913,14 +997,15 @@ func (j *Job) partialSync() error {
 			log.Infof("force partial sync, because the snapshot %s is expired", restoreSnapshotName)
 			replace := len(j.progress.TableAliases) > 0
 			isView := j.progress.PartialSyncData.IsView
-			return j.NewPartialSnapshot(tableId, table, partitions, replace, isView)
+			return j.newPartialSnapshotWithMeta(tableId, table, partitions, replace, isView,
+				renamed, oldDestTableId, oldDestTableName, expectedPartitionIds)
 		}
 
 		restoreFinished, err := j.IDest.CheckRestoreFinished(restoreSnapshotName)
 		if errors.Is(err, base.ErrRestoreSignatureNotMatched) {
 			j.currentRestoreName = ""
 			log.Warnf("force partial sync with replace, because the snapshot %s signature is not matched", restoreSnapshotName)
-			return j.NewPartialSnapshot(tableId, table, nil, true, false) // only in partition sync.
+			return j.newPartialSnapshotWithMeta(tableId, table, nil, true, false, renamed, oldDestTableId, oldDestTableName, nil) // only in partition sync.
 		} else if err != nil {
 			j.progress.NextSubVolatile(RestoreSnapshot, inMemoryData)
 			return err
@@ -952,28 +1037,96 @@ func (j *Job) partialSync() error {
 			targetName = j.Dest.Table
 		}
 		if alias, ok := j.progress.TableAliases[table]; ok {
-			// check table exists to ensure the idempotent
-			if exist, err := j.IDest.CheckTableExistsByName(alias); err != nil {
-				return err
-			} else if exist {
-				if exists, err := j.IDest.CheckTableExistsByName(targetName); err != nil {
+			if j.SyncType == DBSync {
+				// Use live target table resolution (respecting lower_case_table_names) and always
+				// verify target table ownership before replacing an existing table in DBSync
+				// (covers rename recovery as well as partition resyncs escalated to whole-table
+				// replace after TRUNCATE/signature mismatch).
+				aliasId, aliasActualName, aliasExists, err := j.findLiveDestTableByName(alias)
+				if err != nil {
 					return err
-				} else if exists {
-					log.Infof("partial sync swap table with alias, table: %s, alias: %s", targetName, alias)
-					swap := false // drop the old table
-					if err := j.IDest.ReplaceTable(alias, targetName, swap); err != nil {
-						return err
-					}
-				} else {
-					log.Infof("partial sync rename table alias %s to %s", alias, targetName)
-					if err := j.IDest.RenameTableWithName(alias, targetName); err != nil {
-						return err
-					}
 				}
-				// Since the meta of dest table has been changed, refresh it.
-				j.destMeta.ClearTablesCache()
+				if aliasExists {
+					existingId, existingName, exists, err := j.findLiveDestTableByName(targetName)
+					if err != nil {
+						return err
+					}
+					if exists {
+						publishedCreate, err := j.matchesPublishedCreate(tableId, existingId, existingName)
+						if err != nil {
+							return err
+						}
+						belongsToThisTable := publishedCreate || (existingId > 0 &&
+							(existingId == oldDestTableId || existingId == j.progress.TableMapping[tableId]))
+						if !belongsToThisTable {
+							belongsToThisTable, err = j.matchesRetainedDestTable(existingId, existingName)
+							if err != nil {
+								return err
+							}
+						}
+						if !belongsToThisTable {
+							if otherSrcId, managed := j.findManagedSrcTableByDestId(existingId); managed {
+								j.addPendingDropDestTable(oldDestTableId, oldDestTableName)
+								j.addPendingDropDestTable(existingId, existingName)
+								j.addPendingDropDestTable(aliasId, aliasActualName)
+								info := fmt.Sprintf("force full sync, since partial sync table %d (%s) conflicts with managed target table %s (dest id %d, src id %d) at PersistRestoreInfo",
+									tableId, targetName, existingName, existingId, otherSrcId)
+								log.Warnf("%s", info)
+								return j.NewSnapshot(j.progress.CommitSeq, info)
+							}
+							expectedID := j.progress.TableMapping[tableId]
+							if expectedID == 0 {
+								expectedID = oldDestTableId
+							}
+							return j.ownershipConflict("PARTIAL_RESTORE", tableId, expectedID, existingId, existingName,
+								"refuse to replace unmanaged target table %s (id %d) during partial sync of src table %d (old dest id %d, manual intervention required)",
+								existingName, existingId, tableId, oldDestTableId)
+						}
+						log.Infof("partial sync swap table with alias, table: %s, alias: %s", existingName, aliasActualName)
+						swap := false // drop the old table
+						if err := j.IDest.ReplaceTable(aliasActualName, existingName, swap); err != nil {
+							return err
+						}
+						if publishedCreate {
+							// Retire the verified CREATE with the successful alias swap checkpoint.
+							j.progress.PendingCreate = nil
+						}
+						delete(j.progress.RetainedManagedDestTables, existingId)
+					} else {
+						log.Infof("partial sync rename table alias %s to %s", aliasActualName, targetName)
+						if err := j.IDest.RenameTableWithName(aliasActualName, targetName); err != nil {
+							return err
+						}
+					}
+					// Since the meta of dest table has been changed, refresh it.
+					j.destMeta.ClearTablesCache()
+				} else {
+					log.Infof("partial sync the table alias has been swapped, table: %s, alias: %s", targetName, alias)
+				}
 			} else {
-				log.Infof("partial sync the table alias has been swapped, table: %s, alias: %s", targetName, alias)
+				// check table exists to ensure the idempotent
+				if exist, err := j.IDest.CheckTableExistsByName(alias); err != nil {
+					return err
+				} else if exist {
+					if exists, err := j.IDest.CheckTableExistsByName(targetName); err != nil {
+						return err
+					} else if exists {
+						log.Infof("partial sync swap table with alias, table: %s, alias: %s", targetName, alias)
+						swap := false // drop the old table
+						if err := j.IDest.ReplaceTable(alias, targetName, swap); err != nil {
+							return err
+						}
+					} else {
+						log.Infof("partial sync rename table alias %s to %s", alias, targetName)
+						if err := j.IDest.RenameTableWithName(alias, targetName); err != nil {
+							return err
+						}
+					}
+					// Since the meta of dest table has been changed, refresh it.
+					j.destMeta.ClearTablesCache()
+				} else {
+					log.Infof("partial sync the table alias has been swapped, table: %s, alias: %s", targetName, alias)
+				}
 			}
 
 			// Save the replace result
@@ -989,11 +1142,48 @@ func (j *Job) partialSync() error {
 		}
 		switch j.SyncType {
 		case DBSync:
+			if oldDestTableId != 0 && oldDestTableId != destTable.Id {
+				actualOldName, err := j.destMeta.GetTableNameById(oldDestTableId)
+				if err != nil {
+					return err
+				}
+				if actualOldName != "" {
+					oldNameMatches, err := j.destTableNameMatches(actualOldName, oldDestTableName)
+					if err != nil {
+						return err
+					}
+					if !oldNameMatches {
+						return j.ownershipConflict("PARTIAL_DROP", tableId, oldDestTableId, oldDestTableId, actualOldName,
+							"refuse to drop old target table id %d after rename partial sync: actual name %q, expected %q, new target %q",
+							oldDestTableId, actualOldName, oldDestTableName, targetName)
+					}
+					log.Infof("partial sync drop old target table %s (id %d) after restoring renamed table %s (id %d)",
+						actualOldName, oldDestTableId, targetName, destTable.Id)
+					if err := j.IDest.DropTable(actualOldName, false); err != nil {
+						return xerror.Wrapf(err, xerror.Normal, "drop old target table %s (id %d)", actualOldName, oldDestTableId)
+					}
+					j.destMeta.ClearTablesCache()
+				}
+				j.progress.PartialSyncData.OldDestTableId = 0
+				j.progress.PartialSyncData.OldDestTableName = ""
+			}
+			delete(j.progress.RetainedManagedDestTables, destTable.Id)
 			if len(j.progress.TableMapping) == 0 {
 				j.progress.TableMapping = make(map[int64]int64)
 			}
 			j.progress.TableMapping[tableId] = destTable.Id
+			// A whole-table snapshot covering CREATE supersedes an unpublished
+			// alias. Save its identity with the mapping before replay can clear it.
+			p := j.progress.PendingCreate
+			tookOverCreate := p != nil && p.SrcID == tableId && len(partitions) == 0 &&
+				j.progress.TableCommitSeqMap[tableId] >= p.CommitSeq
+			if tookOverCreate {
+				j.progress.queuePendingCreateCleanup()
+			}
 			j.progress.NextWithPersist(j.progress.CommitSeq, DBTablesIncrementalSync, Done, "")
+			if tookOverCreate {
+				j.cleanupCreateAliases()
+			}
 		case TableSync:
 			var commitSeq int64
 			if len(partitions) > 0 {
@@ -1379,6 +1569,11 @@ func (j *Job) fullSyncWithPermit() error {
 		if featureRestoreReplaceDiffSchema {
 			restoreReq.ForceReplace = true
 		}
+		if j.progress.GuardReplaceRestore {
+			if err := j.checkReplaceSnapshotTargets(tableNameMapping, j.progress.TableAliases); err != nil {
+				return err
+			}
+		}
 		restoreResp, err := destRpc.RestoreSnapshot(dest, &restoreReq)
 		if err != nil {
 			return err
@@ -1495,6 +1690,7 @@ func (j *Job) fullSyncWithPermit() error {
 				if snapshotResp.GetCommitSeq() > 0 {
 					commitSeq = utils.Min(commitSeq, snapshotResp.GetCommitSeq())
 				}
+				j.snapshotManagedDestTablesForFullSync()
 				j.progress.TableCommitSeqMap = tableCommitSeqMap // persist in CommitNext
 				j.progress.TableNameMapping = tableNameMapping
 			case TableSync:
@@ -1528,6 +1724,11 @@ func (j *Job) fullSyncWithPermit() error {
 				if exist, err := j.IDest.CheckTableExistsByName(alias); err != nil {
 					return err
 				} else if exist {
+					if j.progress.GuardReplaceRestore {
+						if err := j.checkReplaceSnapshotTargets(map[int64]string{0: targetName}, nil); err != nil {
+							return err
+						}
+					}
 					log.Infof("fullsync swap table with alias, table: %s, alias: %s", targetName, alias)
 					swap := false // drop the old table
 					if err := j.IDest.ReplaceTable(alias, targetName, swap); err != nil {
@@ -1584,10 +1785,73 @@ func (j *Job) fullSyncWithPermit() error {
 				tableMapping[srcTableId] = destTableId
 			}
 
+			activeDestIds := make(map[int64]struct{}, len(tableMapping))
+			for _, destId := range tableMapping {
+				if destId > 0 {
+					activeDestIds[destId] = struct{}{}
+				}
+			}
+
+			if len(j.progress.PendingDropDestTables) > 0 {
+				for _, pending := range j.progress.PendingDropDestTables {
+					if pending.DestTableId <= 0 {
+						continue
+					}
+					if _, active := activeDestIds[pending.DestTableId]; active {
+						continue
+					}
+					// DROP is name-based. Re-read the live ID, name and type together
+					// before each drop, including retries after a lost reply.
+					tables, err := j.destMeta.GetTables()
+					if err != nil {
+						return err
+					}
+					actual, exists := tables[pending.DestTableId]
+					if !exists {
+						continue
+					}
+					if actual == nil || actual.Id != pending.DestTableId || actual.Name == "" {
+						return xerror.Errorf(xerror.Normal, "invalid metadata for pending drop of dest id %d", pending.DestTableId)
+					}
+					pendingNameMatches, err := j.destTableNameMatches(actual.Name, pending.DestTableName)
+					if err != nil {
+						return err
+					}
+					if !pendingNameMatches {
+						log.Warnf("skip dropping pending obsolete dest table id %d after full sync: actual name %q differs from recorded %q",
+							pending.DestTableId, actual.Name, pending.DestTableName)
+						continue
+					}
+					switch actual.Type {
+					case record.TableTypeView:
+						err = j.IDest.DropView(actual.Name)
+					case record.TableTypeOlap:
+						err = j.IDest.DropTable(actual.Name, false)
+					default:
+						return xerror.Errorf(xerror.Normal, "refuse to drop obsolete dest object %s (id %d) of unknown type %q",
+							actual.Name, actual.Id, actual.Type)
+					}
+					if err != nil {
+						return xerror.Wrapf(err, xerror.Normal, "drop obsolete managed dest %s %s (id %d)", actual.Type, actual.Name, actual.Id)
+					}
+					log.Infof("fullsync dropped obsolete managed dest %s %s (id %d) after fallback full sync",
+						actual.Type, actual.Name, actual.Id)
+					j.destMeta.ClearTablesCache()
+				}
+				j.progress.PendingDropDestTables = nil
+			}
+
+			if err := j.pruneRetainedManagedDestTablesAfterFullSync(activeDestIds); err != nil {
+				return err
+			}
+
+			j.progress.GuardReplaceRestore = false
+			j.progress.queuePendingCreateCleanup()
 			j.progress.TableMapping = tableMapping
 			j.progress.ShadowIndexes = nil
 			j.progress.PartitionCommitSeqMap = nil
 			j.progress.NextWithPersist(j.progress.CommitSeq, DBTablesIncrementalSync, Done, "")
+			j.cleanupCreateAliases()
 		case TableSync:
 			if destTable, err := j.destMeta.UpdateTable(j.Dest.Table, 0); err != nil {
 				return err
@@ -1760,6 +2024,25 @@ func (j *Job) IsBinlogCommitted(tableId int64, binlogCommitSeq int64) bool {
 	return false
 }
 
+// isDropTableBinlogCommitted is like IsBinlogCommitted for DROP_TABLE binlogs, except that the
+// math.MaxInt64 sentinel written by handlePartialSyncTableNotFound (when an older FE does not
+// report the drop commit seq) must not swallow the DROP_TABLE binlog itself.
+func (j *Job) isDropTableBinlogCommitted(tableId int64, binlogCommitSeq int64) bool {
+	if _, ok := j.Extra.AppliedBinlogs[binlogCommitSeq]; ok {
+		return true
+	}
+
+	if j.progress.SyncState == DBTablesIncrementalSync {
+		tableCommitSeq, ok := j.progress.TableCommitSeqMap[tableId]
+		if ok && tableCommitSeq != math.MaxInt64 && binlogCommitSeq <= tableCommitSeq {
+			log.Infof("filter the already committed drop table binlog %d, table commit seq: %d, table: %d",
+				binlogCommitSeq, tableCommitSeq, tableId)
+			return true
+		}
+	}
+	return false
+}
+
 func (j *Job) getDbSyncTableRecords(upsert *record.Upsert) []*record.TableRecord {
 	commitSeq := upsert.CommitSeq
 	tableCommitSeqMap := j.progress.TableCommitSeqMap
@@ -1835,32 +2118,32 @@ func (j *Job) getRelatedTableRecords(upsert *record.Upsert) ([]*record.TableReco
 
 // Table ingestBinlog
 func (j *Job) ingestBinlog(commitSeq, txnId int64, tableRecords []*record.TableRecord, stidMap map[int64]int64) (
-	[]*ttypes.TTabletCommitInfo, []*festruct.TSubTxnInfo, error) {
+	[]*ttypes.TTabletCommitInfo, []*festruct.TSubTxnInfo, []*festruct.TCcrPartitionSource, error) {
 	isTxnInsert := len(stidMap) > 0
 	log.Tracef("txn %d ingest binlog, commitSeq: %d, is txn insert: %t", txnId, commitSeq, isTxnInsert)
 
 	job, err := j.jobFactory.CreateJob(NewIngestContext(commitSeq, txnId, tableRecords, j.progress.TableMapping, stidMap), j, "IngestBinlog")
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	ingestBinlogJob, ok := job.(*IngestBinlogJob)
 	if !ok {
-		return nil, nil, xerror.Errorf(xerror.Normal, "invalid job type, job: %+v", job)
+		return nil, nil, nil, xerror.Errorf(xerror.Normal, "invalid job type, job: %+v", job)
 	}
 
 	job.Run()
 	if err := job.Error(); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	commitInfos := ingestBinlogJob.CommitInfos()
 	if !isTxnInsert {
-		return commitInfos, nil, nil
+		return commitInfos, nil, ingestBinlogJob.CcrPartitionSources(), nil
 	}
 
 	// When txn insert, use subTxnInfos to commit rather than commitInfos.
 	subTxnInfos := ingestBinlogJob.SubTxnInfos()
-	return commitInfos, subTxnInfos, nil
+	return commitInfos, subTxnInfos, nil, nil
 }
 
 func (j *Job) handleUpsertWithRetry(binlog *festruct.TBinlog) error {
@@ -1885,16 +2168,17 @@ func (j *Job) handleUpsert(binlog *festruct.TBinlog) error {
 
 	// inMemory will be update in state machine, but progress keep any, so progress.inMemory is also latest, well call NextSubCheckpoint don't need to update inMemory in progress
 	type inMemoryData struct {
-		CommitSeq    int64                       `json:"commit_seq"`
-		TxnId        int64                       `json:"txn_id"`
-		DestTableIds []int64                     `json:"dest_table_ids"`
-		TableRecords []*record.TableRecord       `json:"table_records"`
-		CommitInfos  []*ttypes.TTabletCommitInfo `json:"commit_infos"`
-		IsTxnInsert  bool                        `json:"is_txn_insert"`
-		SourceStids  []int64                     `json:"source_stid"`
-		DestStids    []int64                     `json:"desc_stid"`
-		SubTxnInfos  []*festruct.TSubTxnInfo     `json:"sub_txn_infos"`
-		Label        string                      `json:"label"`
+		CommitSeq    int64                           `json:"commit_seq"`
+		TxnId        int64                           `json:"txn_id"`
+		DestTableIds []int64                         `json:"dest_table_ids"`
+		TableRecords []*record.TableRecord           `json:"table_records"`
+		CommitInfos  []*ttypes.TTabletCommitInfo     `json:"commit_infos"`
+		IsTxnInsert  bool                            `json:"is_txn_insert"`
+		SourceStids  []int64                         `json:"source_stid"`
+		DestStids    []int64                         `json:"desc_stid"`
+		SubTxnInfos  []*festruct.TSubTxnInfo         `json:"sub_txn_infos"`
+		Label        string                          `json:"label"`
+		CcrSources   []*festruct.TCcrPartitionSource `json:"ccr_sources,omitempty"`
 	}
 
 	updateInMemory := func() error {
@@ -2093,7 +2377,7 @@ func (j *Job) handleUpsert(binlog *festruct.TBinlog) error {
 		}
 
 		// Step 3: ingest binlog
-		commitInfos, subTxnInfos, err := j.ingestBinlog(commitSeq, txnId, tableRecords, stidMap)
+		commitInfos, subTxnInfos, ccrSources, err := j.ingestBinlog(commitSeq, txnId, tableRecords, stidMap)
 		if err == errTriggerPartialSnapshot {
 			if j.Extra.PartialSnapshotParams == nil {
 				panic("partial snapshot params is nil when trigger partial snapshot")
@@ -2105,6 +2389,7 @@ func (j *Job) handleUpsert(binlog *festruct.TBinlog) error {
 		} else {
 			inMemoryData.CommitInfos = commitInfos
 			inMemoryData.SubTxnInfos = subTxnInfos
+			inMemoryData.CcrSources = ccrSources
 			j.progress.NextSubCheckpoint(CommitTransaction, inMemoryData)
 		}
 
@@ -2126,12 +2411,13 @@ func (j *Job) handleUpsert(binlog *festruct.TBinlog) error {
 
 		isTxnInsert := inMemoryData.IsTxnInsert
 		subTxnInfos := inMemoryData.SubTxnInfos
+		ccrSources := ccrSourcesToCommit(isTxnInsert, inMemoryData.CcrSources)
 		var resp *festruct.TCommitTxnResult_
 		if isTxnInsert {
 			resp, err = commitSortedTxnInsert(destRpc, dest, txnId, subTxnInfos)
 		} else {
-			onlyCommitTxn := featureSkipWaitingTxnPublish
-			resp, err = destRpc.CommitTransaction(dest, txnId, commitInfos, onlyCommitTxn)
+			// with the resync, the FE waits for the txn to be visible, to tell the final result
+			resp, err = destRpc.CommitTransaction(dest, txnId, commitInfos, ccrOnlyCommit(ccrSources), ccrSources...)
 		}
 		if err != nil {
 			rollback(err, inMemoryData)
@@ -2139,7 +2425,8 @@ func (j *Job) handleUpsert(binlog *festruct.TBinlog) error {
 		}
 		log.Tracef("commit txn %d resp: %v", txnId, resp)
 
-		if statusCode := resp.Status.GetStatusCode(); statusCode == tstatus.TStatusCode_PUBLISH_TIMEOUT {
+		statusCode := resp.Status.GetStatusCode()
+		if statusCode == tstatus.TStatusCode_PUBLISH_TIMEOUT {
 			if err := dest.WaitTransactionDoneWithContext(j.ctx, txnId); err != nil {
 				rollback(err, inMemoryData)
 				return err
@@ -2151,6 +2438,13 @@ func (j *Job) handleUpsert(binlog *festruct.TBinlog) error {
 		}
 
 		log.Infof("commit txn %d success", txnId)
+		// persisted with the commit by committed(), and started by handleBinlog. Keep the one persisted before a
+		// restart (the first persist of committed() for a db sync) if this commit plans none: a conservative resync
+		// of all the partitions of the txn is not dropped by a later answer of the FE.
+		if resync := j.planCcrCommitResync(inMemoryData.CommitSeq, txnId, statusCode,
+			resp.GetCcrNotContinuousPartitionIds(), ccrSources, inMemoryData.TableRecords); resync != nil {
+			j.progress.CcrResync = resync
+		}
 		committed()
 		return nil
 
@@ -2179,6 +2473,14 @@ func (j *Job) handleUpsert(binlog *festruct.TBinlog) error {
 				log.Infof("txn already aborted, txnId: %d", txnId)
 			} else if isTxnCommitted(resp.Status) {
 				log.Infof("txn already committed, txnId: %d", txnId)
+				// The result of the commit was not received (the rpc failed, or the syncer restarted before it
+				// persisted the commit), so it is not known whether the partitions continue their CCR sources: sync
+				// again all of them. Keep the resync persisted already, it was planned from the result of this txn.
+				if j.progress.CcrResync == nil {
+					j.progress.CcrResync = j.planCcrUnknownResultResync(inMemoryData.CommitSeq, txnId,
+						"the txn was found committed by its rollback, the result of its commit was not received", nil,
+						ccrSourcesToCommit(inMemoryData.IsTxnInsert, inMemoryData.CcrSources), inMemoryData.TableRecords)
+				}
 				committed()
 				return nil
 			} else {
@@ -2284,6 +2586,17 @@ func (j *Job) handleCreateTable(binlog *festruct.TBinlog) error {
 		return nil
 	}
 
+	return j.ApplyCreateTable(binlog.GetCommitSeq(), createTable)
+}
+
+// ApplyCreateTable is shared by the inline and registered DDL handlers.
+func (j *Job) ApplyCreateTable(commitSeq int64, createTable *record.CreateTable) error {
+	if j.SyncType != DBSync {
+		return xerror.Errorf(xerror.Normal, "invalid sync type: %v", j.SyncType)
+	}
+	if p := j.progress.PendingCreate; p != nil && (p.CommitSeq != commitSeq || p.SrcID != createTable.TableId || p.Name != createTable.TableName) {
+		return xerror.Errorf(xerror.Normal, "pending CREATE %d does not match binlog %d", p.CommitSeq, commitSeq)
+	}
 	if createTable.IsCreateElasticSearch() {
 		log.Warnf("create table with elasticsearch is not supported yet, skip this binlog")
 		return nil
@@ -2299,7 +2612,7 @@ func (j *Job) handleCreateTable(binlog *festruct.TBinlog) error {
 		if createTable.IsCreateView() && len(tableName) > 0 {
 			// drop view if exists
 			log.Infof("feature_create_view_drop_exists is enabled, try drop view %s before creating", tableName)
-			if err = j.IDest.DropView(tableName); err != nil {
+			if err := j.IDest.DropView(tableName); err != nil {
 				return xerror.Wrapf(err, xerror.Normal, "drop view before create view %s, table id=%d",
 					tableName, createTable.TableId)
 			}
@@ -2307,7 +2620,7 @@ func (j *Job) handleCreateTable(binlog *festruct.TBinlog) error {
 	}
 
 	if createTable.IsCreateTableWithInvertedIndex() {
-		log.Infof("create table %s with inverted index, force partial snapshot, commit seq : %d", createTable.TableName, binlog.GetCommitSeq())
+		log.Infof("create table %s with inverted index, force partial snapshot, commit seq : %d", createTable.TableName, commitSeq)
 		// we need to force replace table to ensure the index id is consistent
 		return j.NewPartialSnapshot(createTable.TableId, createTable.TableName, nil, true, false)
 	}
@@ -2317,12 +2630,12 @@ func (j *Job) handleCreateTable(binlog *festruct.TBinlog) error {
 	// If the dest table already exists, we need to do a partial snapshot.
 	//
 	// See test_cds_fullsync_tbl_drop_create.groovy for details
-	if j.SyncType == DBSync && !createTable.IsCreateView() {
+	if j.progress.PendingCreate == nil && !createTable.IsCreateView() {
 		if exists, err := j.IDest.CheckTableExistsByName(createTable.TableName); err != nil {
 			return err
 		} else if exists {
 			log.Warnf("the dest table %s already exists, force partial snapshot, commit seq: %d",
-				createTable.TableName, binlog.GetCommitSeq())
+				createTable.TableName, commitSeq)
 			replace := true
 			isView := false
 			return j.NewPartialSnapshot(createTable.TableId, createTable.TableName, nil, replace, isView)
@@ -2338,7 +2651,21 @@ func (j *Job) handleCreateTable(binlog *festruct.TBinlog) error {
 		createTable.Sql = ResetReplicationNumFromCreateTableSql(createTable.Sql, j.ReplicationNum)
 	}
 
-	if err = j.IDest.CreateTableOrView(createTable, j.Src.Database); err != nil {
+	var err error
+	var destTableId int64
+	if !createTable.IsCreateView() && (createTable.TableType == "" || createTable.TableType == record.TableTypeOlap) && createTable.TableName != "" {
+		if !createHeader.MatchString(createTable.Sql) {
+			return j.NewPartialSnapshot(createTable.TableId, createTable.TableName, nil, true, false)
+		}
+		destTableId, err = j.createOwnedTable(commitSeq, createTable)
+		// Never interpret ownership diagnostics as FE errors eligible for skipping.
+		if errors.Is(err, errManualIntervention) {
+			return err
+		}
+	} else {
+		err = j.IDest.CreateTableOrView(createTable, j.Src.Database)
+	}
+	if err != nil {
 		errMsg := err.Error()
 		if strings.Contains(errMsg, "Can not found function") {
 			log.Warnf("skip creating table/view because the UDF function is not supported yet: %s", errMsg)
@@ -2348,14 +2675,16 @@ func (j *Job) handleCreateTable(binlog *festruct.TBinlog) error {
 			return nil
 		} else if createTable.IsCreateView() && strings.Contains(errMsg, "Unknown column") {
 			log.Warnf("create view but the column is not found, trigger partial snapshot, commit seq: %d, msg: %s",
-				binlog.GetCommitSeq(), errMsg)
+				commitSeq, errMsg)
 			replace := false // new view no need to replace
 			isView := true
 			return j.NewPartialSnapshot(createTable.TableId, createTable.TableName, nil, replace, isView)
 		}
 		if len(createTable.TableName) > 0 && IsSessionVariableRequired(errMsg) { // ignore doris 2.0.3
+			// FE rejected CREATE before any table was created. The partial snapshot takes over.
+			j.progress.PendingCreate = nil
 			log.Infof("a session variable is required to create table %s, force partial snapshot, commit seq: %d, msg: %s",
-				createTable.TableName, binlog.GetCommitSeq(), errMsg)
+				createTable.TableName, commitSeq, errMsg)
 			replace := false // new table no need to replace
 			isView := false
 			return j.NewPartialSnapshot(createTable.TableId, createTable.TableName, nil, replace, isView)
@@ -2378,8 +2707,9 @@ func (j *Job) handleCreateTable(binlog *festruct.TBinlog) error {
 		}
 	}
 
-	var destTableId int64
-	destTableId, err = j.destMeta.GetTableId(srcTableName)
+	if destTableId == 0 {
+		destTableId, err = j.destMeta.GetTableId(srcTableName)
+	}
 	if err != nil {
 		return err
 	}
@@ -2393,6 +2723,218 @@ func (j *Job) handleCreateTable(binlog *festruct.TBinlog) error {
 	}
 	j.progress.TableNameMapping[createTable.TableId] = srcTableName
 	return nil
+}
+
+// findManagedSrcTableByDestId returns the source table ID if destTableId is currently tracked in TableMapping.
+func (j *Job) findManagedSrcTableByDestId(destTableId int64) (int64, bool) {
+	if destTableId <= 0 {
+		return 0, false
+	}
+	for srcId, mappedDestId := range j.progress.TableMapping {
+		if mappedDestId == destTableId {
+			return srcId, true
+		}
+	}
+	return 0, false
+}
+
+// tableNameCaseChecker is optionally implemented by Metaer (production *Meta queries the FE's
+// lower_case_table_names setting) so table name comparison matches the target FE's rules.
+type tableNameCaseChecker interface {
+	IsTableNameCaseInsensitive() (bool, error)
+}
+
+func (j *Job) isDestTableNameCaseInsensitive() (bool, error) {
+	if checker, ok := j.destMeta.(tableNameCaseChecker); ok {
+		return checker.IsTableNameCaseInsensitive()
+	}
+	return false, nil
+}
+
+// findLiveDestTableByName queries live target database tables and resolves tableName according
+// to the target FE's lower_case_table_names setting:
+//   - lower_case_table_names == 0 (default): exact match only, so an unrelated differently-cased
+//     table (e.g. V vs v) never falsely matches.
+//   - lower_case_table_names == 1 or 2: exact match first, then case-insensitive match.
+//
+// Unlike destMeta.GetTableId, a missing table returns found=false without an xerror.Meta error
+// (which would otherwise trigger an automatic full sync in handleError).
+func (j *Job) findLiveDestTableByName(tableName string) (int64, string, bool, error) {
+	caseInsensitive, err := j.isDestTableNameCaseInsensitive()
+	if err != nil {
+		return 0, "", false, err
+	}
+	tables, err := j.destMeta.GetTables()
+	if err != nil {
+		return 0, "", false, err
+	}
+	var ciId int64
+	var ciName string
+	for id, tbl := range tables {
+		if tbl == nil {
+			continue
+		}
+		if tbl.Name == tableName {
+			return id, tbl.Name, true, nil
+		}
+		if caseInsensitive && ciId == 0 && strings.EqualFold(tbl.Name, tableName) {
+			ciId = id
+			ciName = tbl.Name
+		}
+	}
+	if ciId != 0 {
+		return ciId, ciName, true, nil
+	}
+	return 0, "", false, nil
+}
+
+// destTableNameMatches reports whether actualName represents the same table name as expectedName
+// under the target FE's lower_case_table_names configuration.
+func (j *Job) destTableNameMatches(actualName, expectedName string) (bool, error) {
+	if actualName == expectedName {
+		return true, nil
+	}
+	if !strings.EqualFold(actualName, expectedName) {
+		return false, nil
+	}
+	return j.isDestTableNameCaseInsensitive()
+}
+
+func (j *Job) addPendingDropDestTable(destTableId int64, destTableName string) {
+	if destTableId <= 0 || destTableName == "" {
+		return
+	}
+	for i := range j.progress.PendingDropDestTables {
+		if j.progress.PendingDropDestTables[i].DestTableId == destTableId {
+			j.progress.PendingDropDestTables[i].DestTableName = destTableName
+			return
+		}
+	}
+	j.progress.PendingDropDestTables = append(j.progress.PendingDropDestTables, PendingDropDestTable{
+		DestTableId:   destTableId,
+		DestTableName: destTableName,
+	})
+}
+
+// Capture names before the new snapshot overwrites TableNameMapping. An ID
+// without its original name cannot prove ownership after a target-side rename.
+func (j *Job) snapshotManagedDestTablesForFullSync() {
+	retained := j.progress.RetainedManagedDestTables
+	if retained == nil {
+		retained = make(map[int64]string)
+	}
+	for srcID, id := range j.progress.TableMapping {
+		if id > 0 {
+			if name := j.progress.TableNameMapping[srcID]; name != "" {
+				retained[id] = name
+			}
+		}
+	}
+	j.progress.RetainedManagedDestTables = retained
+}
+
+func (j *Job) pruneRetainedManagedDestTablesAfterFullSync(active map[int64]struct{}) error {
+	retained := j.progress.RetainedManagedDestTables
+	for id := range active {
+		delete(retained, id)
+	}
+	if len(retained) == 0 {
+		return nil
+	}
+	// Read the destination database once, even when many tables were dropped.
+	tables, err := j.destMeta.GetTables()
+	if err != nil {
+		return err
+	}
+	for id, name := range retained {
+		table := tables[id]
+		if id <= 0 || name == "" || table == nil {
+			delete(retained, id)
+			continue
+		}
+		matches, err := j.destTableNameMatches(table.Name, name)
+		if err != nil {
+			return err
+		}
+		if !matches {
+			delete(retained, id)
+		}
+	}
+	return nil
+}
+
+func (j *Job) recordPendingDropDestTableBySrcId(srcTableId int64) error {
+	if srcTableId <= 0 {
+		return nil
+	}
+	destTableId, ok := j.progress.TableMapping[srcTableId]
+	if !ok || destTableId <= 0 {
+		return nil
+	}
+	actualName, err := j.destMeta.GetTableNameById(destTableId)
+	if err != nil {
+		return err
+	}
+	j.addPendingDropDestTable(destTableId, actualName)
+	return nil
+}
+
+func (j *Job) recordReplaceTableConflict(commitSeq, srcTableId int64, targetTableName string, expectedDestId, conflictDestId int64) {
+	j.progress.ReplaceTableConflict = &ReplaceTableConflict{
+		CommitSeq:       commitSeq,
+		SrcTableId:      srcTableId,
+		TargetTableName: targetTableName,
+		ExpectedDestId:  expectedDestId,
+		ConflictDestId:  conflictDestId,
+	}
+	j.progress.Persist()
+}
+
+func (j *Job) clearReplaceTableConflict() {
+	if j.progress.ReplaceTableConflict != nil {
+		j.progress.ReplaceTableConflict = nil
+		j.progress.Persist()
+	}
+}
+
+// ResolveDestDropTableName verifies the target table name to drop for a non-view DROP_TABLE
+// binlog against the mapped destination table ID, preventing dropping an unrelated table when
+// an earlier RENAME_TABLE was skipped. Returns alreadyGone=true if the mapped destination table
+// ID no longer exists on the target.
+func (j *Job) ResolveDestDropTableName(dropTable *record.DropTable) (string, bool, error) {
+	destTableId := j.progress.TableMapping[dropTable.TableId]
+	if destTableId <= 0 {
+		return "", false, xerror.Errorf(xerror.Normal,
+			"invalid dest table id %d for drop table binlog, src table id: %d, name: %s",
+			destTableId, dropTable.TableId, dropTable.TableName)
+	}
+	actualName, err := j.destMeta.GetTableNameById(destTableId)
+	if err != nil {
+		return "", false, err
+	}
+	if actualName == "" {
+		log.Warnf("mapped dest table id %d for src table %d (binlog name %s) no longer exists on target, skip DropTable",
+			destTableId, dropTable.TableId, dropTable.TableName)
+		return "", true, nil
+	}
+	expectedName := j.progress.TableNameMapping[dropTable.TableId]
+	matchBinlog, err := j.destTableNameMatches(actualName, dropTable.TableName)
+	if err != nil {
+		return "", false, err
+	}
+	matchMapped := false
+	if !matchBinlog && expectedName != "" {
+		matchMapped, err = j.destTableNameMatches(actualName, expectedName)
+		if err != nil {
+			return "", false, err
+		}
+	}
+	if !matchBinlog && !matchMapped {
+		return "", false, j.ownershipConflict("DROP", dropTable.TableId, destTableId, destTableId, actualName,
+			"dest table id %d has unexpected name %q for drop table binlog (src table id %d, binlog name %q, mapped name %q)",
+			destTableId, actualName, dropTable.TableId, dropTable.TableName, expectedName)
+	}
+	return actualName, false, nil
 }
 
 // handleDropTable
@@ -2416,41 +2958,46 @@ func (j *Job) handleDropTable(binlog *festruct.TBinlog) error {
 				dropTable.TableId, binlog.GetCommitSeq())
 			// So that the sync state would convert to DBIncrementalSync,
 			// see handlePartialSyncTableNotFound for details.
+			delete(j.progress.TableCommitSeqMap, dropTable.TableId)
 			return nil
 		}
 	}
 
-	if j.IsBinlogCommitted(dropTable.TableId, binlog.GetCommitSeq()) {
+	if j.isDropTableBinlogCommitted(dropTable.TableId, binlog.GetCommitSeq()) {
 		// So that the sync state would convert to DBIncrementalSync,
 		// see handlePartialSyncTableNotFound for details.
 		return nil
 	}
 
-	tableName := dropTable.TableName
-	// deprecated, `TableName` has been added after doris 2.0.0
-	if tableName == "" {
-		dirtySrcTables := j.srcMeta.DirtyGetTables()
-		srcTable, ok := dirtySrcTables[dropTable.TableId]
-		if !ok {
-			return xerror.Errorf(xerror.Normal, "table not found, tableId: %d", dropTable.TableId)
-		}
-
-		tableName = srcTable.Name
-	}
-
 	if dropTable.IsView {
+		tableName := dropTable.TableName
+		// deprecated, `TableName` has been added after doris 2.0.0
+		if tableName == "" {
+			dirtySrcTables := j.srcMeta.DirtyGetTables()
+			srcTable, ok := dirtySrcTables[dropTable.TableId]
+			if !ok {
+				return xerror.Errorf(xerror.Normal, "table not found, tableId: %d", dropTable.TableId)
+			}
+			tableName = srcTable.Name
+		}
 		if err = j.IDest.DropView(tableName); err != nil {
 			return xerror.Wrapf(err, xerror.Normal, "drop view %s", tableName)
 		}
 	} else {
-		if err = j.IDest.DropTable(tableName, true); err != nil {
-			// In apache/doris/common/ErrorCode.java
-			//
-			// ERR_WRONG_OBJECT(1347, new byte[]{'H', 'Y', '0', '0', '0'}, "'%s.%s' is not %s. %s.")
-			if !strings.Contains(err.Error(), "is not TABLE") {
-				return xerror.Wrapf(err, xerror.Normal, "drop table %s", tableName)
-			} else if err = j.IDest.DropView(tableName); err != nil { // retry with drop view.
-				return xerror.Wrapf(err, xerror.Normal, "drop view %s", tableName)
+		tableName, alreadyGone, err := j.ResolveDestDropTableName(dropTable)
+		if err != nil {
+			return err
+		}
+		if !alreadyGone {
+			if err = j.IDest.DropTable(tableName, true); err != nil {
+				// In apache/doris/common/ErrorCode.java
+				//
+				// ERR_WRONG_OBJECT(1347, new byte[]{'H', 'Y', '0', '0', '0'}, "'%s.%s' is not %s. %s.")
+				if !strings.Contains(err.Error(), "is not TABLE") {
+					return xerror.Wrapf(err, xerror.Normal, "drop table %s", tableName)
+				} else if err = j.IDest.DropView(tableName); err != nil { // retry with drop view.
+					return xerror.Wrapf(err, xerror.Normal, "drop view %s", tableName)
+				}
 			}
 		}
 	}
@@ -2459,6 +3006,7 @@ func (j *Job) handleDropTable(binlog *festruct.TBinlog) error {
 	j.destMeta.ClearTablesCache()
 	delete(j.progress.TableNameMapping, dropTable.TableId)
 	delete(j.progress.TableMapping, dropTable.TableId)
+	delete(j.progress.TableCommitSeqMap, dropTable.TableId)
 	return nil
 }
 
@@ -2871,10 +3419,418 @@ func (j *Job) handleRenameTable(binlog *festruct.TBinlog) error {
 	}
 
 	j.destMeta.GetTables()
+	j.recordTableRename(renameTable)
+	return nil
+}
+
+func (j *Job) recordTableRename(r *record.RenameTable) {
 	if j.progress.TableNameMapping == nil {
 		j.progress.TableNameMapping = make(map[int64]string)
 	}
-	j.progress.TableNameMapping[renameTable.TableId] = renameTable.NewTableName
+	j.progress.TableNameMapping[r.TableId] = r.NewTableName
+}
+
+// IsTableSyncedForReplace reports whether tableId has already been synced up to commitSeq by a
+// real snapshot, excluding the math.MaxInt64 sentinel written when an older FE reported a table
+// dropped without a drop commit seq (which may correspond to a non-swap REPLACE_TABLE).
+func (j *Job) IsTableSyncedForReplace(tableId, commitSeq int64) bool {
+	seq, ok := j.progress.TableCommitSeqMap[tableId]
+	return ok && seq != math.MaxInt64 && seq >= commitSeq
+}
+
+// checkReplaceTableTargetUnmanagedConflict verifies before falling back a rolled-back
+// REPLACE_TABLE binlog to DBFullSync that targetTableName is not occupied by an unmanaged
+// independent table (which ReplaceTable could never have created and DBFullSync would overwrite).
+// If targetTableName is occupied by a managed table, it records it in PendingDropDestTables so a
+// fallback full sync with CleanTables=false can clean it up if obsolete.
+func (j *Job) checkReplaceTableTargetUnmanagedConflict(commitSeq, srcTableId int64, targetTableName string, allowedDestIds ...int64) error {
+	if targetTableName == "" || len(j.progress.TableMapping) == 0 {
+		return nil
+	}
+	existingId, existingName, exists, err := j.findLiveDestTableByName(targetTableName)
+	if err != nil {
+		return err
+	}
+	if !exists || existingId <= 0 {
+		return nil
+	}
+	for _, allowed := range allowedDestIds {
+		if allowed > 0 && existingId == allowed {
+			return nil
+		}
+	}
+	if _, managed := j.findManagedSrcTableByDestId(existingId); managed {
+		j.addPendingDropDestTable(existingId, existingName)
+		return nil
+	}
+	if retained, err := j.matchesRetainedDestTable(existingId, existingName); err != nil {
+		return err
+	} else if retained {
+		// A later rename can leave this name out of the full snapshot.
+		// Cleanup rechecks the ID, name and active mappings after restore.
+		j.addPendingDropDestTable(existingId, existingName)
+		return nil
+	}
+	expectedDestId := j.progress.TableMapping[srcTableId]
+	j.recordReplaceTableConflict(commitSeq, srcTableId, targetTableName, expectedDestId, existingId)
+	return j.ownershipConflict("REPLACE", srcTableId, expectedDestId, existingId, existingName,
+		"refuse to fallback replace table binlog %d to full sync: unmanaged target table %s (id %d) conflicts with src table %d (mapped dest id %d)",
+		commitSeq, existingName, existingId, srcTableId, expectedDestId)
+}
+
+// IsReplaceTableBinlogCommitted determines whether a rolled-back REPLACE_TABLE binlog is
+// committed or safe to retry. If the previous attempt failed before executing any target DDL due
+// to a persisted target table name conflict (or failed transiently / crashed before persisting
+// that conflict), re-verify the live target table IDs instead of triggering a full sync (which
+// would overwrite an unmanaged independent table).
+func (j *Job) IsReplaceTableBinlogCommitted(commitSeq int64, r *record.ReplaceTableRecord) (bool, error) {
+	if j.SyncType == TableSync {
+		// A table sync job only switches to the new src table id and starts a full sync, it
+		// changes nothing in the dest cluster, so handle the binlog again.
+		return false, nil
+	}
+
+	if conflict := j.progress.ReplaceTableConflict; conflict != nil && conflict.CommitSeq == commitSeq {
+		existingId, existingName, exists, err := j.findLiveDestTableByName(conflict.TargetTableName)
+		if err != nil {
+			return false, err
+		}
+		if exists && existingId != conflict.ExpectedDestId {
+			// Older syncers recorded a retained table as an independent conflict.
+			if retained, err := j.matchesRetainedDestTable(existingId, existingName); err != nil {
+				return false, err
+			} else if retained {
+				err := j.startGuardedReplaceFullSync(commitSeq, r, errRetainedReplaceTarget.Error())
+				return err == nil, err
+			}
+			if conflict.ConflictDestId != existingId {
+				conflict.ConflictDestId = existingId
+				j.progress.Persist()
+			}
+			return false, j.ownershipConflict("REPLACE", conflict.SrcTableId, conflict.ExpectedDestId, existingId, existingName,
+				"refuse to retry replace table binlog %d: target table %s (id %d) still conflicts with mapped table %d (dest id %d)",
+				commitSeq, existingName, existingId, conflict.SrcTableId, conflict.ExpectedDestId)
+		}
+		log.Infof("replace table conflict on %s for commit seq %d appears resolved (exists=%t, id=%d, expected dest id=%d); retrying handle",
+			conflict.TargetTableName, commitSeq, exists, existingId, conflict.ExpectedDestId)
+		j.clearReplaceTableConflict()
+		return false, nil
+	}
+
+	err := j.startGuardedReplaceFullSync(commitSeq, r, "the REPLACE_TABLE binlog state is unknown")
+	return err == nil, err
+}
+
+// Recheck REPLACE target names before scheduling cleanup. The snapshot may
+// contain later names, so the restore must also verify its actual targets.
+func (j *Job) startGuardedReplaceFullSync(commitSeq int64, r *record.ReplaceTableRecord, reason string) error {
+	originDestId := j.progress.TableMapping[r.OriginTableId]
+	newDestId := j.progress.TableMapping[r.NewTableId]
+	if err := j.checkReplaceTableTargetUnmanagedConflict(commitSeq, r.OriginTableId, r.OriginTableName, originDestId, newDestId); err != nil {
+		return err
+	}
+	if r.SwapTable {
+		if err := j.checkReplaceTableTargetUnmanagedConflict(commitSeq, r.NewTableId, r.NewTableName, originDestId, newDestId); err != nil {
+			return err
+		}
+	}
+
+	if err := j.recordPendingDropDestTableBySrcId(r.OriginTableId); err != nil {
+		return err
+	}
+	if err := j.recordPendingDropDestTableBySrcId(r.NewTableId); err != nil {
+		return err
+	}
+
+	j.progress.GuardReplaceRestore = true
+	return j.NewSnapshot(commitSeq, reason)
+}
+
+var errRetainedReplaceTarget = errors.New("REPLACE target is a retained managed table")
+
+// PrepareDestReplaceTables verifies both source tables of a DB-level REPLACE_TABLE binlog against
+// TableMapping and the live target table names before executing ReplaceTable. If an earlier
+// RENAME_TABLE on OriginTableId was skipped, it ensures OriginTableName is not occupied by an
+// unrelated target table before aligning the origin target table name; otherwise it persists the
+// confirmed pre-DDL unmanaged conflict (so retries/restarts will not trigger a full sync that
+// overwrites the conflicting table) and fails leaving mappings and target tables untouched.
+func (j *Job) PrepareDestReplaceTables(commitSeq int64, r *record.ReplaceTableRecord) (string, string, error) {
+	originDestId, err := j.GetDestTableIdBySrc(r.OriginTableId)
+	if err != nil {
+		return "", "", err
+	}
+	if originDestId <= 0 {
+		return "", "", xerror.Errorf(xerror.Normal,
+			"invalid dest table id %d for replace origin table %d (%s)",
+			originDestId, r.OriginTableId, r.OriginTableName)
+	}
+	newDestId, err := j.GetDestTableIdBySrc(r.NewTableId)
+	if err != nil {
+		return "", "", err
+	}
+	if newDestId <= 0 {
+		return "", "", xerror.Errorf(xerror.Normal,
+			"invalid dest table id %d for replace new table %d (%s)",
+			newDestId, r.NewTableId, r.NewTableName)
+	}
+	actualOriginName, err := j.destMeta.GetTableNameById(originDestId)
+	if err != nil {
+		return "", "", err
+	}
+	if actualOriginName == "" {
+		return "", "", xerror.Errorf(xerror.Normal,
+			"mapped dest origin table id %d for src table %d (%s) not found on target",
+			originDestId, r.OriginTableId, r.OriginTableName)
+	}
+	actualNewName, err := j.destMeta.GetTableNameById(newDestId)
+	if err != nil {
+		return "", "", err
+	}
+	if actualNewName == "" {
+		return "", "", xerror.Errorf(xerror.Normal,
+			"mapped dest new table id %d for src table %d (%s) not found on target",
+			newDestId, r.NewTableId, r.NewTableName)
+	}
+
+	originMatches, err := j.destTableNameMatches(actualOriginName, r.OriginTableName)
+	if err != nil {
+		return "", "", err
+	}
+	newMatches, err := j.destTableNameMatches(actualNewName, r.NewTableName)
+	if err != nil {
+		return "", "", err
+	}
+
+	if originMatches && newMatches {
+		j.clearReplaceTableConflict()
+		return actualNewName, actualOriginName, nil
+	}
+
+	if r.SwapTable || !newMatches {
+		if !originMatches {
+			if existingId, existingName, exists, err := j.findLiveDestTableByName(r.OriginTableName); err != nil {
+				return "", "", err
+			} else if exists && existingId != originDestId {
+				if _, managed := j.findManagedSrcTableByDestId(existingId); !managed {
+					j.recordReplaceTableConflict(commitSeq, r.OriginTableId, r.OriginTableName, originDestId, existingId)
+				}
+				return "", "", j.ownershipConflict("REPLACE", r.OriginTableId, originDestId, existingId, existingName,
+					"refuse to replace target table %s (id %d) with %s (swap=%t): conflicts with mapped origin table %s (id %d)",
+					existingName, existingId, actualNewName, r.SwapTable, actualOriginName, originDestId)
+			}
+		}
+		if !newMatches {
+			if existingId, existingName, exists, err := j.findLiveDestTableByName(r.NewTableName); err != nil {
+				return "", "", err
+			} else if exists && existingId != newDestId {
+				if _, managed := j.findManagedSrcTableByDestId(existingId); !managed {
+					j.recordReplaceTableConflict(commitSeq, r.NewTableId, r.NewTableName, newDestId, existingId)
+				}
+				return "", "", j.ownershipConflict("REPLACE", r.NewTableId, newDestId, existingId, existingName,
+					"refuse to replace target table %s (id %d) with %s (swap=%t): conflicts with mapped new table %s (id %d)",
+					existingName, existingId, actualOriginName, r.SwapTable, actualNewName, newDestId)
+			}
+		}
+		return "", "", xerror.Errorf(xerror.Normal,
+			"dest table names mismatch for replace (swap=%t): origin id %d is %q (binlog %q), new id %d is %q (binlog %q)",
+			r.SwapTable, originDestId, actualOriginName, r.OriginTableName, newDestId, actualNewName, r.NewTableName)
+	}
+
+	// Non-swap REPLACE after a skipped RENAME on OriginTableId: refuse if target already has a
+	// conflicting table named r.OriginTableName.
+	if existingId, existingName, exists, err := j.findLiveDestTableByName(r.OriginTableName); err != nil {
+		return "", "", err
+	} else if exists && existingId != originDestId {
+		// The old table still occupies the public name. A direct RENAME
+		// would collide even though the job owns it.
+		if retained, err := j.matchesRetainedDestTable(existingId, existingName); err != nil {
+			return "", "", err
+		} else if retained {
+			return "", "", errRetainedReplaceTarget
+		}
+		if _, managed := j.findManagedSrcTableByDestId(existingId); !managed {
+			j.recordReplaceTableConflict(commitSeq, r.OriginTableId, r.OriginTableName, originDestId, existingId)
+		}
+		return "", "", j.ownershipConflict("REPLACE", r.OriginTableId, originDestId, existingId, existingName,
+			"refuse to replace target table %s (id %d) with %s: conflicts with mapped origin table %s (id %d)",
+			existingName, existingId, actualNewName, actualOriginName, originDestId)
+	}
+
+	expectedOriginName := j.progress.TableNameMapping[r.OriginTableId]
+	expectedMatches := false
+	if expectedOriginName != "" {
+		expectedMatches, err = j.destTableNameMatches(actualOriginName, expectedOriginName)
+		if err != nil {
+			return "", "", err
+		}
+	}
+	if !expectedMatches {
+		return "", "", j.ownershipConflict("REPLACE", r.OriginTableId, originDestId, originDestId, actualOriginName,
+			"dest origin table id %d has unexpected name %q for replace (src id %d, binlog %q, mapped %q)",
+			originDestId, actualOriginName, r.OriginTableId, r.OriginTableName, expectedOriginName)
+	}
+
+	j.clearReplaceTableConflict()
+	log.Infof("align skipped rename on dest origin table %s -> %s (id %d) before non-swap replace with %s",
+		actualOriginName, r.OriginTableName, originDestId, actualNewName)
+	if err := j.IDest.RenameTableWithName(actualOriginName, r.OriginTableName); err != nil {
+		return "", "", err
+	}
+	j.destMeta.ClearTablesCache()
+	return actualNewName, r.OriginTableName, nil
+}
+
+// startSwapReplacePartialSync safely launches a partial snapshot for the unsynced side of a
+// swap=true REPLACE_TABLE when the other table was already synced past commitSeq. It verifies
+// target name ownership under target FE case-sensitivity rules: refuses unmanaged independent
+// tables (persisting ReplaceTableConflict), falls back to DBFullSync with PendingDropDestTables
+// on managed-table collisions, and otherwise preserves oldDestTableId/oldDestTableName with
+// renamed=true so PersistRestoreInfo protects against concurrent independent tables and drops
+// the obsolete old managed table.
+func (j *Job) startSwapReplacePartialSync(commitSeq, targetSrcId, otherSrcId int64, targetTableName string) error {
+	var oldDestTableId int64
+	var oldDestTableName string
+	if mappedId, ok := j.progress.TableMapping[targetSrcId]; ok && mappedId > 0 {
+		actualOldName, err := j.destMeta.GetTableNameById(mappedId)
+		if err != nil {
+			return err
+		}
+		if actualOldName != "" {
+			oldDestTableId = mappedId
+			oldDestTableName = actualOldName
+		}
+	}
+
+	existingId, existingName, exists, err := j.findLiveDestTableByName(targetTableName)
+	if err != nil {
+		return err
+	}
+	if exists && existingId != 0 && existingId != oldDestTableId {
+		if conflictingSrcId, managed := j.findManagedSrcTableByDestId(existingId); managed {
+			j.addPendingDropDestTable(oldDestTableId, oldDestTableName)
+			j.addPendingDropDestTable(existingId, existingName)
+			if err := j.recordPendingDropDestTableBySrcId(otherSrcId); err != nil {
+				return err
+			}
+			j.clearReplaceTableConflict()
+			info := fmt.Sprintf("force full sync, since swap replace table %d -> %s conflicts with managed target table %s (dest id %d, src id %d)",
+				targetSrcId, targetTableName, existingName, existingId, conflictingSrcId)
+			log.Warnf("%s", info)
+			j.progress.GuardReplaceRestore = true
+			return j.NewSnapshot(commitSeq, info)
+		}
+		j.recordReplaceTableConflict(commitSeq, targetSrcId, targetTableName, oldDestTableId, existingId)
+		return j.ownershipConflict("SWAP_REPLACE", targetSrcId, oldDestTableId, existingId, existingName,
+			"refuse to partial sync swap-replaced table %d to %s: unmanaged target table %s (id %d) already exists and differs from mapped dest id %d",
+			targetSrcId, targetTableName, existingName, existingId, oldDestTableId)
+	}
+
+	j.clearReplaceTableConflict()
+	log.Infof("force new partial snapshot for swap-replaced table %d as %s (old dest table %s:%d), commit seq: %d",
+		targetSrcId, targetTableName, oldDestTableName, oldDestTableId, commitSeq)
+	return j.newPartialSnapshotWithMeta(targetSrcId, targetTableName, nil, true, false,
+		true, oldDestTableId, oldDestTableName, nil)
+}
+
+// cleanupReplacedOriginDestTable drops the verified old destination table of OriginTableId and
+// removes its stale mappings when a non-swap REPLACE_TABLE is filtered because one side was
+// already synced past commitSeq.
+func (j *Job) cleanupReplacedOriginDestTable(r *record.ReplaceTableRecord) error {
+	if destTableId, ok := j.progress.TableMapping[r.OriginTableId]; ok && destTableId > 0 {
+		newDestId := j.progress.TableMapping[r.NewTableId]
+		if destTableId != newDestId {
+			dropRec := &record.DropTable{
+				TableId:   r.OriginTableId,
+				TableName: r.OriginTableName,
+			}
+			actualName, alreadyGone, err := j.ResolveDestDropTableName(dropRec)
+			if err != nil {
+				return err
+			}
+			if !alreadyGone {
+				log.Infof("drop replaced origin dest table %s (id %d) for src table %d after non-swap replace filtered",
+					actualName, destTableId, r.OriginTableId)
+				if err := j.IDest.DropTable(actualName, false); err != nil {
+					return xerror.Wrapf(err, xerror.Normal, "drop replaced origin dest table %s (id %d)", actualName, destTableId)
+				}
+				j.destMeta.ClearTablesCache()
+			}
+		}
+		delete(j.progress.TableMapping, r.OriginTableId)
+		delete(j.progress.TableNameMapping, r.OriginTableId)
+	}
+	delete(j.progress.TableCommitSeqMap, r.OriginTableId)
+	return nil
+}
+
+// HandleReplaceTableRecord executes a REPLACE_TABLE binlog record. Shared by Job.handleReplaceTable
+// and pkg/ccr/handle.ReplaceTableHandle so both dispatch paths enforce identical target-table
+// ownership checks, conflict persistence, and obsolete-table cleanup.
+func (j *Job) HandleReplaceTableRecord(commitSeq int64, r *record.ReplaceTableRecord) error {
+	if j.SyncType == TableSync {
+		info := fmt.Sprintf("replace table %s with fullsync in table sync, reset src table id from %d to %d, swap: %t",
+			r.OriginTableName, r.OriginTableId, r.NewTableId, r.SwapTable)
+		log.Infof("%s", info)
+		return j.ResetSrcTableIdAndNewSnapshot(r.NewTableId, commitSeq, info)
+	}
+
+	if isAsyncMv, err := j.IsMaterializedViewTable(r.OriginTableId); err != nil {
+		return err
+	} else if isAsyncMv {
+		log.Warnf("skip replace table for materialized view table %d", r.OriginTableId)
+		return nil
+	}
+
+	if j.progress.SyncState == DBTablesIncrementalSync {
+		// if original table already committed, new partial snapshot with the new table
+		// if new table already committed, new partial snapshot with the original table
+		// if both table are committed, skip this binlog
+		originTableSynced := j.IsTableSyncedForReplace(r.OriginTableId, commitSeq)
+		newTableSynced := j.IsTableSyncedForReplace(r.NewTableId, commitSeq)
+		if originTableSynced && newTableSynced {
+			log.Infof("filter replace table binlog, both tables are synced, origin table %s id: %d, new table %s id: %d, commit seq: %d",
+				r.OriginTableName, r.OriginTableId, r.NewTableName, r.NewTableId, commitSeq)
+			return nil
+		} else if originTableSynced && !r.SwapTable {
+			log.Infof("filter replace table binlog, the origin table %s id %d already synced, commit seq: %d, swap = false",
+				r.OriginTableName, r.OriginTableId, commitSeq)
+			return j.cleanupReplacedOriginDestTable(r)
+		} else if originTableSynced && r.SwapTable {
+			return j.startSwapReplacePartialSync(commitSeq, r.NewTableId, r.OriginTableId, r.OriginTableName)
+		} else if newTableSynced && !r.SwapTable {
+			log.Infof("filter replace table binlog, the new table %s id %d already synced, commit seq: %d, swap = false",
+				r.NewTableName, r.NewTableId, commitSeq)
+			return j.cleanupReplacedOriginDestTable(r)
+		} else if newTableSynced && r.SwapTable {
+			return j.startSwapReplacePartialSync(commitSeq, r.OriginTableId, r.NewTableId, r.NewTableName)
+		}
+	}
+
+	fromName, toName, err := j.PrepareDestReplaceTables(commitSeq, r)
+	if err == errRetainedReplaceTarget {
+		return j.startGuardedReplaceFullSync(commitSeq, r, err.Error())
+	}
+	if err != nil {
+		return err
+	}
+	if err := j.IDest.ReplaceTable(fromName, toName, r.SwapTable); err != nil {
+		return err
+	}
+
+	j.destMeta.GetTables() // update id <=> name cache
+	if j.progress.TableNameMapping == nil {
+		j.progress.TableNameMapping = make(map[int64]string)
+	}
+	if r.SwapTable {
+		// keep table mapping
+		j.progress.TableNameMapping[r.OriginTableId] = r.NewTableName
+		j.progress.TableNameMapping[r.NewTableId] = r.OriginTableName
+	} else { // delete table1
+		j.progress.TableNameMapping[r.NewTableId] = r.OriginTableName
+		delete(j.progress.TableNameMapping, r.OriginTableId)
+		delete(j.progress.TableMapping, r.OriginTableId)
+		delete(j.progress.TableCommitSeqMap, r.OriginTableId)
+	}
 
 	return nil
 }
@@ -2883,76 +3839,12 @@ func (j *Job) handleReplaceTable(binlog *festruct.TBinlog) error {
 	log.Infof("handle replace table binlog, prevCommitSeq: %d, commitSeq: %d",
 		j.progress.PrevCommitSeq, j.progress.CommitSeq)
 
-	record, err := record.NewReplaceTableRecordFromJson(binlog.GetData())
+	r, err := record.NewReplaceTableRecordFromJson(binlog.GetData())
 	if err != nil {
 		return err
 	}
 
-	commitSeq := binlog.GetCommitSeq()
-	if j.SyncType == TableSync {
-		info := fmt.Sprintf("replace table %s with fullsync in table sync, reset src table id from %d to %d, swap: %t",
-			record.OriginTableName, record.OriginTableId, record.NewTableId, record.SwapTable)
-		log.Infof("%s", info)
-		return j.ResetSrcTableIdAndNewSnapshot(record.NewTableId, commitSeq, info)
-	}
-
-	if isAsyncMv, err := j.IsMaterializedViewTable(record.OriginTableId); err != nil {
-		return err
-	} else if isAsyncMv {
-		log.Warnf("skip replace table for materialized view table %d", record.OriginTableId)
-		return nil
-	}
-
-	if j.progress.SyncState == DBTablesIncrementalSync {
-		// if original table already committed, new partial snapshot with the new table
-		// if new table already committed, new partial snapshot with the original table
-		// if both table are committed, skip this binlog
-		originTableSynced := j.progress.TableCommitSeqMap[record.OriginTableId] >= commitSeq
-		newTableSynced := j.progress.TableCommitSeqMap[record.NewTableId] >= commitSeq
-		if originTableSynced && newTableSynced {
-			log.Infof("filter replace table binlog, both tables are synced, origin table %s id: %d, new table %s id: %d, commit seq: %d",
-				record.OriginTableName, record.OriginTableId, record.NewTableName, record.NewTableId, commitSeq)
-			return nil
-		} else if originTableSynced && !record.SwapTable {
-			log.Infof("filter replace table binlog, the origin table %s id %d already synced, commit seq: %d, swap = false",
-				record.OriginTableName, record.OriginTableId, commitSeq)
-			return nil
-		} else if originTableSynced && record.SwapTable {
-			log.Infof("force new partial snapshot, origin table %s id %d already synced, commit seq: %d",
-				record.OriginTableName, record.OriginTableId, commitSeq)
-			return j.NewPartialSnapshot(record.NewTableId, record.OriginTableName, nil, false, false)
-		} else if newTableSynced && !record.SwapTable {
-			log.Infof("filter replace table binlog, the new table %s id %d already synced, commit seq: %d, swap = false",
-				record.NewTableName, record.NewTableId, commitSeq)
-			return nil
-		} else if newTableSynced && record.SwapTable {
-			log.Infof("force new partial snapshot, new table %s id %d already synced, commit seq: %d",
-				record.NewTableName, record.NewTableId, commitSeq)
-			return j.NewPartialSnapshot(record.OriginTableId, record.NewTableName, nil, false, false)
-		}
-	}
-
-	toName := record.OriginTableName
-	fromName := record.NewTableName
-	if err := j.IDest.ReplaceTable(fromName, toName, record.SwapTable); err != nil {
-		return err
-	}
-
-	j.destMeta.GetTables() // update id <=> name cache
-	if j.progress.TableNameMapping == nil {
-		j.progress.TableNameMapping = make(map[int64]string)
-	}
-	if record.SwapTable {
-		// keep table mapping
-		j.progress.TableNameMapping[record.OriginTableId] = record.NewTableName
-		j.progress.TableNameMapping[record.NewTableId] = record.OriginTableName
-	} else { // delete table1
-		j.progress.TableNameMapping[record.NewTableId] = record.OriginTableName
-		delete(j.progress.TableNameMapping, record.OriginTableId)
-		delete(j.progress.TableMapping, record.OriginTableId)
-	}
-
-	return nil
+	return j.HandleReplaceTableRecord(binlog.GetCommitSeq(), r)
 }
 
 func (j *Job) handleModifyTableAddOrDropInvertedIndices(binlog *festruct.TBinlog) error {
@@ -3317,6 +4209,14 @@ func (j *Job) handleBinlog(binlog *festruct.TBinlog) (error, bool) {
 		return nil, true
 	}
 
+	// Sync again the not continuous partitions of the committed upsert, outside handleUpsertWithRetry: a meta error
+	// of it must not handle the committed upsert again
+	if j.progress.CcrResync != nil {
+		if err := j.startCcrResync(); err != nil {
+			return err, false
+		}
+	}
+
 	// Step 2: check job state, if not incrementalSync, such as DBPartialSync, break
 	if !j.isIncrementalSync() {
 		log.Tracef("job state is not incremental sync, back to run loop, job state: %s", j.progress.SyncState)
@@ -3444,13 +4344,26 @@ func (j *Job) isDropRollupCommitted(record *record.DropRollup) (bool, error) {
 	return true, nil
 }
 
-func (j *Job) isRenameTableCommitted(record *record.RenameTable) (bool, error) {
-	showResult, err := j.destMeta.ShowTables()
-	if err != nil {
+func (j *Job) isRenameTableCommitted(r *record.RenameTable) (bool, error) {
+	if j.SyncType != DBSync || r.NewTableName == "" {
+		return false, nil
+	}
+	// A retained or independent table may already occupy the new name.
+	// Never reconstruct the expected ID from that name on an ambiguous retry.
+	id, name, found, err := j.findLiveDestTableByName(r.NewTableName)
+	if err != nil || !found {
 		return false, err
 	}
+	expected := j.progress.TableMapping[r.TableId]
+	if expected <= 0 || id != expected {
+		return false, j.ownershipConflict("RENAME", r.TableId, expected, id, name,
+			"cannot confirm RENAME of source table %d: target %s has id %d, mapped id %d",
+			r.TableId, name, id, expected)
+	}
 
-	return utils.Contains(showResult, record.NewTableName), nil
+	// The FE committed the rename but the original reply never arrived.
+	j.recordTableRename(r)
+	return true, nil
 }
 
 func (j *Job) isModifyTableInvertedIndicesCommitted(record *record.ModifyTableAddOrDropInvertedIndices) (bool, error) {
@@ -3642,15 +4555,13 @@ func (j *Job) determineBinlogState(binlog *festruct.TBinlog) (bool, error) {
 
 	if binlogType == festruct.TBinlogType_REPLACE_TABLE {
 		// Only reached when the REPLACE_TABLE handle of pkg/ccr/handle is not registered;
-		// ccr_syncer always registers it, see ReplaceTableHandle.IsBinlogCommitted. Keep both
-		// in sync.
-		if j.SyncType == TableSync {
-			// A table sync job only switches to the new src table id and starts a full sync,
-			// it changes nothing in the dest cluster, so handle the binlog again.
-			return false, nil
+		// ccr_syncer always registers it, see ReplaceTableHandle.IsBinlogCommitted. Both share
+		// IsReplaceTableBinlogCommitted.
+		r, err := record.NewReplaceTableRecordFromJson(binlog.GetData())
+		if err != nil {
+			return false, err
 		}
-		// We can't determine whether the binlog is committed or not, trigger full sync.
-		return true, j.NewSnapshot(commitSeq, "the REPLACE_TABLE binlog state is unknown")
+		return j.IsReplaceTableBinlogCommitted(commitSeq, r)
 	}
 
 	switch binlogType {
@@ -3682,6 +4593,10 @@ func (j *Job) determineBinlogState(binlog *festruct.TBinlog) (bool, error) {
 		renameTable, err := record.NewRenameTableFromJson(binlog.GetData())
 		if err != nil {
 			return false, err
+		}
+		// A newer snapshot may already cover this rename and subsequent DDL.
+		if j.IsBinlogCommitted(renameTable.TableId, commitSeq) {
+			return true, nil
 		}
 		return j.isRenameTableCommitted(renameTable)
 	case festruct.TBinlogType_RENAME_PARTITION:
@@ -3913,6 +4828,16 @@ func (j *Job) incrementalSyncInternal() error {
 		return nil
 	}
 
+	// A resync persisted with a commit, not started before a restart or a failed tick. After the skip the user
+	// required: a full sync covers the resync, and it is the way out of a resync that cannot be started
+	if j.progress.CcrResync != nil {
+		if err := j.startCcrResync(); err != nil {
+			return err
+		} else if !j.isIncrementalSync() {
+			return nil
+		}
+	}
+
 	// Step 1: get binlog
 	log.Trace("start incremental sync")
 	src := &j.Src
@@ -4015,6 +4940,9 @@ func (j *Job) dbTablesIncrementalSync() error {
 }
 
 func (j *Job) dbSync() error {
+	if j.isIncrementalSync() && j.progress.IsDone() {
+		j.retryCreateCleanup()
+	}
 	switch j.progress.SyncState {
 	case DBFullSync:
 		log.Trace("run db full sync")
@@ -4142,24 +5070,38 @@ func (j *Job) run() {
 				break
 			}
 
-			err := j.sync()
-			if err == nil {
-				j.errStats.recordSuccess(time.Now())
-				break
-			}
-
-			// Use debug level for context.Canceled (normal deletion flow)
-			if errors.Is(err, context.Canceled) {
-				log.Debugf("job sync cancelled, job: %s", j.Name)
-			} else {
-				log.Warnf("job sync failed, job: %s, err: %+v", j.Name, err)
-			}
-			panicError = j.handleError(j.Name, err)
-			if !errors.Is(err, context.Canceled) {
-				j.errStats.recordFailure(err, panicError != nil, time.Now())
-			}
+			panicError = j.runSyncRound()
 		}
 	}
+}
+
+// runSyncRound records the outcome of one tick and returns only fatal errors.
+func (j *Job) runSyncRound() error {
+	err := j.sync()
+	j.lock.Lock()
+	syncedSeq := j.progress.PrevCommitSeq
+	var pendingSeq int64
+	if j.isIncrementalSync() && j.progress.CommitSeq > syncedSeq {
+		pendingSeq = j.progress.CommitSeq
+	}
+	j.lock.Unlock()
+
+	if err == nil {
+		j.errStats.recordSuccess(time.Now(), syncedSeq)
+		return nil
+	}
+
+	// Use debug level for context.Canceled (normal deletion flow)
+	if errors.Is(err, context.Canceled) {
+		log.Debugf("job sync cancelled, job: %s", j.Name)
+	} else {
+		log.Warnf("job sync failed, job: %s, err: %+v", j.Name, err)
+	}
+	panicError := j.handleError(j.Name, err)
+	if !errors.Is(err, context.Canceled) {
+		j.errStats.recordFailureAt(err, panicError != nil, time.Now(), pendingSeq)
+	}
+	return panicError
 }
 
 func (j *Job) NewSnapshot(commitSeq int64, fullSyncInfo string) error {
@@ -4172,6 +5114,10 @@ func (j *Job) NewSnapshot(commitSeq int64, fullSyncInfo string) error {
 
 	j.progress.PartialSyncData = nil
 	j.progress.TableAliases = nil
+	j.progress.ReplaceTableConflict = nil
+	// the full sync covers a pending resync of not continuous partitions, e.g. the one handleError makes for a meta
+	// error of startCcrResync
+	j.progress.CcrResync = nil
 	j.progress.SyncId += 1
 	switch j.SyncType {
 	case TableSync:
@@ -4221,6 +5167,11 @@ func (j *Job) ResetSrcTableIdAndNewSnapshot(tableId int64, commitSeq int64, full
 // If the replace is true, the restore task will load data into a new table and replaces the old
 // one when restore finished. So replace requires whole table partial sync.
 func (j *Job) NewPartialSnapshot(tableId int64, table string, partitions []string, replace, isView bool) error {
+	return j.newPartialSnapshotWithMeta(tableId, table, partitions, replace, isView, false, 0, "", nil)
+}
+
+func (j *Job) newPartialSnapshotWithMeta(tableId int64, table string, partitions []string, replace, isView bool,
+	renamed bool, oldDestTableId int64, oldDestTableName string, expectedPartitionIds map[string]int64) error {
 	if !isView && j.SyncType == TableSync && table != j.Src.Table {
 		return xerror.Errorf(xerror.Normal,
 			"partial sync table name is not equals to the source name %s, table: %s, sync type: table", j.Src.Table, table)
@@ -4234,11 +5185,20 @@ func (j *Job) NewPartialSnapshot(tableId int64, table string, partitions []strin
 	// The binlog of commitSeq will be skipped once the partial snapshot finished.
 	commitSeq := j.progress.CommitSeq
 
+	var copiedExpected map[string]int64
+	if len(expectedPartitionIds) > 0 {
+		copiedExpected = utils.CopyMap(expectedPartitionIds)
+	}
+
 	syncData := &JobPartialSyncData{
-		TableId:    tableId,
-		Table:      table,
-		IsView:     isView,
-		Partitions: partitions,
+		TableId:              tableId,
+		Table:                table,
+		IsView:               isView,
+		Partitions:           partitions,
+		Renamed:              renamed,
+		OldDestTableId:       oldDestTableId,
+		OldDestTableName:     oldDestTableName,
+		ExpectedPartitionIds: copiedExpected,
 	}
 	j.progress.PartialSyncData = syncData
 	j.progress.TableAliases = nil

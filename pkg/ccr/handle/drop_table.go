@@ -35,31 +35,35 @@ func (h *DropTableHandle) Handle(j *ccr.Job, commitSeq int64, dropTable *record.
 		}
 	}
 
-	tableName := dropTable.TableName
-	// deprecated, `TableName` has been added after doris 2.0.0
-	if tableName == "" {
-		dirtySrcTables := j.GetSrcMeta().DirtyGetTables()
-		srcTable, ok := dirtySrcTables[dropTable.TableId]
-		if !ok {
-			return xerror.Errorf(xerror.Normal, "table not found, tableId: %d", dropTable.TableId)
-		}
-
-		tableName = srcTable.Name
-	}
-
 	if dropTable.IsView {
+		tableName := dropTable.TableName
+		// deprecated, `TableName` has been added after doris 2.0.0
+		if tableName == "" {
+			dirtySrcTables := j.GetSrcMeta().DirtyGetTables()
+			srcTable, ok := dirtySrcTables[dropTable.TableId]
+			if !ok {
+				return xerror.Errorf(xerror.Normal, "table not found, tableId: %d", dropTable.TableId)
+			}
+			tableName = srcTable.Name
+		}
 		if err := j.IDest.DropView(tableName); err != nil {
 			return xerror.Wrapf(err, xerror.Normal, "drop view %s", tableName)
 		}
 	} else {
-		if err := j.IDest.DropTable(tableName, true); err != nil {
-			// In apache/doris/common/ErrorCode.java
-			//
-			// ERR_WRONG_OBJECT(1347, new byte[]{'H', 'Y', '0', '0', '0'}, "'%s.%s' is not %s. %s.")
-			if !strings.Contains(err.Error(), "is not TABLE") {
-				return xerror.Wrapf(err, xerror.Normal, "drop table %s", tableName)
-			} else if err = j.IDest.DropView(tableName); err != nil { // retry with drop view.
-				return xerror.Wrapf(err, xerror.Normal, "drop view %s", tableName)
+		tableName, alreadyGone, err := j.ResolveDestDropTableName(dropTable)
+		if err != nil {
+			return err
+		}
+		if !alreadyGone {
+			if err := j.IDest.DropTable(tableName, true); err != nil {
+				// In apache/doris/common/ErrorCode.java
+				//
+				// ERR_WRONG_OBJECT(1347, new byte[]{'H', 'Y', '0', '0', '0'}, "'%s.%s' is not %s. %s.")
+				if !strings.Contains(err.Error(), "is not TABLE") {
+					return xerror.Wrapf(err, xerror.Normal, "drop table %s", tableName)
+				} else if err = j.IDest.DropView(tableName); err != nil { // retry with drop view.
+					return xerror.Wrapf(err, xerror.Normal, "drop view %s", tableName)
+				}
 			}
 		}
 	}
@@ -68,5 +72,6 @@ func (h *DropTableHandle) Handle(j *ccr.Job, commitSeq int64, dropTable *record.
 	j.GetDestMeta().ClearTablesCache()
 	delete(j.GetJobProgress().TableNameMapping, dropTable.TableId)
 	delete(j.GetJobProgress().TableMapping, dropTable.TableId)
+	delete(j.GetJobProgress().TableCommitSeqMap, dropTable.TableId)
 	return nil
 }

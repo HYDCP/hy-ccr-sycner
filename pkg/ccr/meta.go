@@ -17,12 +17,14 @@
 package ccr
 
 import (
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -111,6 +113,12 @@ type Meta struct {
 
 	// fetchBackendsFn replaces the FE query in UpdateBackends; tests only, nil in production.
 	fetchBackendsFn func() ([]*base.Backend, string, error)
+
+	// Cached FE lower_case_table_names setting (immutable after cluster initialization).
+	lowerCaseLock              sync.Mutex
+	lowerCaseTableNamesLoaded  bool
+	lowerCaseTableNames        int
+	fetchLowerCaseTableNamesFn func() (int, error) // tests only, nil in production
 }
 
 func NewMeta(spec *base.Spec) *Meta {
@@ -1393,6 +1401,102 @@ func (m *Meta) isFEBinlogFeature() (bool, error) {
 	}
 
 	return isEnabled, nil
+}
+
+// IsTableNameCaseInsensitive reports whether this FE treats table names case-insensitively
+// (lower_case_table_names == 1 or 2). The value is immutable after Doris cluster initialization
+// and cached after the first successful query.
+func (m *Meta) IsTableNameCaseInsensitive() (bool, error) {
+	mode, err := m.GetLowerCaseTableNames()
+	if err != nil {
+		return false, err
+	}
+	return mode != 0, nil
+}
+
+// GetLowerCaseTableNames queries and caches the FE's lower_case_table_names setting
+// (0: case-sensitive, 1: lowercase & case-insensitive, 2: preserve case & case-insensitive).
+func (m *Meta) GetLowerCaseTableNames() (int, error) {
+	m.lowerCaseLock.Lock()
+	defer m.lowerCaseLock.Unlock()
+
+	if m.lowerCaseTableNamesLoaded {
+		return m.lowerCaseTableNames, nil
+	}
+
+	fetch := m.fetchLowerCaseTableNamesFn
+	if fetch == nil {
+		fetch = m.queryLowerCaseTableNames
+	}
+	mode, err := fetch()
+	if err != nil {
+		return 0, err
+	}
+	m.lowerCaseTableNames = mode
+	m.lowerCaseTableNamesLoaded = true
+	return mode, nil
+}
+
+func (m *Meta) queryLowerCaseTableNames() (int, error) {
+	db, err := m.Connect()
+	if err != nil {
+		return 0, err
+	}
+	return queryLowerCaseTableNamesFromDB(db)
+}
+
+func queryLowerCaseTableNamesFromDB(db *sql.DB) (int, error) {
+	// Prefer SHOW VARIABLES: Doris persists the cluster-wide lower_case_table_names value in
+	// GlobalVariable and exposes it uniformly across FEs.
+	if val, found, err := queryFeConfigValue(db, "SHOW VARIABLES LIKE 'lower_case_table_names'"); err != nil {
+		return 0, err
+	} else if found {
+		return parseLowerCaseTableNames(val)
+	}
+
+	// Fallback for FEs that only expose it via ADMIN SHOW FRONTEND CONFIG.
+	if val, found, err := queryFeConfigValue(db, "ADMIN SHOW FRONTEND CONFIG LIKE 'lower_case_table_names'"); err != nil {
+		return 0, err
+	} else if found {
+		return parseLowerCaseTableNames(val)
+	}
+
+	// Apache Doris default is 0 (case-sensitive).
+	return 0, nil
+}
+
+func queryFeConfigValue(db *sql.DB, query string) (string, bool, error) {
+	rows, err := db.Query(query)
+	if err != nil {
+		return "", false, xerror.Wrap(err, xerror.Normal, query)
+	}
+	defer rows.Close()
+
+	var value string
+	found := false
+	if rows.Next() {
+		rowParser := utils.NewRowParser()
+		if err := rowParser.Parse(rows); err != nil {
+			return "", false, xerror.Wrapf(err, xerror.Normal, query)
+		}
+		value, err = rowParser.GetString("Value")
+		if err != nil {
+			return "", false, xerror.Wrap(err, xerror.Normal, query)
+		}
+		found = true
+	}
+	if err := rows.Err(); err != nil {
+		return "", false, xerror.Wrap(err, xerror.Normal, query)
+	}
+	return value, found, nil
+}
+
+func parseLowerCaseTableNames(val string) (int, error) {
+	mode, err := strconv.Atoi(strings.TrimSpace(val))
+	if err != nil {
+		return 0, xerror.Wrapf(err, xerror.Normal, "parse lower_case_table_names value %q", val)
+	}
+	return mode, nil
 }
 
 func (m *Meta) checkBEsBinlogFeature() error {

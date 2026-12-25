@@ -49,7 +49,7 @@ func TestJobErrorStatsStreak(t *testing.T) {
 	}, status.RecentErrors)
 
 	// A successful round ends the streak but keeps the last error for diagnosis.
-	stats.recordSuccess(at(3_000))
+	stats.recordSuccess(at(3_000), 0)
 	status = stats.get()
 	require.Zero(t, status.ConsecutiveFailures)
 	require.Zero(t, status.FirstFailureAt)
@@ -84,6 +84,28 @@ func TestJobErrorStatsCommitSeqAdvanceCountsAsSuccess(t *testing.T) {
 	require.Equal(t, int64(2_000), status.LastSuccessAt)
 }
 
+func TestJobErrorStatsConflictCoverage(t *testing.T) {
+	var stats jobErrorStats
+	stats.observeCommitSeq(100, time.UnixMilli(500))
+	stats.recordFailureAt(errManualIntervention, false, time.UnixMilli(1000), 102)
+	stats.recordFailureAt(errors.New("lookup failed"), false, time.UnixMilli(2000), 102)
+
+	// Advancing only partway to the blocked DDL cannot end the streak.
+	stats.observeCommitSeq(101, time.UnixMilli(3000))
+	require.Equal(t, int64(2), stats.get().ConsecutiveFailures)
+	require.Equal(t, int64(1000), stats.get().FirstFailureAt)
+
+	// One sync round may commit 102 and fail on 103 without an intervening
+	// successful round. The new failure and its rollback must stand alone.
+	stats.observeCommitSeq(102, time.UnixMilli(4000))
+	stats.recordFailureAt(errors.New("connection reset"), false, time.UnixMilli(5000), 103)
+	require.Equal(t, int64(1), stats.get().ConsecutiveFailures)
+	require.Equal(t, int64(5000), stats.get().FirstFailureAt)
+	stats.recordSuccess(time.UnixMilli(6000), 102)
+	require.Zero(t, stats.get().ConsecutiveFailures)
+	require.Zero(t, stats.get().FirstFailureAt)
+}
+
 func TestUpdateJobStatusObservesSyncedCommitSeq(t *testing.T) {
 	job := &Job{Name: "stats_job", progress: &JobProgress{PrevCommitSeq: 100}}
 	job.updateJobStatus()
@@ -110,7 +132,7 @@ func TestJobErrorStatsMergesRepeatedErrors(t *testing.T) {
 	stats.recordFailure(xerror.Errorf(xerror.FE, "connect fe timeout"), false, time.UnixMilli(4_000))
 	stats.recordFailure(timeout(), false, time.UnixMilli(5_000))
 	// A success in between ends the streak, so the same error starts a new entry.
-	stats.recordSuccess(time.UnixMilli(6_000))
+	stats.recordSuccess(time.UnixMilli(6_000), 0)
 	stats.recordFailure(timeout(), false, time.UnixMilli(7_000))
 	stats.recordFailure(timeout(), false, time.UnixMilli(8_000))
 
@@ -160,7 +182,7 @@ func TestJobErrorStatsConcurrentReaders(t *testing.T) {
 			for i := 0; i < 200; i++ {
 				job.errStats.recordFailure(fmt.Errorf("writer %d error %d", w, i), i%50 == 0, time.Now())
 				job.errStats.observeCommitSeq(int64(i), time.Now())
-				job.errStats.recordSuccess(time.Now())
+				job.errStats.recordSuccess(time.Now(), 0)
 			}
 		}(w)
 		go func() {
@@ -194,7 +216,7 @@ func TestJobStatusErrorJSON(t *testing.T) {
 		"binlog_gap_suspected":false,"consecutive_failures":0,"panicked":false}`, string(data))
 
 	job.errStats.recordFailure(xerror.Errorf(xerror.Meta, "table not found"), false, time.UnixMilli(1_000))
-	job.errStats.recordSuccess(time.UnixMilli(2_000))
+	job.errStats.recordSuccess(time.UnixMilli(2_000), 0)
 	job.errStats.recordFailure(xerror.Panicf(xerror.Normal, "bad state"), true, time.UnixMilli(3_000))
 	data, err = json.Marshal(job.Status())
 	require.NoError(t, err)
