@@ -21,6 +21,8 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/selectdb/ccr_syncer/pkg/storage"
 )
 
 // The job json stored in the meta db carries the src/dest passwords. When it
@@ -47,6 +49,47 @@ func TestNewJobFromJsonErrorDoesNotLeakJson(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), "unmarshal job json failed") {
 				t.Fatalf("error lost its context: %s", err.Error())
+			}
+		})
+	}
+}
+
+type brokenJobDB struct {
+	storage.DB
+	data string
+}
+
+func (db brokenJobDB) GetJobInfo(string) (string, error) { return db.data, nil }
+
+func TestRecoverJobJSONDiagnostics(t *testing.T) {
+	const prefix = `{"name":"订单","src":{"password":"source-secret"},"dest":{"password":"dest-secret"}`
+	const nested = `{"src":{"password":"source-secret","port":9030`
+	for _, tc := range []struct {
+		name, data string
+		offset     int
+		want       []string
+	}{
+		{"truncated", prefix, len(prefix), []string{"unexpected end of JSON input"}},
+		{"invalid character", prefix + ",}", len(prefix) + 2, []string{"invalid character"}},
+		{"nested type mismatch", nested + `},"dest":{"password":"dest-secret"}}`, len(nested), []string{"field=src.port", "cannot unmarshal number", "type string"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			jm := NewJobManager(brokenJobDB{data: tc.data}, nil, "")
+			err := jm.Recover([]string{"sync_order"})
+			if err == nil {
+				t.Fatal("expected recovery to fail")
+			}
+			for _, msg := range []string{err.Error(), fmt.Sprintf("%+v", err)} {
+				for _, s := range append(tc.want, `job_name="sync_order"`, fmt.Sprintf("json_length=%d, error_offset=%d", len(tc.data), tc.offset)) {
+					if !strings.Contains(msg, s) {
+						t.Errorf("missing %q in %s", s, msg)
+					}
+				}
+				for _, secret := range []string{"source-secret", "dest-secret", `"password":`} {
+					if strings.Contains(msg, secret) {
+						t.Fatal("job data leaked in diagnostic")
+					}
+				}
 			}
 		})
 	}
