@@ -121,7 +121,7 @@ func (jm *JobManager) Recover(jobNames []string) error {
 		if jobInfo, err := jm.db.GetJobInfo(jobName); err != nil {
 			return err
 		} else if job, err := NewJobFromJson(jobInfo, jm.db, jm.factory); err != nil {
-			return err
+			return xerror.Wrapf(err, xerror.Normal, "recover job failed, job_name=%q", jobName)
 		} else {
 			jobs = append(jobs, job)
 		}
