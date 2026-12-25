@@ -1800,27 +1800,42 @@ func (j *Job) fullSyncWithPermit() error {
 					if _, active := activeDestIds[pending.DestTableId]; active {
 						continue
 					}
-					actualName, err := j.destMeta.GetTableNameById(pending.DestTableId)
+					// DROP is name-based. Re-read the live ID, name and type together
+					// before each drop, including retries after a lost reply.
+					tables, err := j.destMeta.GetTables()
 					if err != nil {
 						return err
 					}
-					if actualName == "" {
+					actual, exists := tables[pending.DestTableId]
+					if !exists {
 						continue
 					}
-					pendingNameMatches, err := j.destTableNameMatches(actualName, pending.DestTableName)
+					if actual == nil || actual.Id != pending.DestTableId || actual.Name == "" {
+						return xerror.Errorf(xerror.Normal, "invalid metadata for pending drop of dest id %d", pending.DestTableId)
+					}
+					pendingNameMatches, err := j.destTableNameMatches(actual.Name, pending.DestTableName)
 					if err != nil {
 						return err
 					}
 					if !pendingNameMatches {
 						log.Warnf("skip dropping pending obsolete dest table id %d after full sync: actual name %q differs from recorded %q",
-							pending.DestTableId, actualName, pending.DestTableName)
+							pending.DestTableId, actual.Name, pending.DestTableName)
 						continue
 					}
-					log.Infof("fullsync drop obsolete managed dest table %s (id %d) after fallback full sync",
-						actualName, pending.DestTableId)
-					if err := j.IDest.DropTable(actualName, false); err != nil {
-						return xerror.Wrapf(err, xerror.Normal, "drop obsolete managed dest table %s (id %d)", actualName, pending.DestTableId)
+					switch actual.Type {
+					case record.TableTypeView:
+						err = j.IDest.DropView(actual.Name)
+					case record.TableTypeOlap:
+						err = j.IDest.DropTable(actual.Name, false)
+					default:
+						return xerror.Errorf(xerror.Normal, "refuse to drop obsolete dest object %s (id %d) of unknown type %q",
+							actual.Name, actual.Id, actual.Type)
 					}
+					if err != nil {
+						return xerror.Wrapf(err, xerror.Normal, "drop obsolete managed dest %s %s (id %d)", actual.Type, actual.Name, actual.Id)
+					}
+					log.Infof("fullsync dropped obsolete managed dest %s %s (id %d) after fallback full sync",
+						actual.Type, actual.Name, actual.Id)
 					j.destMeta.ClearTablesCache()
 				}
 				j.progress.PendingDropDestTables = nil
