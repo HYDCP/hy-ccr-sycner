@@ -654,7 +654,7 @@ func (j *Job) handlePartialSyncTableNotFound() error {
 			if retained, err := j.matchesRetainedDestTable(existingId, existingName); err != nil {
 				return err
 			} else if !retained {
-				return xerror.Errorf(xerror.Normal,
+				return j.ownershipConflict("PARTIAL_RENAME", tableId, oldDestTableId, existingId, existingName,
 					"cannot partial sync renamed table %d (%s -> %s): unmanaged target table %s (id %d) already exists and differs from mapped target id %d (manual intervention required)",
 					tableId, table, newTableName, existingName, existingId, oldDestTableId)
 			}
@@ -1074,7 +1074,11 @@ func (j *Job) partialSync() error {
 								log.Warnf("%s", info)
 								return j.NewSnapshot(j.progress.CommitSeq, info)
 							}
-							return xerror.Errorf(xerror.Normal,
+							expectedID := j.progress.TableMapping[tableId]
+							if expectedID == 0 {
+								expectedID = oldDestTableId
+							}
+							return j.ownershipConflict("PARTIAL_RESTORE", tableId, expectedID, existingId, existingName,
 								"refuse to replace unmanaged target table %s (id %d) during partial sync of src table %d (old dest id %d, manual intervention required)",
 								existingName, existingId, tableId, oldDestTableId)
 						}
@@ -1149,7 +1153,7 @@ func (j *Job) partialSync() error {
 						return err
 					}
 					if !oldNameMatches {
-						return xerror.Errorf(xerror.Normal,
+						return j.ownershipConflict("PARTIAL_DROP", tableId, oldDestTableId, oldDestTableId, actualOldName,
 							"refuse to drop old target table id %d after rename partial sync: actual name %q, expected %q, new target %q",
 							oldDestTableId, actualOldName, oldDestTableName, targetName)
 					}
@@ -2639,6 +2643,10 @@ func (j *Job) ApplyCreateTable(commitSeq int64, createTable *record.CreateTable)
 			return j.NewPartialSnapshot(createTable.TableId, createTable.TableName, nil, true, false)
 		}
 		destTableId, err = j.createOwnedTable(commitSeq, createTable)
+		// Never interpret ownership diagnostics as FE errors eligible for skipping.
+		if errors.Is(err, errManualIntervention) {
+			return err
+		}
 	} else {
 		err = j.IDest.CreateTableOrView(createTable, j.Src.Database)
 	}
@@ -2907,7 +2915,7 @@ func (j *Job) ResolveDestDropTableName(dropTable *record.DropTable) (string, boo
 		}
 	}
 	if !matchBinlog && !matchMapped {
-		return "", false, xerror.Errorf(xerror.Normal,
+		return "", false, j.ownershipConflict("DROP", dropTable.TableId, destTableId, destTableId, actualName,
 			"dest table id %d has unexpected name %q for drop table binlog (src table id %d, binlog name %q, mapped name %q)",
 			destTableId, actualName, dropTable.TableId, dropTable.TableName, expectedName)
 	}
@@ -3450,7 +3458,7 @@ func (j *Job) checkReplaceTableTargetUnmanagedConflict(commitSeq, srcTableId int
 	}
 	expectedDestId := j.progress.TableMapping[srcTableId]
 	j.recordReplaceTableConflict(commitSeq, srcTableId, targetTableName, expectedDestId, existingId)
-	return xerror.Errorf(xerror.Normal,
+	return j.ownershipConflict("REPLACE", srcTableId, expectedDestId, existingId, existingName,
 		"refuse to fallback replace table binlog %d to full sync: unmanaged target table %s (id %d) conflicts with src table %d (mapped dest id %d)",
 		commitSeq, existingName, existingId, srcTableId, expectedDestId)
 }
@@ -3484,7 +3492,7 @@ func (j *Job) IsReplaceTableBinlogCommitted(commitSeq int64, r *record.ReplaceTa
 				conflict.ConflictDestId = existingId
 				j.progress.Persist()
 			}
-			return false, xerror.Errorf(xerror.Normal,
+			return false, j.ownershipConflict("REPLACE", conflict.SrcTableId, conflict.ExpectedDestId, existingId, existingName,
 				"refuse to retry replace table binlog %d: target table %s (id %d) still conflicts with mapped table %d (dest id %d)",
 				commitSeq, existingName, existingId, conflict.SrcTableId, conflict.ExpectedDestId)
 		}
@@ -3591,7 +3599,7 @@ func (j *Job) PrepareDestReplaceTables(commitSeq int64, r *record.ReplaceTableRe
 				if _, managed := j.findManagedSrcTableByDestId(existingId); !managed {
 					j.recordReplaceTableConflict(commitSeq, r.OriginTableId, r.OriginTableName, originDestId, existingId)
 				}
-				return "", "", xerror.Errorf(xerror.Normal,
+				return "", "", j.ownershipConflict("REPLACE", r.OriginTableId, originDestId, existingId, existingName,
 					"refuse to replace target table %s (id %d) with %s (swap=%t): conflicts with mapped origin table %s (id %d)",
 					existingName, existingId, actualNewName, r.SwapTable, actualOriginName, originDestId)
 			}
@@ -3603,7 +3611,7 @@ func (j *Job) PrepareDestReplaceTables(commitSeq int64, r *record.ReplaceTableRe
 				if _, managed := j.findManagedSrcTableByDestId(existingId); !managed {
 					j.recordReplaceTableConflict(commitSeq, r.NewTableId, r.NewTableName, newDestId, existingId)
 				}
-				return "", "", xerror.Errorf(xerror.Normal,
+				return "", "", j.ownershipConflict("REPLACE", r.NewTableId, newDestId, existingId, existingName,
 					"refuse to replace target table %s (id %d) with %s (swap=%t): conflicts with mapped new table %s (id %d)",
 					existingName, existingId, actualOriginName, r.SwapTable, actualNewName, newDestId)
 			}
@@ -3628,7 +3636,7 @@ func (j *Job) PrepareDestReplaceTables(commitSeq int64, r *record.ReplaceTableRe
 		if _, managed := j.findManagedSrcTableByDestId(existingId); !managed {
 			j.recordReplaceTableConflict(commitSeq, r.OriginTableId, r.OriginTableName, originDestId, existingId)
 		}
-		return "", "", xerror.Errorf(xerror.Normal,
+		return "", "", j.ownershipConflict("REPLACE", r.OriginTableId, originDestId, existingId, existingName,
 			"refuse to replace target table %s (id %d) with %s: conflicts with mapped origin table %s (id %d)",
 			existingName, existingId, actualNewName, actualOriginName, originDestId)
 	}
@@ -3642,7 +3650,7 @@ func (j *Job) PrepareDestReplaceTables(commitSeq int64, r *record.ReplaceTableRe
 		}
 	}
 	if !expectedMatches {
-		return "", "", xerror.Errorf(xerror.Normal,
+		return "", "", j.ownershipConflict("REPLACE", r.OriginTableId, originDestId, originDestId, actualOriginName,
 			"dest origin table id %d has unexpected name %q for replace (src id %d, binlog %q, mapped %q)",
 			originDestId, actualOriginName, r.OriginTableId, r.OriginTableName, expectedOriginName)
 	}
@@ -3697,7 +3705,7 @@ func (j *Job) startSwapReplacePartialSync(commitSeq, targetSrcId, otherSrcId int
 			return j.NewSnapshot(commitSeq, info)
 		}
 		j.recordReplaceTableConflict(commitSeq, targetSrcId, targetTableName, oldDestTableId, existingId)
-		return xerror.Errorf(xerror.Normal,
+		return j.ownershipConflict("SWAP_REPLACE", targetSrcId, oldDestTableId, existingId, existingName,
 			"refuse to partial sync swap-replaced table %d to %s: unmanaged target table %s (id %d) already exists and differs from mapped dest id %d",
 			targetSrcId, targetTableName, existingName, existingId, oldDestTableId)
 	}
@@ -4333,7 +4341,7 @@ func (j *Job) isRenameTableCommitted(r *record.RenameTable) (bool, error) {
 	}
 	expected := j.progress.TableMapping[r.TableId]
 	if expected <= 0 || id != expected {
-		return false, xerror.Errorf(xerror.Normal,
+		return false, j.ownershipConflict("RENAME", r.TableId, expected, id, name,
 			"cannot confirm RENAME of source table %d: target %s has id %d, mapped id %d",
 			r.TableId, name, id, expected)
 	}
@@ -5047,24 +5055,33 @@ func (j *Job) run() {
 				break
 			}
 
-			err := j.sync()
-			if err == nil {
-				j.errStats.recordSuccess(time.Now())
-				break
-			}
-
-			// Use debug level for context.Canceled (normal deletion flow)
-			if errors.Is(err, context.Canceled) {
-				log.Debugf("job sync cancelled, job: %s", j.Name)
-			} else {
-				log.Warnf("job sync failed, job: %s, err: %+v", j.Name, err)
-			}
-			panicError = j.handleError(j.Name, err)
-			if !errors.Is(err, context.Canceled) {
-				j.errStats.recordFailure(err, panicError != nil, time.Now())
-			}
+			panicError = j.runSyncRound()
 		}
 	}
+}
+
+// runSyncRound records the outcome of one tick and returns only fatal errors.
+func (j *Job) runSyncRound() error {
+	err := j.sync()
+	if err == nil {
+		j.lock.Lock()
+		awaitingReplay := j.isIncrementalSync() && j.progress.UnknownCommitSeq > j.progress.PrevCommitSeq
+		j.lock.Unlock()
+		j.errStats.recordSuccess(time.Now(), awaitingReplay)
+		return nil
+	}
+
+	// Use debug level for context.Canceled (normal deletion flow)
+	if errors.Is(err, context.Canceled) {
+		log.Debugf("job sync cancelled, job: %s", j.Name)
+	} else {
+		log.Warnf("job sync failed, job: %s, err: %+v", j.Name, err)
+	}
+	panicError := j.handleError(j.Name, err)
+	if !errors.Is(err, context.Canceled) {
+		j.errStats.recordFailure(err, panicError != nil, time.Now())
+	}
+	return panicError
 }
 
 func (j *Job) NewSnapshot(commitSeq int64, fullSyncInfo string) error {

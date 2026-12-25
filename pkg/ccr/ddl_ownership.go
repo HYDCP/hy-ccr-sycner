@@ -18,6 +18,7 @@ package ccr
 
 import (
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -28,6 +29,15 @@ import (
 	"github.com/selectdb/ccr_syncer/pkg/ccr/record"
 	"github.com/selectdb/ccr_syncer/pkg/xerror"
 )
+
+// Keep the marker and IDs at the front: /job_lags only exports 200 characters.
+// An ID of zero means there is no verified mapping for that side.
+var errManualIntervention = errors.New("[CCR_MANUAL_INTERVENTION]")
+
+func (j *Job) ownershipConflict(op string, srcID, expectedID, actualID int64, name, format string, args ...any) error {
+	return xerror.Errorf(xerror.Normal, "%w op=%s seq=%d src_id=%d expected_id=%d actual_id=%d table=%q job=%q: %s",
+		errManualIntervention, op, j.progress.CommitSeq, srcID, expectedID, actualID, name, j.Name, fmt.Sprintf(format, args...))
+}
 
 // SQL CREATE requires a leading letter on Doris clusters with strict names.
 // Older checkpoints used the restore-only convention with leading underscores.
@@ -84,7 +94,8 @@ func (j *Job) createOwnedTable(seq int64, table *record.CreateTable) (int64, err
 			if targetID > 0 && targetID == p.DestID {
 				return targetID, nil
 			}
-			return 0, xerror.Errorf(xerror.Normal, "refuse to adopt unmanaged target table %s (id %d) during CREATE", p.Name, targetID)
+			return 0, j.ownershipConflict("CREATE", p.SrcID, p.DestID, targetID, p.Name,
+				"refuse to adopt unmanaged target table %s (id %d) during CREATE", p.Name, targetID)
 		}
 		id, _, exists, err = j.findLiveDestTableByName(p.Alias)
 		if err != nil {
@@ -110,7 +121,8 @@ func (j *Job) createOwnedTable(seq int64, table *record.CreateTable) (int64, err
 		}
 	}
 	if id <= 0 || (p.DestID != 0 && p.DestID != id) {
-		return 0, xerror.Errorf(xerror.Normal, "CREATE alias %s changed identity: expected %d, got %d", p.Alias, p.DestID, id)
+		return 0, j.ownershipConflict("CREATE", p.SrcID, p.DestID, id, p.Alias,
+			"CREATE alias %s changed identity: expected %d, got %d", p.Alias, p.DestID, id)
 	}
 	if p.DestID == 0 {
 		p.DestID = id
@@ -139,13 +151,15 @@ func (j *Job) checkReplaceSnapshotTargets(names map[int64]string, aliases map[st
 		}
 		return s
 	}
-	targets := make(map[string]bool, len(names))
-	for _, name := range names {
-		targets[key(name)] = true
+	targets := make(map[string]int64, len(names))
+	for srcID, name := range names {
+		targets[key(name)] = srcID
 	}
 	for name, alias := range aliases {
-		targets[key(name)] = true
-		targets[key(alias)] = true
+		if _, known := targets[key(name)]; !known {
+			targets[key(name)] = 0
+		}
+		targets[key(alias)] = targets[key(name)]
 	}
 	managed := make(map[int64]bool, len(j.progress.TableMapping))
 	for _, id := range j.progress.TableMapping {
@@ -154,13 +168,18 @@ func (j *Job) checkReplaceSnapshotTargets(names map[int64]string, aliases map[st
 		}
 	}
 	for id, t := range tables {
-		if t == nil || !targets[key(t.Name)] || managed[id] {
+		if t == nil || managed[id] {
+			continue
+		}
+		srcID, targeted := targets[key(t.Name)]
+		if !targeted {
 			continue
 		}
 		if retained := j.progress.RetainedManagedDestTables[id]; id > 0 && retained != "" && key(retained) == key(t.Name) {
 			continue
 		}
-		return xerror.Errorf(xerror.Normal, "refuse REPLACE full restore over unmanaged target table %s (id %d)", t.Name, id)
+		return j.ownershipConflict("RESTORE", srcID, j.progress.TableMapping[srcID], id, t.Name,
+			"refuse REPLACE full restore over unmanaged target table %s (id %d)", t.Name, id)
 	}
 	return nil
 }

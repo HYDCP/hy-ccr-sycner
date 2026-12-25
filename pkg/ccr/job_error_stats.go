@@ -53,9 +53,9 @@ type JobErrorStatus struct {
 	FirstFailureAt int64 `json:"first_failure_at,omitempty"`
 	// The failed rounds since the last success.
 	ConsecutiveFailures int64 `json:"consecutive_failures"`
-	// The last sync round that returned no error, or the last advance of the
-	// synced commit seq. It does not mean that any data was synced: an idle
-	// job succeeds every round.
+	// The last successful round or synced commit seq advance. Idle rounds
+	// count as successes, but rolling back an unresolved ownership conflict
+	// does not.
 	LastSuccessAt int64 `json:"last_success_at,omitempty"`
 	// The job routine has stopped syncing (a panic, or Job.Run returned an
 	// error) and only a restart of the syncer process recovers it.
@@ -68,8 +68,9 @@ type JobErrorStatus struct {
 // only, in memory, and has its own lock so readers never wait for the job or
 // the job manager.
 type jobErrorStats struct {
-	mu     sync.Mutex
-	status JobErrorStatus
+	mu                 sync.Mutex
+	status             JobErrorStatus
+	manualIntervention bool
 
 	// The last synced commit seq seen, an advance counts as a success.
 	commitSeq      int64
@@ -87,6 +88,7 @@ func (s *jobErrorStats) recordFailure(err error, panicked bool, now time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	s.manualIntervention = errors.Is(err, errManualIntervention)
 	status := &s.status
 	inStreak := status.ConsecutiveFailures > 0
 	status.LastError, status.LastErrorCategory, status.LastErrorAt = record.Message, record.Category, record.At
@@ -113,9 +115,14 @@ func (s *jobErrorStats) recordFailure(err error, panicked bool, now time.Time) {
 	status.RecentErrors = recent
 }
 
-func (s *jobErrorStats) recordSuccess(now time.Time) {
+func (s *jobErrorStats) recordSuccess(now time.Time, awaitingReplay bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// A rollback-only round does not resolve an ownership conflict. Keep the
+	// first failure time and count until replay succeeds or the job moves on.
+	if awaitingReplay && s.manualIntervention {
+		return
+	}
 	s.markSuccessLocked(now)
 }
 
@@ -132,6 +139,7 @@ func (s *jobErrorStats) observeCommitSeq(commitSeq int64, now time.Time) {
 }
 
 func (s *jobErrorStats) markSuccessLocked(now time.Time) {
+	s.manualIntervention = false
 	s.status.LastSuccessAt = now.UnixMilli()
 	s.status.ConsecutiveFailures = 0
 	s.status.FirstFailureAt = 0

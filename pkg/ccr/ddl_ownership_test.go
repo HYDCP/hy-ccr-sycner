@@ -17,6 +17,7 @@
 package ccr
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -120,7 +121,7 @@ func TestOwnedCreateReplay(t *testing.T) {
 							for n := 0; n < 4 && err == nil; n++ {
 								err = j.sync()
 							}
-							if err == nil || !strings.Contains(err.Error(), "unmanaged target") || fe.dest.nameById(independent) != "x" || j.progress.TableMapping[1003] != 0 || fe.restoreCalls != 0 {
+							if !errors.Is(err, errManualIntervention) || !strings.Contains(err.Error(), "unmanaged target") || fe.dest.nameById(independent) != "x" || j.progress.TableMapping[1003] != 0 || fe.restoreCalls != 0 {
 								t.Fatalf("conflict attempt %d: %v, tables=%v", i, err, fe.dest.snapshotTables())
 							}
 						}
@@ -922,6 +923,76 @@ func TestRenameReplayOwnership(t *testing.T) {
 					t.Fatal("modified unrelated table")
 				}
 			})
+		}
+	}
+}
+
+func TestOwnershipConflictAlert(t *testing.T) {
+	for _, pipeline := range []bool{false, true} {
+		t.Run(fmt.Sprintf("pipeline=%t", pipeline), func(t *testing.T) {
+			withFlag(t, &featurePipelineCommit, pipeline)
+			f, j, fe := ownershipFixture(t)
+			j.progress.RetainedManagedDestTables = map[int64]string{9001: "v"}
+			j.progress.Persist()
+			serveOwnershipBinlogs(fe, makeRenameTableBinlog(t, 102, 1001, "t", "v"))
+			tick := func() {
+				t.Helper()
+				if err := j.runSyncRound(); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// The initial SQL failure is ambiguous. An ordinary rollback still
+			// clears it. Only replay proves that the destination ID is wrong.
+			tick()
+			tick()
+			if s := j.Status(); s.ConsecutiveFailures != 0 || s.LastError == "" || strings.Contains(s.LastError, "[CCR_MANUAL_INTERVENTION]") {
+				t.Fatalf("unexpected initial failure status: %+v", s)
+			}
+			var first int64
+			for i := int64(1); i <= 21; i++ {
+				tick() // retry
+				tick() // rollback without committing the DDL
+				lag := BuildJobLagEntries([]*Job{j}, nil)[0]
+				if i == 1 {
+					first = lag.FirstFailureAt
+				}
+				if first == 0 || lag.FirstFailureAt != first || lag.ConsecutiveFailures != i || lag.Panicked || lag.LastErrorCategory != "normal" {
+					t.Fatalf("attempt %d: %+v", i, lag)
+				}
+				if !strings.Contains(lag.LastError, fmt.Sprintf("[CCR_MANUAL_INTERVENTION] op=RENAME seq=102 src_id=1001 expected_id=2001 actual_id=9001 table=%q job=%q", "v", j.Name)) {
+					t.Fatalf("missing conflict details in /job_lags: %s", lag.LastError)
+				}
+			}
+			stored, _ := f.stored()
+			if stored.PrevCommitSeq != 101 || stored.TableMapping[1001] != 2001 || fe.dest.nameById(9001) != "v" || fe.dest.nameById(2001) != "t" || j.getJobState() != JobRunning {
+				t.Fatalf("conflict changed tables or progress: %+v", stored)
+			}
+			if err := fe.dest.rename("v", "independent"); err != nil {
+				t.Fatal(err)
+			}
+			tick()
+			stored, _ = f.stored()
+			lag := BuildJobLagEntries([]*Job{j}, nil)[0]
+			if lag.ConsecutiveFailures != 0 || lag.FirstFailureAt != 0 || stored.PrevCommitSeq != 102 || stored.TableMapping[1001] != 2001 || fe.dest.nameById(2001) != "v" || fe.dest.nameById(9001) != "independent" {
+				t.Fatalf("replay did not recover: %+v, progress=%+v", lag, stored)
+			}
+		})
+	}
+}
+
+func TestSnapshotConflictAlert(t *testing.T) {
+	_, j, _ := ownershipFixture(t)
+	for _, alias := range []bool{false, true} {
+		names := map[int64]string{1001: "v"}
+		var aliases map[string]string
+		if alias {
+			names[1001] = "t"
+			aliases = map[string]string{"t": "v"}
+		}
+		err := j.checkReplaceSnapshotTargets(names, aliases)
+		if !errors.Is(err, errManualIntervention) || !strings.Contains(err.Error(), "op=RESTORE seq=101 src_id=1001 expected_id=2001 actual_id=9001") {
+			t.Fatalf("alias=%t: %v", alias, err)
 		}
 	}
 }
