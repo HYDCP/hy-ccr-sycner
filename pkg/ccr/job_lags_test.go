@@ -31,7 +31,7 @@ import (
 
 func TestBuildJobLagEntries(t *testing.T) {
 	computed := &Job{Name: "a_computed"}
-	computed.errStats.recordSuccess(time.UnixMilli(2_000), false)
+	computed.errStats.recordSuccess(time.UnixMilli(2_000), 0)
 	computed.errStats.recordFailure(xerror.Errorf(xerror.RPC, "connect fe timeout"), false, time.UnixMilli(5_000))
 	computed.errStats.recordFailure(xerror.Errorf(xerror.RPC, "connect fe timeout"), false, time.UnixMilli(8_000))
 	computed.binlogGap.mark(41, time.UnixMilli(4_000))
@@ -41,7 +41,7 @@ func TestBuildJobLagEntries(t *testing.T) {
 
 	neverComputed := &Job{Name: "c_never_computed"}
 	notCollected := &Job{Name: "d_not_collected"}
-	notCollected.errStats.recordSuccess(time.UnixMilli(9_500), false)
+	notCollected.errStats.recordSuccess(time.UnixMilli(9_500), 0)
 	deleted := &Job{Name: "e_deleted"}
 	deleted.isDeleted.Store(true)
 
@@ -147,7 +147,7 @@ func TestJobLagsConcurrentPublishAndRead(t *testing.T) {
 			job := jobs[i%len(jobs)]
 			job.errStats.recordFailure(fmt.Errorf("error %d", i), false, time.Now())
 			job.binlogGap.mark(int64(i), time.Now())
-			job.errStats.recordSuccess(time.Now(), false)
+			job.errStats.recordSuccess(time.Now(), 0)
 		}
 	}()
 	go func() { // jobs added and removed under the job manager lock

@@ -5063,11 +5063,16 @@ func (j *Job) run() {
 // runSyncRound records the outcome of one tick and returns only fatal errors.
 func (j *Job) runSyncRound() error {
 	err := j.sync()
+	j.lock.Lock()
+	syncedSeq := j.progress.PrevCommitSeq
+	var pendingSeq int64
+	if j.isIncrementalSync() && j.progress.CommitSeq > syncedSeq {
+		pendingSeq = j.progress.CommitSeq
+	}
+	j.lock.Unlock()
+
 	if err == nil {
-		j.lock.Lock()
-		awaitingReplay := j.isIncrementalSync() && j.progress.UnknownCommitSeq > j.progress.PrevCommitSeq
-		j.lock.Unlock()
-		j.errStats.recordSuccess(time.Now(), awaitingReplay)
+		j.errStats.recordSuccess(time.Now(), syncedSeq)
 		return nil
 	}
 
@@ -5079,7 +5084,7 @@ func (j *Job) runSyncRound() error {
 	}
 	panicError := j.handleError(j.Name, err)
 	if !errors.Is(err, context.Canceled) {
-		j.errStats.recordFailure(err, panicError != nil, time.Now())
+		j.errStats.recordFailureAt(err, panicError != nil, time.Now(), pendingSeq)
 	}
 	return panicError
 }

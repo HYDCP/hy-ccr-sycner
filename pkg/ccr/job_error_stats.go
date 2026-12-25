@@ -68,9 +68,11 @@ type JobErrorStatus struct {
 // only, in memory, and has its own lock so readers never wait for the job or
 // the job manager.
 type jobErrorStats struct {
-	mu                 sync.Mutex
-	status             JobErrorStatus
-	manualIntervention bool
+	mu     sync.Mutex
+	status JobErrorStatus
+	// A confirmed ownership conflict belongs to an uncommitted DDL, not
+	// necessarily to the latest error. Zero means no outstanding conflict.
+	conflictSeq int64
 
 	// The last synced commit seq seen, an advance counts as a success.
 	commitSeq      int64
@@ -78,6 +80,10 @@ type jobErrorStats struct {
 }
 
 func (s *jobErrorStats) recordFailure(err error, panicked bool, now time.Time) {
+	s.recordFailureAt(err, panicked, now, 0)
+}
+
+func (s *jobErrorStats) recordFailureAt(err error, panicked bool, now time.Time, pendingSeq int64) {
 	record := JobErrorRecord{
 		At:       now.UnixMilli(),
 		Category: jobErrorCategory(err),
@@ -88,7 +94,9 @@ func (s *jobErrorStats) recordFailure(err error, panicked bool, now time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	s.manualIntervention = errors.Is(err, errManualIntervention)
+	if pendingSeq > 0 && errors.Is(err, errManualIntervention) {
+		s.conflictSeq = pendingSeq
+	}
 	status := &s.status
 	inStreak := status.ConsecutiveFailures > 0
 	status.LastError, status.LastErrorCategory, status.LastErrorAt = record.Message, record.Category, record.At
@@ -115,15 +123,10 @@ func (s *jobErrorStats) recordFailure(err error, panicked bool, now time.Time) {
 	status.RecentErrors = recent
 }
 
-func (s *jobErrorStats) recordSuccess(now time.Time, awaitingReplay bool) {
+func (s *jobErrorStats) recordSuccess(now time.Time, syncedSeq int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	// A rollback-only round does not resolve an ownership conflict. Keep the
-	// first failure time and count until replay succeeds or the job moves on.
-	if awaitingReplay && s.manualIntervention {
-		return
-	}
-	s.markSuccessLocked(now)
+	s.markSuccessLocked(now, syncedSeq)
 }
 
 // observeCommitSeq counts an advance of the synced commit seq as a success, so
@@ -133,13 +136,18 @@ func (s *jobErrorStats) observeCommitSeq(commitSeq int64, now time.Time) {
 	defer s.mu.Unlock()
 
 	if s.commitSeqKnown && commitSeq > s.commitSeq {
-		s.markSuccessLocked(now)
+		s.markSuccessLocked(now, commitSeq)
 	}
 	s.commitSeq, s.commitSeqKnown = commitSeq, true
 }
 
-func (s *jobErrorStats) markSuccessLocked(now time.Time) {
-	s.manualIntervention = false
+func (s *jobErrorStats) markSuccessLocked(now time.Time, syncedSeq int64) {
+	// A rollback or an intermediate snapshot step can succeed without
+	// committing or covering the blocked DDL.
+	if s.conflictSeq != 0 && syncedSeq < s.conflictSeq {
+		return
+	}
+	s.conflictSeq = 0
 	s.status.LastSuccessAt = now.UnixMilli()
 	s.status.ConsecutiveFailures = 0
 	s.status.FirstFailureAt = 0

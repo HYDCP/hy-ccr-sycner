@@ -996,3 +996,95 @@ func TestSnapshotConflictAlert(t *testing.T) {
 		}
 	}
 }
+
+func TestOwnershipConflictRetryStats(t *testing.T) {
+	withFlag(t, &featureCleanTableAndPartitions, false)
+	for _, pipeline := range []bool{false, true} {
+		for _, full := range []bool{false, true} {
+			t.Run(fmt.Sprintf("pipeline=%t/full=%t", pipeline, full), func(t *testing.T) {
+				withFlag(t, &featurePipelineCommit, pipeline)
+				f, j, fe := ownershipFixture(t)
+				j.progress.RetainedManagedDestTables = map[int64]string{9001: "v"}
+				j.progress.Persist()
+				serveOwnershipBinlogs(fe, makeRenameTableBinlog(t, 102, 1001, "t", "v"))
+				tick := func() {
+					t.Helper()
+					if err := j.runSyncRound(); err != nil {
+						t.Fatal(err)
+					}
+				}
+				tick() // SQL name conflict
+				tick() // rollback
+				tick() // confirm the ID mismatch on replay
+				first := j.Status().FirstFailureAt
+				if s := j.Status(); first == 0 || s.ConsecutiveFailures != 1 || !strings.Contains(s.LastError, "expected_id=2001 actual_id=9001") {
+					t.Fatalf("missing ownership conflict: %+v", s)
+				}
+				tick()
+				meta := j.destMeta
+				j.destMeta = failTableLookup{meta}
+				tick() // GetTables fails once while retrying the same RENAME
+				j.destMeta = meta
+				if s := j.Status(); s.ConsecutiveFailures != 2 || s.FirstFailureAt != first || !strings.Contains(s.LastError, io.ErrUnexpectedEOF.Error()) {
+					t.Fatalf("lookup failure: %+v", s)
+				}
+				tick() // rollback must not clear the confirmed conflict
+				checkBlocked := func() {
+					t.Helper()
+					lag := BuildJobLagEntries([]*Job{j}, nil)[0]
+					if lag.FirstFailureAt != first || lag.ConsecutiveFailures != 2 || j.progress.PrevCommitSeq != 101 {
+						t.Fatalf("premature reset at %d: %+v", j.progress.PrevCommitSeq, lag)
+					}
+				}
+				checkBlocked()
+				stored, _ := f.stored()
+				if stored.UnknownCommitSeq != 102 || stored.PrevCommitSeq != 101 || stored.TableMapping[1001] != 2001 || fe.dest.nameById(2001) != "t" || fe.dest.nameById(9001) != "v" {
+					t.Fatalf("unexpected progress or tables: %+v %v", stored, fe.dest.snapshotTables())
+				}
+				if err := fe.dest.rename("v", "independent"); err != nil {
+					t.Fatal(err)
+				}
+				want := int64(102)
+				if full {
+					want = 103
+					f.srcMeta.tableNames[1001] = "v"
+					fe.onGetSnapshot = func(string) (*festruct.TGetSnapshotResult_, error) {
+						return makeSnapshotResp(t, want, "v", 1001, nil), nil
+					}
+					fe.onRestore = func(*rpc.RestoreSnapshotRequest) (*festruct.TRestoreSnapshotResult_, error) {
+						if err := fe.dest.rename("t", "v"); err != nil {
+							return nil, err
+						}
+						resp := festruct.NewTRestoreSnapshotResult_()
+						resp.Status = &tstatus.TStatus{StatusCode: tstatus.TStatusCode_OK}
+						return resp, nil
+					}
+					if err := j.NewSnapshot(101, "cover blocked RENAME"); err != nil {
+						t.Fatal(err)
+					}
+					for step := 0; step < 12 && j.progress.SyncState == DBFullSync; step++ {
+						checkBlocked()
+						tick()
+					}
+				} else {
+					tick()
+				}
+				stored, _ = f.stored()
+				if s := j.Status(); s.FirstFailureAt != 0 || s.ConsecutiveFailures != 0 || stored.PrevCommitSeq != want || stored.TableMapping[1001] != 2001 || fe.dest.nameById(2001) != "v" || fe.dest.nameById(9001) != "independent" {
+					t.Fatalf("recovery: %+v progress=%+v tables=%v", s, stored, fe.dest.snapshotTables())
+				}
+
+				// An ordinary failure on a different DDL must clear on rollback.
+				serveOwnershipBinlogs(fe, makeRenameTableBinlog(t, want+1, 1001, "v", "independent"))
+				tick()
+				if s := j.Status(); s.ConsecutiveFailures != 1 || strings.Contains(s.LastError, "[CCR_MANUAL_INTERVENTION]") {
+					t.Fatalf("new DDL inherited conflict: %+v", s)
+				}
+				tick()
+				if s := j.Status(); s.FirstFailureAt != 0 || s.ConsecutiveFailures != 0 || j.progress.PrevCommitSeq != want || fe.dest.nameById(2001) != "v" || fe.dest.nameById(9001) != "independent" {
+					t.Fatalf("ordinary rollback: %+v tables=%v", s, fe.dest.snapshotTables())
+				}
+			})
+		}
+	}
+}
