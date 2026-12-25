@@ -342,7 +342,18 @@ func NewJobFromJson(jsonData string, db storage.DB, factory *Factory) (*Job, err
 	var job Job
 	err := json.Unmarshal([]byte(jsonData), &job)
 	if err != nil {
-		return nil, xerror.Wrapf(err, xerror.Normal, "unmarshal json failed, json: %s", jsonData)
+		// The input may contain credentials even near the error offset.
+		context := fmt.Sprintf("unmarshal job json failed, json_length=%d", len(jsonData))
+		switch e := err.(type) {
+		case *json.SyntaxError:
+			context += fmt.Sprintf(", error_offset=%d", e.Offset)
+		case *json.UnmarshalTypeError:
+			context += fmt.Sprintf(", error_offset=%d", e.Offset)
+			if e.Field != "" {
+				context += ", field=" + e.Field
+			}
+		}
+		return nil, xerror.Wrap(err, xerror.Normal, context)
 	}
 
 	if len(job.Id) == 0 {
