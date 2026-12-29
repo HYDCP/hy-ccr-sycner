@@ -2126,12 +2126,12 @@ func (j *Job) getRelatedTableRecords(upsert *record.Upsert) ([]*record.TableReco
 }
 
 // Table ingestBinlog
-func (j *Job) ingestBinlog(commitSeq, txnId int64, tableRecords []*record.TableRecord, stidMap map[int64]int64) (
+func (j *Job) ingestBinlog(commitSeq, txnId int64, tableRecords []*record.TableRecord, isTxnInsert bool, stidMap map[int64]int64) (
 	[]*ttypes.TTabletCommitInfo, []*festruct.TSubTxnInfo, []*festruct.TCcrPartitionSource, error) {
-	isTxnInsert := len(stidMap) > 0
 	log.Tracef("txn %d ingest binlog, commitSeq: %d, is txn insert: %t", txnId, commitSeq, isTxnInsert)
 
-	job, err := j.jobFactory.CreateJob(NewIngestContext(commitSeq, txnId, tableRecords, j.progress.TableMapping, stidMap), j, "IngestBinlog")
+	ingestCtx := NewIngestContext(commitSeq, txnId, tableRecords, j.progress.TableMapping, stidMap).withTxnInsert(isTxnInsert)
+	job, err := j.jobFactory.CreateJob(ingestCtx, j, "IngestBinlog")
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -2152,6 +2152,9 @@ func (j *Job) ingestBinlog(commitSeq, txnId int64, tableRecords []*record.TableR
 
 	// When txn insert, use subTxnInfos to commit rather than commitInfos.
 	subTxnInfos := ingestBinlogJob.SubTxnInfos()
+	if len(subTxnInfos) == 0 {
+		return nil, nil, nil, xerror.Errorf(xerror.Normal, "txn %d txn insert ingest produced empty subTxnInfos", txnId)
+	}
 	return commitInfos, subTxnInfos, nil, nil
 }
 
@@ -2350,16 +2353,20 @@ func (j *Job) handleUpsert(binlog *festruct.TBinlog) error {
 			return xerror.Errorf(xerror.Normal, "begin txn failed, status: %v", beginTxnResp.GetStatus())
 		}
 		txnId := beginTxnResp.GetTxnId()
+		inMemoryData.TxnId = txnId
 		if isTxnInsert {
 			destStids := beginTxnResp.GetSubTxnIds()
 			inMemoryData.DestStids = destStids
 			log.Infof("begin txn %d, label: %s, db: %d, destStids: %v",
 				txnId, label, beginTxnResp.GetDbId(), destStids)
+			if _, err := buildSubTxnIdMap(sourceStids, destStids); err != nil {
+				rollback(err, inMemoryData)
+				return err
+			}
 		} else {
 			log.Infof("begin txn %d, label: %s, db: %d", txnId, label, beginTxnResp.GetDbId())
 		}
 
-		inMemoryData.TxnId = txnId
 		j.progress.NextSubCheckpoint(IngestBinlog, inMemoryData)
 
 	case IngestBinlog:
@@ -2374,19 +2381,18 @@ func (j *Job) handleUpsert(binlog *festruct.TBinlog) error {
 		commitSeq := inMemoryData.CommitSeq
 
 		// make stidMap, source_stid to dest_stid
-		stidMap := make(map[int64]int64)
+		var stidMap map[int64]int64
 		if isTxnInsert {
-			sourceStids := inMemoryData.SourceStids
-			destStids := inMemoryData.DestStids
-			if len(sourceStids) == len(destStids) {
-				for i := 0; i < len(sourceStids); i++ {
-					stidMap[sourceStids[i]] = destStids[i]
-				}
+			var err error
+			stidMap, err = buildSubTxnIdMap(inMemoryData.SourceStids, inMemoryData.DestStids)
+			if err != nil {
+				rollback(err, inMemoryData)
+				return err
 			}
 		}
 
 		// Step 3: ingest binlog
-		commitInfos, subTxnInfos, ccrSources, err := j.ingestBinlog(commitSeq, txnId, tableRecords, stidMap)
+		commitInfos, subTxnInfos, ccrSources, err := j.ingestBinlog(commitSeq, txnId, tableRecords, isTxnInsert, stidMap)
 		if err == errTriggerPartialSnapshot {
 			if j.Extra.PartialSnapshotParams == nil {
 				panic("partial snapshot params is nil when trigger partial snapshot")
@@ -2423,6 +2429,10 @@ func (j *Job) handleUpsert(binlog *festruct.TBinlog) error {
 		ccrSources := ccrSourcesToCommit(isTxnInsert, inMemoryData.CcrSources)
 		var resp *festruct.TCommitTxnResult_
 		if isTxnInsert {
+			if err := validateTxnInsertCommit(txnId, inMemoryData.SourceStids, inMemoryData.DestStids, subTxnInfos); err != nil {
+				rollback(err, inMemoryData)
+				return err
+			}
 			resp, err = commitSortedTxnInsert(destRpc, dest, txnId, subTxnInfos)
 		} else {
 			// with the resync, the FE waits for the txn to be visible, to tell the final result
