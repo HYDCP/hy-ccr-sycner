@@ -40,21 +40,34 @@ func NewSQLiteDB(dbPath string) (DB, error) {
 
 	SetDBOptions(db)
 
-	// create table info && progress, if not exists
-	// all is tuple (string, string)
-	if _, err = db.Exec("CREATE TABLE IF NOT EXISTS jobs (job_name TEXT PRIMARY KEY, job_info TEXT, belong_to TEXT)"); err != nil {
-		return nil, xerror.Wrap(err, xerror.DB, "sqlite: create table jobs failed")
-	}
-
-	if _, err = db.Exec("CREATE TABLE IF NOT EXISTS progresses (job_name TEXT PRIMARY KEY, progress TEXT)"); err != nil {
-		return nil, xerror.Wrap(err, xerror.DB, "sqlite: create table progresses failed")
-	}
-
-	if _, err = db.Exec("CREATE TABLE IF NOT EXISTS syncers (host_info TEXT PRIMARY KEY, timestamp INTEGER)"); err != nil {
-		return nil, xerror.Wrap(err, xerror.DB, "sqlite: create table syncers failed")
+	if err = initSQLiteSchema(db); err != nil {
+		_ = db.Close()
+		return nil, err
 	}
 
 	return &SQLiteDB{db: db}, nil
+}
+
+func initSQLiteSchema(db *sql.DB) error {
+	// create table info && progress, if not exists
+	// all is tuple (string, string)
+	if _, err := db.Exec("CREATE TABLE IF NOT EXISTS jobs (job_name TEXT PRIMARY KEY, job_info TEXT, belong_to TEXT)"); err != nil {
+		return xerror.Wrap(err, xerror.DB, "sqlite: create table jobs failed")
+	}
+
+	if _, err := db.Exec("CREATE INDEX IF NOT EXISTS idx_jobs_belong_to ON jobs (belong_to)"); err != nil {
+		return xerror.Wrap(err, xerror.DB, "sqlite: create index idx_jobs_belong_to failed")
+	}
+
+	if _, err := db.Exec("CREATE TABLE IF NOT EXISTS progresses (job_name TEXT PRIMARY KEY, progress TEXT)"); err != nil {
+		return xerror.Wrap(err, xerror.DB, "sqlite: create table progresses failed")
+	}
+
+	if _, err := db.Exec("CREATE TABLE IF NOT EXISTS syncers (host_info TEXT PRIMARY KEY, timestamp INTEGER)"); err != nil {
+		return xerror.Wrap(err, xerror.DB, "sqlite: create table syncers failed")
+	}
+
+	return nil
 }
 
 func (s *SQLiteDB) AddJob(jobName string, jobInfo string, hostInfo string) error {
@@ -297,66 +310,104 @@ func (s *SQLiteDB) GetDeadSyncers(expiredTime int64) ([]string, error) {
 	return deadSyncers, nil
 }
 
+func (s *SQLiteDB) queryOrphanJobsBatch(txn *sql.Tx, deadSyncers []string) ([]string, error) {
+	query := fmt.Sprintf("SELECT job_name FROM jobs WHERE belong_to IN (%s)", buildQuestionPlaceholders(len(deadSyncers)))
+	rows, err := txn.Query(query, stringsToAny(deadSyncers)...)
+	if err != nil {
+		return nil, xerror.Wrap(err, xerror.DB, "sqlite: get orphan jobs failed.")
+	}
+	defer rows.Close()
+
+	jobs := make([]string, 0)
+	for rows.Next() {
+		var jobName string
+		if err := rows.Scan(&jobName); err != nil {
+			return nil, xerror.Wrap(err, xerror.DB, "sqlite: scan orphan job name failed.")
+		}
+		jobs = append(jobs, jobName)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, xerror.Wrap(err, xerror.DB, "sqlite: iterate orphan jobs failed.")
+	}
+	return jobs, nil
+}
+
 func (s *SQLiteDB) getOrphanJobs(txn *sql.Tx, syncers []string) ([]string, error) {
 	orphanJobs := make([]string, 0)
-	for _, deadSyncer := range syncers {
-		rows, err := txn.Query("SELECT job_name FROM jobs WHERE belong_to = ?", deadSyncer)
+	err := forEachStringBatch(syncers, rebalanceSQLBatchSize, func(batch []string) error {
+		jobs, err := s.queryOrphanJobsBatch(txn, batch)
 		if err != nil {
-			return nil, xerror.Wrap(err, xerror.DB, "sqlite: get orphan jobs failed.")
+			return err
 		}
-
-		for rows.Next() {
-			var jobName string
-			if err := rows.Scan(&jobName); err != nil {
-				return nil, xerror.Wrap(err, xerror.DB, "sqlite: scan orphan job name failed.")
-			}
-			orphanJobs = append(orphanJobs, jobName)
-		}
-		rows.Close()
-
-		if _, err := txn.Exec("DELETE FROM syncers WHERE host_info = ?", deadSyncer); err != nil {
-			return nil, xerror.Wrapf(err, xerror.DB, "sqlite: delete dead syncer failed, name: %s", deadSyncer)
-		}
+		orphanJobs = append(orphanJobs, jobs...)
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return orphanJobs, nil
+}
+
+func (s *SQLiteDB) deleteDeadSyncers(txn *sql.Tx, syncers []string) error {
+	return forEachStringBatch(syncers, rebalanceSQLBatchSize, func(batch []string) error {
+		query := fmt.Sprintf("DELETE FROM syncers WHERE host_info IN (%s)", buildQuestionPlaceholders(len(batch)))
+		if _, err := txn.Exec(query, stringsToAny(batch)...); err != nil {
+			return xerror.Wrapf(err, xerror.DB, "sqlite: delete dead syncers failed, count: %d", len(batch))
+		}
+		return nil
+	})
 }
 
 func (s *SQLiteDB) getLoadInfo(txn *sql.Tx) (LoadSlice, int, error) {
 	load := make(LoadSlice, 0)
 	sumLoad := 0
-	host_rows, err := txn.Query("SELECT host_info FROM syncers")
+	rows, err := txn.Query("SELECT s.host_info, COUNT(j.belong_to) FROM syncers s LEFT JOIN jobs j ON j.belong_to = s.host_info GROUP BY s.host_info")
 	if err != nil {
-		return nil, -1, xerror.Wrap(err, xerror.DB, "sqlite: get all syncers failed.")
+		return nil, -1, xerror.Wrap(err, xerror.DB, "sqlite: get syncers load failed.")
 	}
-	defer host_rows.Close()
-	for host_rows.Next() {
+	defer rows.Close()
+
+	for rows.Next() {
 		loadInfo := LoadInfo{AddedLoad: 0}
-		if err := host_rows.Scan(&loadInfo.HostInfo); err != nil {
+		if err := rows.Scan(&loadInfo.HostInfo, &loadInfo.NowLoad); err != nil {
 			return nil, -1, xerror.Wrap(err, xerror.DB, "sqlite: scan load info failed.")
-		}
-		if err := txn.QueryRow("SELECT COUNT(*) FROM jobs WHERE belong_to = ?", loadInfo.HostInfo).Scan(&loadInfo.NowLoad); err != nil {
-			return nil, -1, xerror.Wrapf(err, xerror.DB, "sqlite: get syncer %s load failed.", loadInfo.HostInfo)
 		}
 		sumLoad += loadInfo.NowLoad
 		load = append(load, loadInfo)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, -1, xerror.Wrap(err, xerror.DB, "sqlite: iterate syncers load failed.")
 	}
 
 	return load, sumLoad, nil
 }
 
 func (s *SQLiteDB) dispatchJobs(txn *sql.Tx, hostInfo string, additionalJobs []string) error {
-	for _, jobName := range additionalJobs {
-		if _, err := txn.Exec("UPDATE jobs SET belong_to = ? WHERE job_name = ?", hostInfo, jobName); err != nil {
-			return xerror.Wrapf(err, xerror.DB, "sqlite: update job belong_to failed, name: %s", jobName)
+	return forEachStringBatch(additionalJobs, rebalanceSQLBatchSize, func(batch []string) error {
+		query := fmt.Sprintf("UPDATE jobs SET belong_to = ? WHERE job_name IN (%s)", buildQuestionPlaceholders(len(batch)))
+		if _, err := txn.Exec(query, prependArgAndStrings(hostInfo, batch)...); err != nil {
+			return xerror.Wrapf(err, xerror.DB, "sqlite: update jobs belong_to failed, host: %s, count: %d", hostInfo, len(batch))
 		}
-	}
-	if _, err := txn.Exec("UPDATE syncers SET timestamp = ? WHERE host_info = ?", time.Now().UnixNano(), hostInfo); err != nil {
-		return xerror.Wrapf(err, xerror.DB, "sqlite: update syncer timestamp failed, host: %s", hostInfo)
-	}
-	return nil
+		return nil
+	})
+}
+
+func (s *SQLiteDB) updateSyncersTimestamp(txn *sql.Tx, syncers []string, timestamp int64) error {
+	return forEachStringBatch(syncers, rebalanceSQLBatchSize, func(batch []string) error {
+		query := fmt.Sprintf("UPDATE syncers SET timestamp = ? WHERE host_info IN (%s)", buildQuestionPlaceholders(len(batch)))
+		if _, err := txn.Exec(query, prependArgAndStrings(timestamp, batch)...); err != nil {
+			return xerror.Wrapf(err, xerror.DB, "sqlite: update syncers timestamp failed, count: %d", len(batch))
+		}
+		return nil
+	})
 }
 
 func (s *SQLiteDB) RebalanceLoadFromDeadSyncers(syncers []string) error {
+	deadSyncers := dedupStrings(syncers)
+	if len(deadSyncers) == 0 {
+		return nil
+	}
+
 	var err error
 	var txn *sql.Tx
 	txn, err = s.db.BeginTx(context.Background(), &sql.TxOptions{
@@ -367,17 +418,30 @@ func (s *SQLiteDB) RebalanceLoadFromDeadSyncers(syncers []string) error {
 		return xerror.Wrap(err, xerror.DB, "sqlite: rebalance load begin txn failed")
 	}
 
+	committed := false
 	defer func() {
-		if err != nil {
+		if !committed {
 			log.Errorf("rebalance load failed and rollback, err: %v", err)
 			_ = txn.Rollback()
 		}
 	}()
 
 	var orphanJobs []string
-	orphanJobs, err = s.getOrphanJobs(txn, syncers)
+	orphanJobs, err = s.getOrphanJobs(txn, deadSyncers)
 	if err != nil {
 		return err
+	}
+
+	if err = s.deleteDeadSyncers(txn, deadSyncers); err != nil {
+		return err
+	}
+
+	if len(orphanJobs) == 0 {
+		if err = txn.Commit(); err != nil {
+			return xerror.Wrap(err, xerror.DB, "sqlite: rebalance txn commit failed.")
+		}
+		committed = true
+		return nil
 	}
 
 	additionalLoad := len(orphanJobs)
@@ -392,17 +456,28 @@ func (s *SQLiteDB) RebalanceLoadFromDeadSyncers(syncers []string) error {
 	if err != nil {
 		return err
 	}
+
+	updatedSyncers := make([]string, 0, len(loadList))
 	for i := range loadList {
+		if loadList[i].AddedLoad <= 0 {
+			continue
+		}
 		beginIdx := additionalLoad - loadList[i].AddedLoad
 		if err = s.dispatchJobs(txn, loadList[i].HostInfo, orphanJobs[beginIdx:additionalLoad]); err != nil {
 			return err
 		}
+		updatedSyncers = append(updatedSyncers, loadList[i].HostInfo)
 		additionalLoad = beginIdx
+	}
+
+	if err = s.updateSyncersTimestamp(txn, updatedSyncers, time.Now().UnixNano()); err != nil {
+		return err
 	}
 
 	if err = txn.Commit(); err != nil {
 		return xerror.Wrap(err, xerror.DB, "sqlite: rebalance txn commit failed.")
 	}
+	committed = true
 
 	return nil
 }
