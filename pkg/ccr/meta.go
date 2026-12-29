@@ -368,9 +368,10 @@ func (m *Meta) UpdatePartitions(tableId int64) error {
 
 	table.PartitionIdMap = make(map[int64]*PartitionMeta)
 	table.PartitionRangeMap = make(map[string]*PartitionMeta)
+	table.AmbiguousPartitionRanges = nil
 	for _, partition := range partitions {
 		table.PartitionIdMap[partition.Id] = partition
-		table.PartitionRangeMap[partition.Range] = partition
+		table.registerPartitionRange(partition)
 	}
 
 	return nil
@@ -486,6 +487,57 @@ func (m *Meta) GetPartitionRange(tableId int64, partitionId int64) (string, erro
 	return partition.Range, nil
 }
 
+func lookupPartitionIdByName(partitions map[int64]*PartitionMeta, dbId, tableId int64, partitionName string) (int64, bool, error) {
+	var formalMatches []*PartitionMeta
+	var tempMatches []*PartitionMeta
+	for _, partition := range partitions {
+		if partition == nil || partition.Name != partitionName {
+			continue
+		}
+		if partition.IsTemp {
+			tempMatches = append(tempMatches, partition)
+		} else {
+			formalMatches = append(formalMatches, partition)
+		}
+	}
+	if len(formalMatches) == 1 {
+		return formalMatches[0].Id, true, nil
+	}
+	if len(formalMatches) > 1 {
+		return 0, false, xerror.Errorf(xerror.Normal,
+			"dbId: %d, tableId: %d, partitionName: %s matched multiple formal partitions: %s",
+			dbId, tableId, partitionName, formatPartitionMetas(formalMatches))
+	}
+	if len(tempMatches) == 1 {
+		return tempMatches[0].Id, true, nil
+	}
+	if len(tempMatches) > 1 {
+		return 0, false, xerror.Errorf(xerror.Normal,
+			"dbId: %d, tableId: %d, partitionName: %s matched multiple temp partitions: %s",
+			dbId, tableId, partitionName, formatPartitionMetas(tempMatches))
+	}
+	return 0, false, nil
+}
+
+func lookupPartitionIdByRange(partitions map[int64]*PartitionMeta, dbId, tableId int64, partitionRange string) (int64, bool, error) {
+	var matches []*PartitionMeta
+	for _, partition := range partitions {
+		if partition == nil || partition.IsTemp {
+			continue
+		}
+		if partition.Range == partitionRange {
+			matches = append(matches, partition)
+		}
+	}
+	if len(matches) == 1 {
+		return matches[0].Id, true, nil
+	}
+	if len(matches) > 1 {
+		return 0, false, newAmbiguousPartitionRangeError(dbId, tableId, partitionRange, matches)
+	}
+	return 0, false, nil
+}
+
 // Get partition id by name, return xerror.Meta category if no such partition exists.
 func (m *Meta) GetPartitionIdByName(tableId int64, partitionName string) (int64, error) {
 	// TODO: optimize performance
@@ -494,19 +546,19 @@ func (m *Meta) GetPartitionIdByName(tableId int64, partitionName string) (int64,
 		return 0, err
 	}
 
-	for partitionId, partition := range partitions {
-		if partition.Name == partitionName {
-			return partitionId, nil
-		}
+	if partitionId, found, lookupErr := lookupPartitionIdByName(partitions, m.DatabaseMeta.Id, tableId, partitionName); found {
+		return partitionId, nil
+	} else if lookupErr != nil {
+		return 0, lookupErr
 	}
 	partitions, err = m.getPartitionsWithUpdate(tableId, 0)
 	if err != nil {
 		return 0, err
 	}
-	for partitionId, partition := range partitions {
-		if partition.Name == partitionName {
-			return partitionId, nil
-		}
+	if partitionId, found, lookupErr := lookupPartitionIdByName(partitions, m.DatabaseMeta.Id, tableId, partitionName); found {
+		return partitionId, nil
+	} else if lookupErr != nil {
+		return 0, lookupErr
 	}
 
 	return 0, xerror.Errorf(xerror.Meta, "partition name %s not found", partitionName)
@@ -520,19 +572,29 @@ func (m *Meta) GetPartitionIdByRange(tableId int64, partitionRange string) (int6
 		return 0, err
 	}
 
-	for partitionId, partition := range partitions {
-		if partition.Range == partitionRange {
-			return partitionId, nil
+	if partitionId, found, lookupErr := lookupPartitionIdByRange(partitions, m.DatabaseMeta.Id, tableId, partitionRange); found {
+		return partitionId, nil
+	} else if lookupErr != nil {
+		// Refresh once in case the cached partition list contains stale conflicts.
+		partitions, err = m.getPartitionsWithUpdate(tableId, 0)
+		if err != nil {
+			return 0, err
 		}
+		if partitionId, found, retryErr := lookupPartitionIdByRange(partitions, m.DatabaseMeta.Id, tableId, partitionRange); found {
+			return partitionId, nil
+		} else if retryErr != nil {
+			return 0, retryErr
+		}
+		return 0, xerror.Errorf(xerror.Meta, "partition range %s not found", partitionRange)
 	}
 	partitions, err = m.getPartitionsWithUpdate(tableId, 0)
 	if err != nil {
 		return 0, err
 	}
-	for partitionId, partition := range partitions {
-		if partition.Range == partitionRange {
-			return partitionId, nil
-		}
+	if partitionId, found, lookupErr := lookupPartitionIdByRange(partitions, m.DatabaseMeta.Id, tableId, partitionRange); found {
+		return partitionId, nil
+	} else if lookupErr != nil {
+		return 0, lookupErr
 	}
 
 	return 0, xerror.Errorf(xerror.Meta, "partition range %s not found", partitionRange)

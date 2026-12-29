@@ -105,11 +105,12 @@ func NewThriftMeta(spec *base.Spec, rpcFactory rpc.IRpcFactory, tableIds []int64
 				Name:           partition.GetName(),
 				Range:          partition.GetRange(),
 				VisibleVersion: partition.GetVisibleVersion(),
+				IsTemp:         partition.GetIsTemp(),
 				IndexIdMap:     make(map[int64]*IndexMeta),
 				IndexNameMap:   make(map[string]*IndexMeta),
 			}
 			tableMeta.PartitionIdMap[partitionMeta.Id] = partitionMeta
-			tableMeta.PartitionRangeMap[partitionMeta.Range] = partitionMeta
+			tableMeta.registerPartitionRange(partitionMeta)
 
 			for _, index := range partition.GetIndexes() {
 				indexName := index.GetName()
@@ -124,7 +125,7 @@ func NewThriftMeta(spec *base.Spec, rpcFactory rpc.IRpcFactory, tableIds []int64
 				}
 				partitionMeta.IndexIdMap[indexMeta.Id] = indexMeta
 				partitionMeta.IndexNameMap[indexMeta.Name] = indexMeta
-				if tableMeta.Name == indexMeta.Name {
+				if tableMeta.Name == indexMeta.Name && (!partitionMeta.IsTemp || tableMeta.BaseIndexId == 0) {
 					tableMeta.BaseIndexId = indexMeta.Id
 				}
 
@@ -218,12 +219,7 @@ func (tm *ThriftMeta) GetPartitionIdByRange(tableId int64, partitionRange string
 		return 0, xerror.Errorf(xerror.Meta, "dbId: %d, tableId: %d not found", dbId, tableId)
 	}
 
-	partitionMeta, ok := tableMeta.PartitionRangeMap[partitionRange]
-	if !ok {
-		return 0, xerror.Errorf(xerror.Meta, "dbId: %d, tableId: %d, partitionRange: %s not found", dbId, tableId, partitionRange)
-	}
-
-	return partitionMeta.Id, nil
+	return tableMeta.resolvePartitionIdByRange(dbId, partitionRange)
 }
 
 func (tm *ThriftMeta) GetPartitionRangeMap(tableId int64) (map[string]*PartitionMeta, error) {

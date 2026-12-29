@@ -18,9 +18,13 @@ package ccr
 
 import (
 	"fmt"
+	"sort"
+	"strings"
 
 	base "github.com/selectdb/ccr_syncer/pkg/ccr/base"
 	"github.com/selectdb/ccr_syncer/pkg/rpc"
+	"github.com/selectdb/ccr_syncer/pkg/xerror"
+	log "github.com/sirupsen/logrus"
 	"github.com/tidwall/btree"
 )
 
@@ -34,18 +38,104 @@ type DatabaseMeta struct {
 }
 
 type TableMeta struct {
-	DatabaseMeta      *DatabaseMeta
-	Id                int64
-	BaseIndexId       int64
-	Name              string // maybe dirty, such after rename
-	Type              string
-	PartitionIdMap    map[int64]*PartitionMeta  // partitionId -> partitionMeta
-	PartitionRangeMap map[string]*PartitionMeta // partitionRange -> partitionMeta
+	DatabaseMeta             *DatabaseMeta
+	Id                       int64
+	BaseIndexId              int64
+	Name                     string // maybe dirty, such after rename
+	Type                     string
+	PartitionIdMap           map[int64]*PartitionMeta    // partitionId -> partitionMeta
+	PartitionRangeMap        map[string]*PartitionMeta   // partitionRange -> formal partitionMeta
+	AmbiguousPartitionRanges map[string][]*PartitionMeta // partitionRange -> conflicting non-temp partitions
 }
 
 // Stringer
 func (t *TableMeta) String() string {
 	return fmt.Sprintf("TableMeta{(id:%d), (name:%s), (type:%s)}", t.Id, t.Name, t.Type)
+}
+
+// registerPartitionRange indexes a formal partition by its range.
+// Temporary partitions never enter or overwrite PartitionRangeMap.
+// If multiple non-temp partitions share the same range (e.g. an older FE omits is_temp
+// and returns both formal and temp partitions), the range is marked ambiguous and removed
+// from PartitionRangeMap so routing never depends on partition return order.
+func (t *TableMeta) registerPartitionRange(partition *PartitionMeta) {
+	if partition == nil {
+		return
+	}
+	if partition.IsTemp {
+		log.Debugf("skip temp partition %d (%s) range %q from table %d (%s) range map",
+			partition.Id, partition.Name, partition.Range, t.Id, t.Name)
+		return
+	}
+	if t.PartitionRangeMap == nil {
+		t.PartitionRangeMap = make(map[string]*PartitionMeta)
+	}
+
+	r := partition.Range
+	if conflicts, ambiguous := t.AmbiguousPartitionRanges[r]; ambiguous {
+		for _, existing := range conflicts {
+			if existing.Id == partition.Id {
+				return
+			}
+		}
+		t.AmbiguousPartitionRanges[r] = append(conflicts, partition)
+		log.Warnf("ambiguous partition range %q in table %d (%s), matched partitions: %s",
+			r, t.Id, t.Name, formatPartitionMetas(t.AmbiguousPartitionRanges[r]))
+		return
+	}
+
+	if existing, ok := t.PartitionRangeMap[r]; ok {
+		if existing.Id == partition.Id {
+			t.PartitionRangeMap[r] = partition
+			return
+		}
+		if t.AmbiguousPartitionRanges == nil {
+			t.AmbiguousPartitionRanges = make(map[string][]*PartitionMeta)
+		}
+		t.AmbiguousPartitionRanges[r] = []*PartitionMeta{existing, partition}
+		delete(t.PartitionRangeMap, r)
+		log.Warnf("ambiguous partition range %q in table %d (%s), matched partitions: %s",
+			r, t.Id, t.Name, formatPartitionMetas(t.AmbiguousPartitionRanges[r]))
+		return
+	}
+
+	t.PartitionRangeMap[r] = partition
+}
+
+func (t *TableMeta) resolvePartitionIdByRange(dbId int64, partitionRange string) (int64, error) {
+	if conflicts, ambiguous := t.AmbiguousPartitionRanges[partitionRange]; ambiguous && len(conflicts) > 1 {
+		return 0, newAmbiguousPartitionRangeError(dbId, t.Id, partitionRange, conflicts)
+	}
+
+	partitionMeta, ok := t.PartitionRangeMap[partitionRange]
+	if !ok {
+		return 0, xerror.Errorf(xerror.Meta, "dbId: %d, tableId: %d, partitionRange: %s not found", dbId, t.Id, partitionRange)
+	}
+	if partitionMeta.IsTemp {
+		return 0, xerror.Errorf(xerror.Normal, "dbId: %d, tableId: %d, partitionRange: %s matched temp partition %d (%s)",
+			dbId, t.Id, partitionRange, partitionMeta.Id, partitionMeta.Name)
+	}
+
+	return partitionMeta.Id, nil
+}
+
+func formatPartitionMetas(partitions []*PartitionMeta) string {
+	sorted := make([]*PartitionMeta, len(partitions))
+	copy(sorted, partitions)
+	sort.Slice(sorted, func(i, j int) bool {
+		return sorted[i].Id < sorted[j].Id
+	})
+	parts := make([]string, 0, len(sorted))
+	for _, p := range sorted {
+		parts = append(parts, fmt.Sprintf("%d(%s)", p.Id, p.Name))
+	}
+	return "[" + strings.Join(parts, ", ") + "]"
+}
+
+func newAmbiguousPartitionRangeError(dbId, tableId int64, partitionRange string, conflicts []*PartitionMeta) error {
+	return xerror.XWrapf(errAmbiguousPartitionRange,
+		"dbId: %d, tableId: %d, partitionRange: %s matched multiple partitions: %s",
+		dbId, tableId, partitionRange, formatPartitionMetas(conflicts))
 }
 
 type PartitionMeta struct {
@@ -54,13 +144,14 @@ type PartitionMeta struct {
 	Name           string
 	Range          string
 	VisibleVersion int64
+	IsTemp         bool
 	IndexIdMap     map[int64]*IndexMeta  // indexId -> indexMeta
 	IndexNameMap   map[string]*IndexMeta // indexName -> indexMeta
 }
 
 // Stringer
 func (p *PartitionMeta) String() string {
-	return fmt.Sprintf("PartitionMeta{(id:%d), (name:%s), (range:%s)}", p.Id, p.Name, p.Range)
+	return fmt.Sprintf("PartitionMeta{(id:%d), (name:%s), (range:%s), (isTemp:%t)}", p.Id, p.Name, p.Range, p.IsTemp)
 }
 
 type IndexMeta struct {
