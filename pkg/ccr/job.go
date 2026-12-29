@@ -239,13 +239,17 @@ type Job struct {
 	rawStatus  RawJobStatus `json:"-"`
 
 	stop      chan struct{} `json:"-"`
+	stopOnce  sync.Once     `json:"-"`
 	isDeleted atomic.Bool   `json:"-"`
+	isRunning atomic.Bool   `json:"-"`
+	exited    atomic.Bool   `json:"-"`
 
 	asyncMvTableCache  map[int64]struct{}      `json:"-"`
 	concurrencyManager *rpc.ConcurrencyManager `json:"-"`
 	pipelineCtx        *JobPipelineContext     `json:"-"`
 
-	lock sync.Mutex `json:"-"`
+	lock     sync.Mutex `json:"-"`
+	cancelMu sync.Mutex `json:"-"`
 
 	// Current running backup/restore names for cancellation on deletion
 	currentBackupName  string `json:"-"`
@@ -1223,6 +1227,9 @@ func (j *Job) partialSync() error {
 		return xerror.Errorf(xerror.Normal, "invalid job sub sync state %d", j.progress.SubSyncState)
 	}
 
+	if j.isDeleted.Load() || j.isStopped() {
+		return context.Canceled
+	}
 	return j.partialSync()
 }
 
@@ -1886,6 +1893,9 @@ func (j *Job) fullSyncWithPermit() error {
 		return xerror.Errorf(xerror.Normal, "invalid job sub sync state %d", j.progress.SubSyncState)
 	}
 
+	if j.isDeleted.Load() || j.isStopped() {
+		return context.Canceled
+	}
 	return j.fullSync()
 }
 
@@ -2505,6 +2515,9 @@ func (j *Job) handleUpsert(binlog *festruct.TBinlog) error {
 		return xerror.Errorf(xerror.Normal, "invalid job sub sync state %d", j.progress.SubSyncState)
 	}
 
+	if j.isDeleted.Load() || j.isStopped() {
+		return context.Canceled
+	}
 	return j.handleUpsert(binlog)
 }
 
@@ -4913,16 +4926,24 @@ func (j *Job) incrementalSyncInternal() error {
 	return nil
 }
 
-func (j *Job) recoverJobProgress() error {
-	// parse progress
-	if progress, err := NewJobProgressFromJson(j.Name, j.db); err != nil {
+func (j *Job) loadJobProgress() (*JobProgress, error) {
+	progress, err := NewJobProgressFromJson(j.Name, j.db)
+	if err != nil {
 		log.Errorf("parse job progress failed, job: %s, err: %+v", j.Name, err)
-		return err
-	} else {
-		j.progress = progress
-		j.progress.isDeleted = &j.isDeleted // Set reference to job's isDeleted flag
-		return nil
+		return nil, err
 	}
+	progress.isDeleted = &j.isDeleted // Set reference to job's isDeleted flag
+	progress.stop = j.stop
+	return progress, nil
+}
+
+func (j *Job) recoverJobProgress() error {
+	progress, err := j.loadJobProgress()
+	if err != nil {
+		return err
+	}
+	j.progress = progress
+	return nil
 }
 
 // tableSync is a function that synchronizes a table between the source and destination databases.
@@ -5244,14 +5265,21 @@ func (j *Job) Run() error {
 	defer gls.DeleteGls(gls.GoID())
 
 	defer j.releasePermit()
+	defer j.markExited()
 
 	// Initialize context for cancellation
-	j.ctx, j.cancel = context.WithCancel(context.Background())
+	j.ensureContext()
+	if j.isDeleted.Load() || j.isStopped() {
+		return nil
+	}
 
 	// retry 3 times to check IsProgressExist
 	var isProgressExist bool
 	var err error
 	for i := 0; i < 3; i++ {
+		if j.isDeleted.Load() || j.isStopped() {
+			return nil
+		}
 		isProgressExist, err = j.db.IsProgressExist(j.Name)
 		if err == nil {
 			break
@@ -5263,17 +5291,30 @@ func (j *Job) Run() error {
 	}
 
 	if isProgressExist {
-		if err := j.recoverJobProgress(); err != nil {
+		progress, err := j.loadJobProgress()
+		if err != nil {
 			log.Errorf("recover job %s progress failed: %+v", j.Name, err)
 			return err
 		}
+		j.lock.Lock()
+		j.progress = progress
+		j.lock.Unlock()
 	} else {
-		j.progress = NewJobProgress(j.Name, j.SyncType, j.db)
-		j.progress.isDeleted = &j.isDeleted // Set reference to job's isDeleted flag
+		progress := NewJobProgress(j.Name, j.SyncType, j.db)
+		progress.isDeleted = &j.isDeleted // Set reference to job's isDeleted flag
+		progress.stop = j.stop
+		j.lock.Lock()
+		j.progress = progress
 		info := fmt.Sprintf("new job, job: %s, sync type: %v", j.Name, j.SyncType)
-		if err := j.NewSnapshot(0, info); err != nil {
+		err = j.NewSnapshot(0, info)
+		j.lock.Unlock()
+		if err != nil {
 			return err
 		}
+	}
+
+	if j.isDeleted.Load() || j.isStopped() {
+		return nil
 	}
 
 	// Hack: for drop table
@@ -5313,9 +5354,17 @@ func (j *Job) desyncDB() error {
 }
 
 func (j *Job) Sync() error {
+	if j.isDeleted.Load() {
+		return xerror.Errorf(xerror.Normal, "job %s is deleted", j.Name)
+	}
+
 	defer j.raiseInterruptSignal()()
 	j.lock.Lock()
 	defer j.lock.Unlock()
+
+	if j.isDeleted.Load() {
+		return xerror.Errorf(xerror.Normal, "job %s is deleted", j.Name)
+	}
 
 	if j.SyncType == DBSync {
 		return j.syncDB()
@@ -5352,9 +5401,17 @@ func (j *Job) syncDB() error {
 }
 
 func (j *Job) Desync() error {
+	if j.isDeleted.Load() {
+		return xerror.Errorf(xerror.Normal, "job %s is deleted", j.Name)
+	}
+
 	defer j.raiseInterruptSignal()()
 	j.lock.Lock()
 	defer j.lock.Unlock()
+
+	if j.isDeleted.Load() {
+		return xerror.Errorf(xerror.Normal, "job %s is deleted", j.Name)
+	}
 
 	if j.SyncType == DBSync {
 		return j.desyncDB()
@@ -5373,27 +5430,92 @@ func (j *Job) CheckCreateTable(tableName, expectedStr string) (bool, error) {
 	return strings.Contains(createSql, expectedStr), nil
 }
 
+func (j *Job) ensureContext() {
+	j.cancelMu.Lock()
+	defer j.cancelMu.Unlock()
+	if j.ctx == nil {
+		j.ctx, j.cancel = context.WithCancel(context.Background())
+	}
+	if j.isDeleted.Load() && j.cancel != nil {
+		j.cancel()
+	}
+}
+
+func (j *Job) cancelContext() {
+	j.cancelMu.Lock()
+	cancel := j.cancel
+	j.cancelMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (j *Job) markRunning() {
+	j.exited.Store(false)
+	j.isRunning.Store(true)
+}
+
+func (j *Job) markExited() {
+	j.isRunning.Store(false)
+	j.exited.Store(true)
+}
+
+func (j *Job) IsRunning() bool {
+	return j.isRunning.Load()
+}
+
+func (j *Job) IsExited() bool {
+	return j.exited.Load()
+}
+
+func (j *Job) isStopped() bool {
+	if j.stop == nil {
+		return false
+	}
+	select {
+	case <-j.stop:
+		return true
+	default:
+		return false
+	}
+}
+
+func (j *Job) closeStop() {
+	if j.stop == nil {
+		return
+	}
+	j.stopOnce.Do(func() {
+		close(j.stop)
+	})
+}
+
+func (j *Job) checkControllable() error {
+	if j.isDeleted.Load() {
+		return xerror.Errorf(xerror.Normal, "job %s is deleted", j.Name)
+	}
+	if j.exited.Load() {
+		return xerror.Errorf(xerror.Normal, "job %s has exited and is not running", j.Name)
+	}
+	return nil
+}
+
 // stop job
 func (j *Job) Stop() {
-	close(j.stop)
+	j.closeStop()
+	j.wakeInterruptConsumer()
 }
 
 // delete job
 func (j *Job) Delete() {
 	j.isDeleted.Store(true)
 
-	// 1. Set interrupt signal to let pipeline loop detect deletion
-	atomic.AddInt32(&j.Extra.InterruptSignal, 1)
-	select {
-	case j.Extra.InterruptCh <- struct{}{}:
-	default:
-		// Channel may be full, ignore
-	}
+	// 1. Close stop channel and wake interrupt consumer immediately so Persist() retry,
+	// consumeInterruptSignals(), and run() exit without waiting for RPCs or timers.
+	j.closeStop()
+	j.wakeInterruptConsumer()
 
 	// 2. Cancel job context to interrupt WaitTransactionDone etc.
-	if j.cancel != nil {
-		j.cancel()
-	}
+	j.cancelContext()
 
 	// 3. Cancel pipeline context to interrupt async ingest goroutines
 	if j.pipelineCtx != nil {
@@ -5416,9 +5538,6 @@ func (j *Job) Delete() {
 
 	j.currentBackupName = ""
 	j.currentRestoreName = ""
-
-	// 5. Close stop channel
-	close(j.stop)
 }
 
 func (j *Job) maybeDeleted() bool {
@@ -5552,9 +5671,17 @@ func (j *Job) getJobState() JobState {
 }
 
 func (j *Job) changeJobState(state JobState) error {
+	if err := j.checkControllable(); err != nil {
+		return err
+	}
+
 	defer j.raiseInterruptSignal()()
 	j.lock.Lock()
 	defer j.lock.Unlock()
+
+	if err := j.checkControllable(); err != nil {
+		return err
+	}
 
 	if j.State == state {
 		log.Debugf("job %s state is already %s", j.Name, state)
@@ -5593,9 +5720,9 @@ type RawJobStatus struct {
 }
 
 func (j *Job) updateJobStatus() {
-	atomic.StoreInt64(&j.rawStatus.commitSeq, j.progress.PrevCommitSeq)
 	atomic.StoreInt32(&j.rawStatus.state, int32(j.State))
 	if j.progress != nil {
+		atomic.StoreInt64(&j.rawStatus.commitSeq, j.progress.PrevCommitSeq)
 		atomic.StoreInt32(&j.rawStatus.progressState, int32(j.progress.SyncState))
 		j.errStats.observeCommitSeq(j.progress.PrevCommitSeq, time.Now())
 	}
@@ -5627,9 +5754,17 @@ func (j *Job) Status() *JobStatus {
 }
 
 func (j *Job) UpdateHostMapping(srcHostMaps, destHostMaps map[string]string) error {
+	if err := j.checkControllable(); err != nil {
+		return err
+	}
+
 	defer j.raiseInterruptSignal()()
 	j.lock.Lock()
 	defer j.lock.Unlock()
+
+	if err := j.checkControllable(); err != nil {
+		return err
+	}
 
 	oldSrcHostMapping := j.Src.HostMapping
 	if j.Src.HostMapping == nil {
@@ -5689,9 +5824,17 @@ func (j *Job) SkipBinlog(params SkipBinlogParams) error {
 		return xerror.Errorf(xerror.Normal, "invalid skip method: %s", params.SkipBy)
 	}
 
+	if err := j.checkControllable(); err != nil {
+		return err
+	}
+
 	defer j.raiseInterruptSignal()()
 	j.lock.Lock()
 	defer j.lock.Unlock()
+
+	if err := j.checkControllable(); err != nil {
+		return err
+	}
 
 	j.Extra.SkipBinlog = true
 	j.Extra.SkipCommitSeq = params.SkipCommitSeq
@@ -5853,21 +5996,45 @@ func (j *Job) GetDestMeta() Metaer {
 	return j.destMeta
 }
 
+func (j *Job) wakeInterruptConsumer() {
+	if j.Extra.InterruptCh == nil {
+		return
+	}
+	select {
+	case j.Extra.InterruptCh <- struct{}{}:
+	default:
+	}
+}
+
 func (j *Job) raiseInterruptSignal() func() {
 	atomic.AddInt32(&j.Extra.InterruptSignal, 1)
+	var once sync.Once
 	return func() {
-		j.Extra.InterruptCh <- struct{}{}
+		once.Do(func() {
+			if atomic.AddInt32(&j.Extra.InterruptSignal, -1) <= 0 {
+				j.wakeInterruptConsumer()
+			}
+		})
 	}
 }
 
 func (j *Job) hasInterruptSignal() bool {
-	return atomic.LoadInt32(&j.Extra.InterruptSignal) > 0
+	return atomic.LoadInt32(&j.Extra.InterruptSignal) > 0 || j.isDeleted.Load() || j.isStopped()
 }
 
 func (j *Job) consumeInterruptSignals() {
-	for j.hasInterruptSignal() {
-		<-j.Extra.InterruptCh
-		atomic.AddInt32(&j.Extra.InterruptSignal, -1)
+	for atomic.LoadInt32(&j.Extra.InterruptSignal) > 0 {
+		if j.isDeleted.Load() || j.isStopped() {
+			return
+		}
+		if j.Extra.InterruptCh == nil {
+			return
+		}
+		select {
+		case <-j.Extra.InterruptCh:
+		case <-j.stop:
+			return
+		}
 	}
 }
 

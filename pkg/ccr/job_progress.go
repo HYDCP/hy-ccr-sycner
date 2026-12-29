@@ -202,9 +202,11 @@ type PendingDropDestTable struct {
 }
 
 type JobProgress struct {
-	JobName   string       `json:"job_name"`
-	db        storage.DB   `json:"-"`
-	isDeleted *atomic.Bool `json:"-"` // Reference to Job's isDeleted flag, used to prevent persist after deletion
+	JobName       string          `json:"job_name"`
+	db            storage.DB      `json:"-"`
+	isDeleted     *atomic.Bool    `json:"-"` // Reference to Job's isDeleted flag, used to prevent persist after deletion
+	stop          <-chan struct{} `json:"-"` // Reference to Job's stop channel, used to interrupt persist retry immediately
+	retryInterval time.Duration   `json:"-"` // Optional override for persist retry interval (defaults to UPDATE_JOB_PROGRESS_DURATION)
 
 	// Table/DB big sync state machine states
 	SyncState SyncState `json:"sync_state"`
@@ -487,14 +489,55 @@ func (j *JobProgress) Rollback() {
 	j.Persist()
 }
 
-// write progress to db, busy loop until success
+func (j *JobProgress) shouldAbortPersist() bool {
+	if j.isDeleted != nil && j.isDeleted.Load() {
+		return true
+	}
+	if j.stop != nil {
+		select {
+		case <-j.stop:
+			return true
+		default:
+		}
+	}
+	return false
+}
+
+func (j *JobProgress) persistRetryDuration() time.Duration {
+	if j.retryInterval > 0 {
+		return j.retryInterval
+	}
+	return UPDATE_JOB_PROGRESS_DURATION
+}
+
+func (j *JobProgress) waitPersistRetry() bool {
+	if j.shouldAbortPersist() {
+		return false
+	}
+	interval := j.persistRetryDuration()
+	if j.stop == nil {
+		time.Sleep(interval)
+		return !j.shouldAbortPersist()
+	}
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
+	select {
+	case <-j.stop:
+		return false
+	case <-timer.C:
+		return !j.shouldAbortPersist()
+	}
+}
+
+// write progress to db, busy loop until success or deleted/stopped
 // TODO: add timeout check
 func (j *JobProgress) Persist() {
-	// Check if job is deleted before persisting.
+	// Check if job is deleted or stopped before persisting.
 	// This prevents a deleted job's goroutine from overwriting a new job's progress
-	// when they have the same name (the database uses job_name as the primary key).
-	if j.isDeleted != nil && j.isDeleted.Load() {
-		log.Infof("job %s is deleted, skip persist progress", j.JobName)
+	// when they have the same name (the database uses job_name as the primary key),
+	// and allows Delete/Stop to interrupt retries without holding job.lock indefinitely.
+	if j.shouldAbortPersist() {
+		log.Infof("job %s is deleted or stopped, skip persist progress", j.JobName)
 		return
 	}
 
@@ -504,9 +547,9 @@ func (j *JobProgress) Persist() {
 	defer xmetrics.RecordJobProgressPersist(j.JobName)()
 
 	for {
-		// Check again in the loop in case job is deleted during retry
-		if j.isDeleted != nil && j.isDeleted.Load() {
-			log.Infof("job %s is deleted during persist retry, abort", j.JobName)
+		// Check again in the loop in case job is deleted or stopped during retry
+		if j.shouldAbortPersist() {
+			log.Infof("job %s is deleted or stopped during persist retry, abort", j.JobName)
 			return
 		}
 
@@ -515,7 +558,10 @@ func (j *JobProgress) Persist() {
 		jsonBytes, err := json.Marshal(j)
 		if err != nil {
 			log.Errorf("parse job progress failed, error: %+v", err)
-			time.Sleep(UPDATE_JOB_PROGRESS_DURATION)
+			if !j.waitPersistRetry() {
+				log.Infof("job %s is deleted or stopped during persist retry, abort", j.JobName)
+				return
+			}
 			continue
 		}
 
@@ -523,7 +569,10 @@ func (j *JobProgress) Persist() {
 		err = j.db.UpdateProgress(j.JobName, string(jsonBytes))
 		if err != nil {
 			log.Errorf("update job progress failed, error: %+v", err)
-			time.Sleep(UPDATE_JOB_PROGRESS_DURATION)
+			if !j.waitPersistRetry() {
+				log.Infof("job %s is deleted or stopped during persist retry, abort", j.JobName)
+				return
+			}
 			continue
 		}
 
