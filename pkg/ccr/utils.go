@@ -52,6 +52,9 @@ func NewBackupJobInfoFromJson(data []byte) (*BackupJobInfo, error) {
 	if err := json.Unmarshal(data, &jobInfo); err != nil {
 		return nil, xerror.Wrapf(err, xerror.Normal, "unmarshal job info error: %v", err)
 	}
+	if jobInfo.TableCommitSeqMap == nil {
+		jobInfo.TableCommitSeqMap = make(map[int64]int64)
+	}
 	return jobInfo, nil
 }
 
