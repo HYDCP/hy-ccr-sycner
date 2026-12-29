@@ -19,9 +19,13 @@ package storage
 import (
 	"fmt"
 	"sort"
+	"strconv"
+	"strings"
 
 	"github.com/selectdb/ccr_syncer/pkg/xerror"
 )
+
+const rebalanceSQLBatchSize = 500
 
 type LoadInfo struct {
 	NowLoad   int
@@ -89,4 +93,87 @@ func RebalanceLoad(additionalLoad int, currentLoad int, loadList LoadSlice) (Loa
 	}
 
 	return load, nil
+}
+
+func dedupStrings(items []string) []string {
+	if len(items) <= 1 {
+		return items
+	}
+	seen := make(map[string]struct{}, len(items))
+	result := make([]string, 0, len(items))
+	for _, item := range items {
+		if _, ok := seen[item]; ok {
+			continue
+		}
+		seen[item] = struct{}{}
+		result = append(result, item)
+	}
+	return result
+}
+
+func buildQuestionPlaceholders(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(3*n - 2)
+	for i := 0; i < n; i++ {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		b.WriteByte('?')
+	}
+	return b.String()
+}
+
+func buildDollarPlaceholders(startIdx, n int) string {
+	if n <= 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(5 * n)
+	for i := 0; i < n; i++ {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		b.WriteByte('$')
+		b.WriteString(strconv.Itoa(startIdx + i))
+	}
+	return b.String()
+}
+
+func stringsToAny(items []string) []interface{} {
+	args := make([]interface{}, len(items))
+	for i, item := range items {
+		args[i] = item
+	}
+	return args
+}
+
+func prependArgAndStrings(first interface{}, items []string) []interface{} {
+	args := make([]interface{}, len(items)+1)
+	args[0] = first
+	for i, item := range items {
+		args[i+1] = item
+	}
+	return args
+}
+
+func forEachStringBatch(items []string, batchSize int, fn func(batch []string) error) error {
+	if len(items) == 0 {
+		return nil
+	}
+	if batchSize <= 0 {
+		batchSize = rebalanceSQLBatchSize
+	}
+	for start := 0; start < len(items); start += batchSize {
+		end := start + batchSize
+		if end > len(items) {
+			end = len(items)
+		}
+		if err := fn(items[start:end]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
