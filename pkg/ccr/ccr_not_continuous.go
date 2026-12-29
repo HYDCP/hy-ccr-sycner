@@ -294,6 +294,7 @@ func (j *Job) planCcrCommitResync(commitSeq, txnId int64, statusCode tstatus.TSt
 // startCcrResync starts the resync persisted in the progress, from the commit seq of the committed transaction: the
 // snapshot is taken after it, and the binlogs it contains are filtered as for any partial or full sync.
 func (j *Job) startCcrResync() error {
+	j.invalidateThriftMetaCache()
 	resync := j.progress.CcrResync
 	if err := j.startCcrResyncInternal(resync); err != nil {
 		log.Warnf("start the resync of the not continuous partitions %+v failed, retry on the next tick: %v",

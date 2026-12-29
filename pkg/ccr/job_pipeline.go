@@ -369,6 +369,7 @@ func (j *Job) pipelineSync() error {
 		case RollbackPipeline:
 			// NOTE: pipelineCtx may be nil, if the pipeline is not started.
 			log.Tracef("pipeline sync: rollback pipeline")
+			j.invalidateThriftMetaCache()
 			if err := j.mayLoadPipelineInMemoryData(); err != nil {
 				return err
 			}
@@ -458,6 +459,7 @@ func (j *Job) resetPipeline() {
 		panic("should not be here")
 	}
 
+	j.invalidateThriftMetaCache()
 	j.pipelineCtx.Cancel()
 	j.pipelineCtx = nil
 }
@@ -471,6 +473,8 @@ func (j *Job) rollbackPipeline() error {
 	if !j.isNeedRollbackPipeline() {
 		panic("should not be here")
 	}
+
+	j.invalidateThriftMetaCache()
 
 	if j.progress.SubSyncState.BinlogType == BinlogUpsert {
 		// compatible with the old version, convert it to Done state to rollback it.
@@ -596,12 +600,13 @@ func (j *Job) buildTxnContextWithRetry(binlog *festruct.TBinlog) (*TxnContext, e
 	ctx, err := j.buildTxnContext(binlog)
 	if err == nil {
 		return ctx, nil
-	} else if !xerror.IsCategory(err, xerror.Meta) {
-		return nil, err
-	} else {
-		log.Warnf("a meta error occurred, retry to handle upsert binlog again, commitSeq: %d", binlog.GetCommitSeq())
-		return j.buildTxnContext(binlog)
 	}
+	j.invalidateThriftMetaCache()
+	if !xerror.IsCategory(err, xerror.Meta) {
+		return nil, err
+	}
+	log.Warnf("a meta error occurred, retry to handle upsert binlog again, commitSeq: %d", binlog.GetCommitSeq())
+	return j.buildTxnContext(binlog)
 }
 
 func (j *Job) buildTxnContext(binlog *festruct.TBinlog) (*TxnContext, error) {
@@ -720,6 +725,7 @@ func (j *Job) beginTxn(ctx *TxnContext) error {
 			for _, tableRecord := range ctx.TableRecords {
 				delete(j.progress.TableMapping, tableRecord.Id)
 			}
+			j.invalidateThriftMetaCache()
 		}
 		return xerror.Errorf(xerror.Normal, "begin txn failed, status: %v", beginTxnResp.GetStatus())
 	}
@@ -791,12 +797,13 @@ func (j *Job) prepareIngestJobWithRetry(ctx *TxnContext) (*IngestBinlogJob, erro
 	job, err := j.prepareIngestJob(ctx)
 	if err == nil {
 		return job, nil
-	} else if !xerror.IsCategory(err, xerror.Meta) {
-		return nil, err
-	} else {
-		log.Warnf("a meta error occurred, retry to handle upsert binlog again, commitSeq: %d", ctx.CommitSeq)
-		return j.prepareIngestJob(ctx)
 	}
+	j.invalidateThriftMetaCache()
+	if !xerror.IsCategory(err, xerror.Meta) {
+		return nil, err
+	}
+	log.Warnf("a meta error occurred, retry to handle upsert binlog again, commitSeq: %d", ctx.CommitSeq)
+	return j.prepareIngestJob(ctx)
 }
 
 func (j *Job) prepareIngestJob(ctx *TxnContext) (*IngestBinlogJob, error) {
