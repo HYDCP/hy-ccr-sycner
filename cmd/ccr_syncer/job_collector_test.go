@@ -320,8 +320,23 @@ func TestJobCollectorPublishesWholeLagSnapshots(t *testing.T) {
 	require.Equal(t, okLag, first.Jobs[prefix+"ok"])
 	require.Empty(t, first.Jobs[prefix+"flaky"].Error)
 
+	// Round 3: caught up (lag=0, next_binlog_timestamp=-1) while source still has
+	// a latest binlog (last_binlog_timestamp > 0): preserve last_binlog_timestamp_ms
+	// and clamp Prometheus lag_seconds to 0.
+	fe.lags["ok"] = jobCollectorLagResponse(0, 0)
+	fe.lags["ok"].NextBinlogTimestamp = func() *int64 { v := int64(-1); return &v }()
+	fe.lags["ok"].LastBinlogTimestamp = func() *int64 { v := int64(8500); return &v }()
+	require.NoError(t, collector.updateMetrics())
+	require.Len(t, published, 3)
+	thirdOk := published[2].Jobs[prefix+"ok"]
+	require.Equal(t, int64(0), thirdOk.Lag)
+	require.Equal(t, int64(0), thirdOk.NextCommitSeq)
+	require.Equal(t, int64(-1), thirdOk.NextBinlogTimestampMs)
+	require.Equal(t, int64(8500), thirdOk.LastBinlogTimestampMs)
+	require.Equal(t, float64(0), jobCollectorMetrics(t, prefix+"ok")["ccr_job_running_lag_seconds"])
+
 	// A round that cannot list the jobs keeps the previous snapshot.
 	db.listErr = errors.New("meta db down")
 	require.Error(t, collector.updateMetrics())
-	require.Len(t, published, 2)
+	require.Len(t, published, 3)
 }

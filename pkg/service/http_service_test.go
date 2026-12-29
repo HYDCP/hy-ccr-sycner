@@ -305,7 +305,9 @@ func TestJobLagsHandler(t *testing.T) {
 	nextSeq, hasNext := caughtUpNoLast["next_commit_seq"]
 	require.True(t, hasNext)
 	require.Equal(t, float64(0), nextSeq)
-	require.Nil(t, caughtUpNoLast["next_binlog_timestamp_ms"])
+	nextTs, hasNextTs := caughtUpNoLast["next_binlog_timestamp_ms"]
+	require.True(t, hasNextTs)
+	require.Nil(t, nextTs)
 	_, hasLastTs := caughtUpNoLast["last_binlog_timestamp_ms"]
 	require.False(t, hasLastTs)
 

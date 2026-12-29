@@ -408,9 +408,11 @@ func (s *HttpService) jobLagsHandler(w http.ResponseWriter, r *http.Request) {
 		Jobs              []ccr.JobLagEntry `json:"jobs"`
 	}
 	snapshot := s.jobManager.JobLagSnapshot()
-	jobsView := s.jobManager.JobsView()
+	var jobsView []*ccr.Job
 	if s.jobLagsJobs != nil {
 		jobsView = s.jobLagsJobs()
+	} else {
+		jobsView = s.jobManager.JobsView()
 	}
 	res := &result{
 		defaultResult:     newSuccessResult(),

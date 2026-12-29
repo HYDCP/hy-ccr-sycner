@@ -129,6 +129,25 @@ func TestBuildJobLagEntries(t *testing.T) {
 	require.Nil(t, entries[0].LastBinlogTimestampMs)
 	require.Equal(t, int64(2), entries[0].ConsecutiveFailures)
 
+	// When FE leaves last_binlog_timestamp unset (0) on a computed entry,
+	// last_binlog_timestamp_ms is omitted while next_commit_seq is still emitted.
+	zeroLastTs := BuildJobLagEntries([]*Job{{Name: "z"}}, &JobLagSnapshot{
+		GeneratedAt: 9_000,
+		Jobs: map[string]JobLag{
+			"z": {Lag: 0, NextCommitSeq: 0, NextBinlogTimestampMs: 0, LastBinlogTimestampMs: 0, CommitSeq: 10, ComputedAt: 9_000},
+		},
+	})
+	zeroData, err := json.Marshal(zeroLastTs)
+	require.NoError(t, err)
+	var zeroRaw []map[string]any
+	require.NoError(t, json.Unmarshal(zeroData, &zeroRaw))
+	require.Len(t, zeroRaw, 1)
+	nextVal, hasNext := zeroRaw[0]["next_commit_seq"]
+	require.True(t, hasNext)
+	require.Equal(t, float64(0), nextVal)
+	_, hasLastTs = zeroRaw[0]["last_binlog_timestamp_ms"]
+	require.False(t, hasLastTs)
+
 	data, err = json.Marshal(BuildJobLagEntries(nil, snapshot))
 	require.NoError(t, err)
 	require.Equal(t, "[]", string(data))

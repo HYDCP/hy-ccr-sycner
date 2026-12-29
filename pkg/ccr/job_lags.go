@@ -48,7 +48,10 @@ type JobLagSnapshot struct {
 }
 
 // JobLagEntry is one job of GET /job_lags. Time fields are unix epoch
-// milliseconds; the lag fields are null until the collector computed them.
+// milliseconds. lag, next_binlog_timestamp_ms, commit_seq and computed_at are
+// null until computed; next_commit_seq is omitted until computed (0 when caught
+// up), and last_binlog_timestamp_ms is omitted when unknown (<= 0) or not yet
+// computed.
 type JobLagEntry struct {
 	Name                  string `json:"name"`
 	Lag                   *int64 `json:"lag"`
