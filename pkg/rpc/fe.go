@@ -100,6 +100,10 @@ type RestoreSnapshotRequest struct {
 	// PropertiesOverride allows caller to pass-through properties for restore job,
 	// such as replication settings. If set, it will be preferred over defaults.
 	PropertiesOverride map[string]string
+	// Payload optionally carries prepared/reusable Meta and JobInfo bytes with their
+	// compression state so repeated RestoreSnapshot attempts and FE master redirects
+	// avoid redundant gzip decompression/compression and reallocations.
+	Payload *SnapshotPayload
 }
 
 type IFeRpc interface {
@@ -479,6 +483,16 @@ func (rpc *FeRpc) GetSnapshot(spec *base.Spec, labelName string, compress bool) 
 }
 
 func (rpc *FeRpc) RestoreSnapshot(spec *base.Spec, req *RestoreSnapshotRequest) (*festruct.TRestoreSnapshotResult_, error) {
+	if req != nil && req.Payload == nil && req.SnapshotResult != nil {
+		// Cache prepared payload across FE redirects within this RestoreSnapshot call
+		// without mutating the caller's request struct.
+		reqCopy := *req
+		reqCopy.Payload = NewSnapshotPayload(
+			req.SnapshotResult.GetMeta(), false,
+			req.SnapshotResult.GetJobInfo(), false,
+		)
+		req = &reqCopy
+	}
 	caller := func(client IFeRpc) (resultType, error) {
 		return client.RestoreSnapshot(spec, req)
 	}
@@ -848,19 +862,10 @@ func (rpc *singleFeClient) RestoreSnapshot(spec *base.Spec, restoreReq *RestoreS
 		// default fallback for compatibility: keep downstream replicas consistent with upstream
 		properties["reserve_replica"] = "true"
 	}
-	// Support compressed snapshot
-	meta := restoreReq.SnapshotResult.GetMeta()
-	jobInfo := restoreReq.SnapshotResult.GetJobInfo()
-	if restoreReq.Compress {
-		var err error
-		meta, err = utils.GZIPCompress(meta)
-		if err != nil {
-			return nil, xerror.Wrapf(err, xerror.Normal, "gzip compress snapshot meta error: %v", err)
-		}
-		jobInfo, err = utils.GZIPCompress(jobInfo)
-		if err != nil {
-			return nil, xerror.Wrapf(err, xerror.Normal, "gzip compress snapshot job info error: %v", err)
-		}
+	// Support compressed snapshot with cached/pass-through payload reuse.
+	meta, jobInfo, err := restoreReq.PreparePayload()
+	if err != nil {
+		return nil, err
 	}
 
 	req := &festruct.TRestoreSnapshotRequest{
