@@ -375,6 +375,7 @@ func NewJobFromJson(jsonData string, db storage.DB, factory *Factory) (*Job, err
 	job.jobFactory = NewJobFactory()
 	job.concurrencyManager = rpc.NewConcurrencyManager()
 	job.Extra.InterruptCh = make(chan any, 1)
+	atomic.StoreInt32(&job.rawStatus.state, int32(job.State))
 	return &job, nil
 }
 
@@ -4814,7 +4815,9 @@ func (j *Job) maySkipBinlog() (bool, error) {
 		} else if !exists {
 			log.Warnf("the user required table %s (id %d) is not exists in source, ignore this skipping requirement",
 				j.Extra.SkipTable, j.Extra.SkipTableId)
-			j.Extra.SkipBinlog = false
+			if err := j.clearSkipBinlog(); err != nil {
+				return true, err
+			}
 		} else {
 			replace, isView := true, false
 			return true, j.NewPartialSnapshot(j.Extra.SkipTableId, j.Extra.SkipTable, nil, replace, isView)
@@ -4973,49 +4976,128 @@ func (j *Job) dbSync() error {
 	}
 }
 
+func (j *Job) isStopped() bool {
+	if j.stop == nil {
+		return false
+	}
+	select {
+	case <-j.stop:
+		return true
+	default:
+		return false
+	}
+}
+
+func (j *Job) clearSkipBinlog() error {
+	prevSkipBinlog := j.Extra.SkipBinlog
+	prevSkipCommitSeq := j.Extra.SkipCommitSeq
+	prevSkipBy := j.Extra.SkipBy
+	prevSkipTable := j.Extra.SkipTable
+	prevSkipTableId := j.Extra.SkipTableId
+
+	j.Extra.SkipBinlog = false
+	j.Extra.SkipCommitSeq = 0
+	j.Extra.SkipBy = ""
+	j.Extra.SkipTable = ""
+	j.Extra.SkipTableId = 0
+
+	if j.db != nil && !j.isDeleted.Load() {
+		if err := j.persistJob(); err != nil {
+			if errors.Is(err, storage.ErrJobNotExists) {
+				log.Warnf("persist cleared skip binlog for job %s skipped: job not exists in db", j.Name)
+				return nil
+			}
+			j.Extra.SkipBinlog = prevSkipBinlog
+			j.Extra.SkipCommitSeq = prevSkipCommitSeq
+			j.Extra.SkipBy = prevSkipBy
+			j.Extra.SkipTable = prevSkipTable
+			j.Extra.SkipTableId = prevSkipTableId
+			return err
+		}
+	}
+	return nil
+}
+
+func (j *Job) consumeCommittedSkipBinlog() error {
+	if !j.Extra.SkipBinlog {
+		return nil
+	}
+
+	committed := false
+	switch j.Extra.SkipBy {
+	case SkipBySilence:
+		if j.Extra.SkipCommitSeq <= j.progress.PrevCommitSeq {
+			// The binlog has been committed.
+			committed = true
+		}
+	case SkipByFullSync:
+		if j.progress.SyncState == DBFullSync || j.progress.SyncState == TableFullSync {
+			// The fullsync has been triggered.
+			committed = true
+		}
+	case SkipByPartialSync:
+		if (j.progress.SyncState == DBPartialSync || j.progress.SyncState == TablePartialSync) &&
+			j.progress.PartialSyncData != nil &&
+			j.progress.PartialSyncData.Table == j.Extra.SkipTable &&
+			j.progress.PartialSyncData.TableId == j.Extra.SkipTableId &&
+			len(j.progress.PartialSyncData.Partitions) == 0 {
+			// The partial sync has been triggered.
+			committed = true
+		}
+	}
+	if !committed {
+		return nil
+	}
+
+	prevSkipBy := j.Extra.SkipBy
+	prevSkipCommitSeq := j.Extra.SkipCommitSeq
+	prevSkipTable := j.Extra.SkipTable
+	prevSkipTableId := j.Extra.SkipTableId
+	if err := j.clearSkipBinlog(); err != nil {
+		return err
+	}
+	log.Infof("reset skip binlog, skip by: %s, skip commit seq: %d, prev commit seq: %d, skip table: %s, skip table id: %d",
+		prevSkipBy, prevSkipCommitSeq, j.progress.PrevCommitSeq, prevSkipTable, prevSkipTableId)
+	return nil
+}
+
 func (j *Job) sync() error {
+	_, err := j.syncOnce()
+	return err
+}
+
+func (j *Job) syncOnce() (bool, error) {
 	j.lock.Lock()
 	defer j.lock.Unlock()
 
+	if j.isDeleted.Load() || j.isStopped() || j.State != JobRunning {
+		j.releasePermit()
+		return false, nil
+	}
+
 	// Update the skip state
-	if j.Extra.SkipBinlog {
-		committed := false
-		switch j.Extra.SkipBy {
-		case SkipBySilence:
-			if j.Extra.SkipCommitSeq <= j.progress.PrevCommitSeq {
-				// The binlog has been committed.
-				committed = true
-			}
-		case SkipByFullSync:
-			if j.progress.SyncState == DBFullSync || j.progress.SyncState == TableFullSync {
-				// The fullsync has been triggered.
-				committed = true
-			}
-		case SkipByPartialSync:
-			if (j.progress.SyncState == DBPartialSync || j.progress.SyncState == TablePartialSync) &&
-				j.progress.PartialSyncData.Table == j.Extra.SkipTable &&
-				j.progress.PartialSyncData.TableId == j.Extra.SkipTableId &&
-				j.progress.PartialSyncData.Partitions == nil {
-				// The partial sync has been triggered.
-				committed = true
-			}
-		}
-		if committed {
-			j.Extra.SkipBinlog = false
-			log.Infof("reset skip binlog, skip by: %s, skip commit seq: %d, prev commit seq: %d, skip table: %s, skip table id: %d",
-				j.Extra.SkipBy, j.Extra.SkipCommitSeq, j.progress.PrevCommitSeq, j.Extra.SkipTable, j.Extra.SkipTableId)
-		}
+	if err := j.consumeCommittedSkipBinlog(); err != nil {
+		return true, err
 	}
 
 	j.updateJobStatus()
+	var err error
 	switch j.SyncType {
 	case TableSync:
-		return j.tableSync()
+		err = j.tableSync()
 	case DBSync:
-		return j.dbSync()
+		err = j.dbSync()
 	default:
-		return xerror.Errorf(xerror.Normal, "unknown table sync type: %v", j.SyncType)
+		err = xerror.Errorf(xerror.Normal, "unknown table sync type: %v", j.SyncType)
 	}
+	if err != nil {
+		return true, err
+	}
+
+	if err := j.consumeCommittedSkipBinlog(); err != nil {
+		return true, err
+	}
+	return true, nil
 }
 
 // if err is Panic, return it
@@ -5086,7 +5168,10 @@ func (j *Job) run() {
 
 // runSyncRound records the outcome of one tick and returns only fatal errors.
 func (j *Job) runSyncRound() error {
-	err := j.sync()
+	ran, err := j.syncOnce()
+	if !ran {
+		return nil
+	}
 	j.lock.Lock()
 	syncedSeq := j.progress.PrevCommitSeq
 	var pendingSeq int64
@@ -5243,6 +5328,10 @@ func (j *Job) Run() error {
 	gls.ResetGls(gls.GoID(), map[any]any{"job": j.Name})
 	defer gls.DeleteGls(gls.GoID())
 
+	return j.runJobLoop()
+}
+
+func (j *Job) runJobLoop() error {
 	defer j.releasePermit()
 
 	// Initialize context for cancellation
@@ -5263,15 +5352,27 @@ func (j *Job) Run() error {
 	}
 
 	if isProgressExist {
-		if err := j.recoverJobProgress(); err != nil {
+		progress, err := NewJobProgressFromJson(j.Name, j.db)
+		if err != nil {
 			log.Errorf("recover job %s progress failed: %+v", j.Name, err)
 			return err
 		}
+		j.lock.Lock()
+		j.progress = progress
+		j.progress.isDeleted = &j.isDeleted // Set reference to job's isDeleted flag
+		j.updateJobStatus()
+		j.lock.Unlock()
 	} else {
+		j.lock.Lock()
 		j.progress = NewJobProgress(j.Name, j.SyncType, j.db)
 		j.progress.isDeleted = &j.isDeleted // Set reference to job's isDeleted flag
 		info := fmt.Sprintf("new job, job: %s, sync type: %v", j.Name, j.SyncType)
-		if err := j.NewSnapshot(0, info); err != nil {
+		err = j.NewSnapshot(0, info)
+		if err == nil {
+			j.updateJobStatus()
+		}
+		j.lock.Unlock()
+		if err != nil {
 			return err
 		}
 	}
@@ -5593,9 +5694,9 @@ type RawJobStatus struct {
 }
 
 func (j *Job) updateJobStatus() {
-	atomic.StoreInt64(&j.rawStatus.commitSeq, j.progress.PrevCommitSeq)
 	atomic.StoreInt32(&j.rawStatus.state, int32(j.State))
 	if j.progress != nil {
+		atomic.StoreInt64(&j.rawStatus.commitSeq, j.progress.PrevCommitSeq)
 		atomic.StoreInt32(&j.rawStatus.progressState, int32(j.progress.SyncState))
 		j.errStats.observeCommitSeq(j.progress.PrevCommitSeq, time.Now())
 	}
