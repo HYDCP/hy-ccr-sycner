@@ -201,6 +201,25 @@ type PendingDropDestTable struct {
 	DestTableName string `json:"dest_table_name"`
 }
 
+type PendingSchemaChangeView struct {
+	ViewId   int64  `json:"view_id,omitempty"`
+	ViewName string `json:"view_name"`
+}
+
+// PendingSchemaChangeCleanup persists object identities and completed cleanup steps when
+// feature_schema_change_partial_sync is disabled so retries or restarts do not spin under
+// the job lock, repeat completed drops, or drop same-named replacement objects after lost replies.
+type PendingSchemaChangeCleanup struct {
+	CommitSeq       int64                     `json:"commit_seq"`
+	SrcTableId      int64                     `json:"src_table_id"`
+	DestTableId     int64                     `json:"dest_table_id,omitempty"`
+	DestTableName   string                    `json:"dest_table_name"`
+	ViewsResolved   bool                      `json:"views_resolved,omitempty"`
+	PendingViews    []PendingSchemaChangeView `json:"pending_views,omitempty"`
+	AllViewsDeleted bool                      `json:"all_views_deleted,omitempty"`
+	TableDropped    bool                      `json:"table_dropped,omitempty"`
+}
+
 type JobProgress struct {
 	JobName   string       `json:"job_name"`
 	db        storage.DB   `json:"-"`
@@ -258,6 +277,10 @@ type JobProgress struct {
 	// verify ownership (e.g. drop -> full sync -> recreate same-name table) while still
 	// protecting unrelated independent tables.
 	RetainedManagedDestTables map[int64]string `json:"retained_managed_dest_tables,omitempty"`
+
+	// Checkpointed cleanup progress for schema change full-sync fallback when
+	// feature_schema_change_partial_sync is disabled. Survives binlog rollback.
+	PendingSchemaChangeCleanup *PendingSchemaChangeCleanup `json:"pending_schema_change_cleanup,omitempty"`
 
 	// The shadow indexes of the pending schema changes
 	ShadowIndexes map[int64]int64 `json:"shadow_index_map,omitempty"`
@@ -471,6 +494,9 @@ func (j *JobProgress) Done() {
 	j.ReplaceTableConflict = nil
 	if p := j.PendingCreate; p != nil && p.CommitSeq <= j.CommitSeq {
 		j.PendingCreate = nil
+	}
+	if c := j.PendingSchemaChangeCleanup; c != nil && c.CommitSeq <= j.CommitSeq {
+		j.PendingSchemaChangeCleanup = nil
 	}
 
 	j.Persist()

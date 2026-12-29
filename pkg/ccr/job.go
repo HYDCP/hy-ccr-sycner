@@ -3193,6 +3193,318 @@ func (j *Job) SaveSchemaChangeShadowIndexes(alterJob *record.AlterJobV2) {
 	}
 }
 
+func normalizeSchemaChangeObjectName(name string) string {
+	return strings.Trim(strings.TrimSpace(name), "`")
+}
+
+func (j *Job) persistProgressIfBacked() {
+	if j.progress != nil && j.progress.db != nil {
+		j.progress.Persist()
+	}
+}
+
+func (j *Job) checkSchemaChangeCleanupCancelled() error {
+	if j.isDeleted.Load() {
+		return context.Canceled
+	}
+	if j.ctx != nil {
+		select {
+		case <-j.ctx.Done():
+			return j.ctx.Err()
+		default:
+		}
+	}
+	if j.stop != nil {
+		select {
+		case <-j.stop:
+			return context.Canceled
+		default:
+		}
+	}
+	if j.hasInterruptSignal() {
+		return context.Canceled
+	}
+	return nil
+}
+
+func (j *Job) findLiveDestObjectInMap(tables map[int64]*TableMeta, name string, expectedType string) (int64, *TableMeta, bool, error) {
+	rawName := normalizeSchemaChangeObjectName(name)
+	if rawName == "" {
+		return 0, nil, false, nil
+	}
+	caseInsensitive, err := j.isDestTableNameCaseInsensitive()
+	if err != nil {
+		return 0, nil, false, err
+	}
+	var ciId int64
+	var ciTbl *TableMeta
+	for id, tbl := range tables {
+		if tbl == nil {
+			continue
+		}
+		if expectedType != "" && tbl.Type != "" && tbl.Type != expectedType {
+			continue
+		}
+		if tbl.Name == rawName {
+			return id, tbl, true, nil
+		}
+		if caseInsensitive && ciTbl == nil && strings.EqualFold(tbl.Name, rawName) {
+			ciId = id
+			ciTbl = tbl
+		}
+	}
+	if ciTbl != nil {
+		return ciId, ciTbl, true, nil
+	}
+	return 0, nil, false, nil
+}
+
+func (j *Job) initOrResumeSchemaChangeCleanup(alterJob *record.AlterJobV2, destTableName string) (*PendingSchemaChangeCleanup, error) {
+	cleanup := j.progress.PendingSchemaChangeCleanup
+	if cleanup != nil && cleanup.CommitSeq == j.progress.CommitSeq && cleanup.SrcTableId == alterJob.TableId {
+		return cleanup, nil
+	}
+
+	var destTableId int64
+	if j.SyncType == TableSync && j.Dest.TableId > 0 {
+		destTableId = j.Dest.TableId
+	} else if j.SyncType == DBSync && j.progress.TableMapping != nil {
+		destTableId = j.progress.TableMapping[alterJob.TableId]
+	}
+
+	resolvedName := normalizeSchemaChangeObjectName(destTableName)
+	if destTableId <= 0 && j.destMeta != nil {
+		tables, err := j.destMeta.GetTables()
+		if err != nil {
+			return nil, xerror.Wrapf(err, xerror.Normal, "get dest tables before schema change cleanup for %s failed", resolvedName)
+		}
+		if id, tbl, found, err := j.findLiveDestObjectInMap(tables, resolvedName, record.TableTypeOlap); err != nil {
+			return nil, xerror.Wrapf(err, xerror.Normal, "resolve dest table %s before schema change cleanup failed", resolvedName)
+		} else if found {
+			destTableId = id
+			if tbl != nil && tbl.Name != "" {
+				resolvedName = tbl.Name
+			}
+		}
+	}
+
+	cleanup = &PendingSchemaChangeCleanup{
+		CommitSeq:     j.progress.CommitSeq,
+		SrcTableId:    alterJob.TableId,
+		DestTableId:   destTableId,
+		DestTableName: resolvedName,
+	}
+	j.progress.PendingSchemaChangeCleanup = cleanup
+	j.persistProgressIfBacked()
+	return cleanup, nil
+}
+
+func (j *Job) cleanupSchemaChangeObjects(cleanup *PendingSchemaChangeCleanup) error {
+	if err := j.checkSchemaChangeCleanupCancelled(); err != nil {
+		return err
+	}
+
+	// Step 1: Resolve dependent views once and record their live identities before dropping anything.
+	if !cleanup.AllViewsDeleted && !cleanup.ViewsResolved {
+		if cleanup.DestTableId > 0 && j.destMeta != nil {
+			tables, err := j.destMeta.GetTables()
+			if err != nil {
+				return xerror.Wrapf(err, xerror.Normal, "get dest tables before resolving views for table %s failed", cleanup.DestTableName)
+			}
+			if _, exists := tables[cleanup.DestTableId]; !exists {
+				// The tracked old table is already gone. If another object now occupies the same name,
+				// do not query or drop views belonging to the replacement object.
+				if _, _, occupied, err := j.findLiveDestObjectInMap(tables, cleanup.DestTableName, ""); err != nil {
+					return xerror.Wrapf(err, xerror.Normal, "check replacement object for table %s failed", cleanup.DestTableName)
+				} else if occupied {
+					log.Warnf("schema change cleanup: old dest table %s (id %d) is gone and name is occupied by another object, skip view and table cleanup",
+						cleanup.DestTableName, cleanup.DestTableId)
+					cleanup.ViewsResolved = true
+					cleanup.AllViewsDeleted = true
+					cleanup.TableDropped = true
+					j.persistProgressIfBacked()
+					return nil
+				}
+			}
+		}
+
+		views, err := j.IDest.GetAllViewsFromTable(cleanup.DestTableName)
+		if err != nil {
+			log.Errorf("when alter job, get view from table %s failed, err: %v", cleanup.DestTableName, err)
+			return xerror.Wrapf(err, xerror.Normal, "get views from table %s failed", cleanup.DestTableName)
+		}
+
+		var liveTables map[int64]*TableMeta
+		if len(views) > 0 && j.destMeta != nil {
+			liveTables, err = j.destMeta.GetTables()
+			if err != nil {
+				return xerror.Wrapf(err, xerror.Normal, "get dest tables to identify dependent views of table %s failed", cleanup.DestTableName)
+			}
+		}
+
+		seen := make(map[string]struct{}, len(views))
+		pendingViews := make([]PendingSchemaChangeView, 0, len(views))
+		for _, rawView := range views {
+			viewName := normalizeSchemaChangeObjectName(rawView)
+			if viewName == "" {
+				continue
+			}
+			if _, dup := seen[viewName]; dup {
+				continue
+			}
+			seen[viewName] = struct{}{}
+
+			var viewId int64
+			if liveTables != nil {
+				if id, tbl, found, err := j.findLiveDestObjectInMap(liveTables, viewName, record.TableTypeView); err != nil {
+					return xerror.Wrapf(err, xerror.Normal, "resolve dependent view %s failed", viewName)
+				} else if found {
+					viewId = id
+					if tbl != nil && tbl.Name != "" {
+						viewName = tbl.Name
+					}
+				}
+			}
+			pendingViews = append(pendingViews, PendingSchemaChangeView{
+				ViewId:   viewId,
+				ViewName: viewName,
+			})
+		}
+
+		cleanup.PendingViews = pendingViews
+		cleanup.ViewsResolved = true
+		if len(cleanup.PendingViews) == 0 {
+			cleanup.AllViewsDeleted = true
+		}
+		j.persistProgressIfBacked()
+	}
+
+	// Step 2: Drop each recorded dependent view, re-verifying live identity before dropping
+	// so partial progress and lost replies never drop a same-named replacement object.
+	for !cleanup.AllViewsDeleted {
+		if len(cleanup.PendingViews) == 0 {
+			cleanup.AllViewsDeleted = true
+			j.persistProgressIfBacked()
+			break
+		}
+		if err := j.checkSchemaChangeCleanupCancelled(); err != nil {
+			return err
+		}
+
+		v := cleanup.PendingViews[0]
+		dropName := v.ViewName
+		skipDrop := false
+
+		if v.ViewId > 0 && j.destMeta != nil {
+			tables, err := j.destMeta.GetTables()
+			if err != nil {
+				return xerror.Wrapf(err, xerror.Normal, "get dest tables before dropping view %s (id %d) failed", v.ViewName, v.ViewId)
+			}
+			actual, exists := tables[v.ViewId]
+			if !exists {
+				log.Infof("schema change cleanup: dependent view %s (id %d) already absent, skip DropView", v.ViewName, v.ViewId)
+				skipDrop = true
+			} else {
+				if actual == nil || actual.Name == "" {
+					return xerror.Errorf(xerror.Normal, "invalid metadata for dependent view id %d", v.ViewId)
+				}
+				nameMatches, err := j.destTableNameMatches(actual.Name, v.ViewName)
+				if err != nil {
+					return xerror.Wrapf(err, xerror.Normal, "compare view name %s failed", v.ViewName)
+				}
+				if !nameMatches {
+					log.Warnf("schema change cleanup: dependent view id %d actual name %q differs from recorded %q, skip DropView",
+						v.ViewId, actual.Name, v.ViewName)
+					skipDrop = true
+				} else if actual.Type != "" && actual.Type != record.TableTypeView {
+					return xerror.Errorf(xerror.Normal, "refuse to drop dest object %s (id %d) of unexpected type %q as view",
+						actual.Name, actual.Id, actual.Type)
+				} else {
+					dropName = actual.Name
+				}
+			}
+		}
+
+		if !skipDrop {
+			if err := j.IDest.DropView(dropName); err != nil {
+				if j.destMeta != nil {
+					j.destMeta.ClearTablesCache()
+				}
+				log.Errorf("when alter job, drop view %s failed, err: %v", dropName, err)
+				return xerror.Wrapf(err, xerror.Normal, "drop view %s failed", dropName)
+			}
+			if j.destMeta != nil {
+				j.destMeta.ClearTablesCache()
+			}
+		}
+
+		cleanup.PendingViews = cleanup.PendingViews[1:]
+		if len(cleanup.PendingViews) == 0 {
+			cleanup.AllViewsDeleted = true
+		}
+		j.persistProgressIfBacked()
+	}
+
+	// Step 3: Drop the old destination table once, re-verifying live identity before dropping.
+	if !cleanup.TableDropped {
+		if err := j.checkSchemaChangeCleanupCancelled(); err != nil {
+			return err
+		}
+
+		dropName := cleanup.DestTableName
+		skipDrop := false
+		if cleanup.DestTableId > 0 && j.destMeta != nil {
+			tables, err := j.destMeta.GetTables()
+			if err != nil {
+				return xerror.Wrapf(err, xerror.Normal, "get dest tables before dropping table %s (id %d) failed",
+					cleanup.DestTableName, cleanup.DestTableId)
+			}
+			actual, exists := tables[cleanup.DestTableId]
+			if !exists {
+				log.Infof("schema change cleanup: dest table %s (id %d) already absent, skip DropTable",
+					cleanup.DestTableName, cleanup.DestTableId)
+				skipDrop = true
+			} else {
+				if actual == nil || actual.Name == "" {
+					return xerror.Errorf(xerror.Normal, "invalid metadata for dest table id %d", cleanup.DestTableId)
+				}
+				nameMatches, err := j.destTableNameMatches(actual.Name, cleanup.DestTableName)
+				if err != nil {
+					return xerror.Wrapf(err, xerror.Normal, "compare table name %s failed", cleanup.DestTableName)
+				}
+				if !nameMatches {
+					log.Warnf("schema change cleanup: dest table id %d actual name %q differs from recorded %q, skip DropTable",
+						cleanup.DestTableId, actual.Name, cleanup.DestTableName)
+					skipDrop = true
+				} else if actual.Type != "" && actual.Type != record.TableTypeOlap {
+					return xerror.Errorf(xerror.Normal, "refuse to drop dest object %s (id %d) of unexpected type %q as table",
+						actual.Name, actual.Id, actual.Type)
+				} else {
+					dropName = actual.Name
+				}
+			}
+		}
+
+		if !skipDrop {
+			if err := j.IDest.DropTable(dropName, true); err != nil {
+				if j.destMeta != nil {
+					j.destMeta.ClearTablesCache()
+				}
+				log.Errorf("when alter job, drop table %s failed, err: %v", dropName, err)
+				return xerror.Wrapf(err, xerror.Normal, "drop table %s failed", dropName)
+			}
+			if j.destMeta != nil {
+				j.destMeta.ClearTablesCache()
+			}
+		}
+
+		cleanup.TableDropped = true
+		j.persistProgressIfBacked()
+	}
+
+	return nil
+}
+
 func (j *Job) HandleSchemaChange(alterJob *record.AlterJobV2) error {
 	// drop table dropTableSql
 	var destTableName string
@@ -3213,33 +3525,16 @@ func (j *Job) HandleSchemaChange(alterJob *record.AlterJobV2) error {
 		return j.NewPartialSnapshot(alterJob.TableId, alterJob.TableName, nil, replaceTable, isView)
 	}
 
-	var allViewDeleted bool = false
-	for {
-		// before drop table, drop related view firstly
-		if !allViewDeleted {
-			views, err := j.IDest.GetAllViewsFromTable(destTableName)
-			if err != nil {
-				log.Errorf("when alter job, get view from table failed, err : %v", err)
-				continue
-			}
+	if err := j.checkSchemaChangeCleanupCancelled(); err != nil {
+		return err
+	}
 
-			var dropViewFailed bool = false
-			for _, view := range views {
-				if err := j.IDest.DropView(view); err != nil {
-					log.Errorf("when alter job, drop view %s failed, err : %v", view, err)
-					dropViewFailed = true
-				}
-			}
-			if dropViewFailed {
-				continue
-			}
-
-			allViewDeleted = true
-		}
-
-		if err := j.IDest.DropTable(destTableName, true); err == nil {
-			break
-		}
+	cleanup, err := j.initOrResumeSchemaChangeCleanup(alterJob, destTableName)
+	if err != nil {
+		return err
+	}
+	if err := j.cleanupSchemaChangeObjects(cleanup); err != nil {
+		return err
 	}
 
 	info := fmt.Sprintf("handle schema change job, need full sync, Table: %v", alterJob.TableName)
@@ -5147,6 +5442,7 @@ func (j *Job) NewSnapshot(commitSeq int64, fullSyncInfo string) error {
 	j.progress.PartialSyncData = nil
 	j.progress.TableAliases = nil
 	j.progress.ReplaceTableConflict = nil
+	j.progress.PendingSchemaChangeCleanup = nil
 	// the full sync covers a pending resync of not continuous partitions, e.g. the one handleError makes for a meta
 	// error of startCcrResync
 	j.progress.CcrResync = nil
@@ -5247,6 +5543,7 @@ func (j *Job) newPartialSnapshotWithMeta(tableId int64, table string, partitions
 	}
 	j.progress.PartialSyncData = syncData
 	j.progress.TableAliases = nil
+	j.progress.PendingSchemaChangeCleanup = nil
 	j.progress.SyncId += 1
 	if replace {
 		alias := TableAlias(table)
