@@ -243,6 +243,11 @@ type JobProgress struct {
 	PendingCreate        *PendingCreate  `json:"pending_create,omitempty"`
 	GuardReplaceRestore  bool            `json:"guard_replace_restore,omitempty"`
 
+	// Destination transactions that could not be confirmed rolled back before switching
+	// away from pipeline sync (e.g. to full/partial snapshot). Retried on subsequent ticks
+	// and across restarts until each transaction reaches a terminal state.
+	PendingRollbackTxns []int64 `json:"pending_rollback_txns,omitempty"`
+
 	// Persisted when a DB-level REPLACE_TABLE binlog is rejected before executing any target DDL
 	// due to a confirmed target table name conflict. Prevents automatic retry / restart recovery
 	// from treating the binlog as unknown state and triggering a full sync that would overwrite it.

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/selectdb/ccr_syncer/pkg/ccr/record"
+	"github.com/selectdb/ccr_syncer/pkg/rpc"
 	festruct "github.com/selectdb/ccr_syncer/pkg/rpc/kitex_gen/frontendservice"
 	tstatus "github.com/selectdb/ccr_syncer/pkg/rpc/kitex_gen/status"
 	ttypes "github.com/selectdb/ccr_syncer/pkg/rpc/kitex_gen/types"
@@ -380,16 +381,19 @@ func (j *Job) pipelineSync() error {
 				if err != nil {
 					return err
 				}
-				if resync != nil {
+				if resync != nil || j.progress.CommitSeq != j.progress.PrevCommitSeq {
 					// The txn was found committed and the result of its commit was not received, so all its
-					// partitions are to be synced again. rollbackTxn applied the txn, so persist the resync with its
-					// commit seq right away, as the commit does, and not after the rollback of the later txns: that
-					// may fail, and the retry may find the txn visible by then, which the target FE does not know to
-					// roll back, so nothing would plan the resync again. The prev commit seq moves too, otherwise the
-					// Done state finds the progress not done and rolls the commit seq back, to handle the committed
-					// txn again. The state stays to roll back the later txns, and the Done state it ends with starts
-					// the resync before it handles any binlog, so no later txn is committed before it.
-					j.progress.CcrResync = mergeCcrResync(j.progress.CcrResync, resync)
+					// partitions are to be synced again when resync is planned. rollbackTxn applied the txn, so
+					// persist the advanced commit seq (and resync, if any) right away, as the commit does, and
+					// not after the rollback of the later txns: that may fail, and the retry may find the txn
+					// visible by then, which the target FE does not know to roll back, so nothing would plan
+					// the resync again. The prev commit seq moves too, otherwise the Done state finds the
+					// progress not done and rolls the commit seq back, to handle the committed txn again. The
+					// state stays to roll back the later txns, and the Done state it ends with starts the
+					// resync before it handles any binlog, so no later txn is committed before it.
+					if resync != nil {
+						j.progress.CcrResync = mergeCcrResync(j.progress.CcrResync, resync)
+					}
 					j.progress.DoneSubCheckpoint(RollbackPipeline, data)
 				}
 			}
@@ -455,10 +459,11 @@ func (j *Job) initializePipelineContext() {
 
 func (j *Job) resetPipeline() {
 	if j.pipelineCtx == nil {
-		panic("should not be here")
+		return
 	}
-
-	j.pipelineCtx.Cancel()
+	if j.pipelineCtx.Cancel != nil {
+		j.pipelineCtx.Cancel()
+	}
 	j.pipelineCtx = nil
 }
 
@@ -968,4 +973,173 @@ func (j *Job) rollbackTxn(ctx *TxnContext) (*ccrResync, error) {
 
 	log.Infof("rollback txn %d success", txnId)
 	return nil, nil
+}
+
+func isPipelineSubState(state SubSyncState) bool {
+	switch state {
+	case LaunchTransaction, CommitPipeline, CommitPipelineTransaction, RollbackPipeline:
+		return true
+	default:
+		return false
+	}
+}
+
+func (j *Job) extractRunningPipelineTxns() []*TxnContext {
+	if j.progress == nil {
+		return nil
+	}
+	if data, ok := j.progress.InMemoryData.(*PipelineInMemoryData); ok && data != nil {
+		return data.RunningTxnList
+	}
+	if !isPipelineSubState(j.progress.SubSyncState) || j.progress.PersistData == "" {
+		return nil
+	}
+	var data PipelineInMemoryData
+	if err := json.Unmarshal([]byte(j.progress.PersistData), &data); err != nil {
+		log.Warnf("job %s unmarshal persisted pipeline data failed before switch: %v", j.Name, err)
+		return nil
+	}
+	return data.RunningTxnList
+}
+
+func (j *Job) addPendingRollbackTxn(txnId int64) {
+	if j.progress == nil || txnId <= 0 {
+		return
+	}
+	for _, existing := range j.progress.PendingRollbackTxns {
+		if existing == txnId {
+			return
+		}
+	}
+	j.progress.PendingRollbackTxns = append(j.progress.PendingRollbackTxns, txnId)
+}
+
+// rollbackTxnBestEffort attempts to roll back a single destination transaction and returns true
+// once the transaction is confirmed in a terminal state (rolled back, not found, already aborted,
+// or already committed). A false return means the outcome could not be confirmed and should be
+// retried later without blocking snapshot switching.
+func (j *Job) rollbackTxnBestEffort(destRpc rpc.IFeRpc, txnId int64, deferMetrics func(), reason string) bool {
+	if txnId <= 0 {
+		return true
+	}
+	if destRpc == nil {
+		log.Warnf("job %s cannot rollback txn %d (%s): dest fe rpc is nil", j.Name, txnId, reason)
+		return false
+	}
+
+	resp, err := destRpc.RollbackTransaction(&j.Dest, txnId)
+	if err != nil {
+		log.Warnf("job %s rollback txn %d failed (%s), will retry later: %v", j.Name, txnId, reason, err)
+		return false
+	}
+	if resp == nil || resp.Status == nil {
+		log.Warnf("job %s rollback txn %d returned empty status (%s), will retry later", j.Name, txnId, reason)
+		return false
+	}
+
+	switch {
+	case resp.Status.GetStatusCode() == tstatus.TStatusCode_OK:
+		log.Infof("job %s rollback txn %d success (%s)", j.Name, txnId, reason)
+	case isTxnNotFound(resp.Status):
+		log.Warnf("job %s txn %d not found during rollback (%s)", j.Name, txnId, reason)
+	case isTxnAborted(resp.Status):
+		log.Infof("job %s txn %d already aborted during rollback (%s)", j.Name, txnId, reason)
+	case isTxnCommitted(resp.Status):
+		log.Infof("job %s txn %d already committed during rollback (%s), skip rollback", j.Name, txnId, reason)
+	default:
+		log.Warnf("job %s rollback txn %d returned non-terminal status (%s), will retry later: %v",
+			j.Name, txnId, reason, resp.Status)
+		return false
+	}
+
+	if deferMetrics != nil {
+		deferMetrics()
+	}
+	return true
+}
+
+// cleanupPipelineBeforeSwitch cancels any active pipeline context and makes a best-effort
+// rollback of inflight pipeline transactions before snapshot state transitions overwrite
+// InMemoryData and PersistData. Transactions whose terminal state cannot be confirmed are
+// retained in PendingRollbackTxns so they are persisted with the new snapshot state and
+// retried on subsequent ticks and across restarts.
+func (j *Job) cleanupPipelineBeforeSwitch(reason string) {
+	j.resetPipeline()
+
+	if j.progress == nil || j.isDeleted.Load() {
+		return
+	}
+
+	runningTxns := j.extractRunningPipelineTxns()
+	if len(runningTxns) == 0 {
+		return
+	}
+
+	var destRpc rpc.IFeRpc
+	var rpcErr error
+	if j.factory == nil {
+		rpcErr = xerror.NewWithoutStack(xerror.Normal, "job factory is nil")
+	} else {
+		destRpc, rpcErr = j.factory.NewFeRpc(&j.Dest)
+	}
+	if rpcErr != nil || destRpc == nil {
+		log.Warnf("job %s cannot create dest fe rpc to rollback %d inflight pipeline txns (%s): %v",
+			j.Name, len(runningTxns), reason, rpcErr)
+		for _, ctx := range runningTxns {
+			if ctx != nil && ctx.TxnId > 0 {
+				j.addPendingRollbackTxn(ctx.TxnId)
+			}
+		}
+		return
+	}
+
+	for _, ctx := range runningTxns {
+		if ctx == nil || ctx.TxnId <= 0 {
+			continue
+		}
+		if j.isDeleted.Load() {
+			log.Infof("job %s is deleted, stop rolling back remaining inflight pipeline txns (%s)", j.Name, reason)
+			return
+		}
+		if !j.rollbackTxnBestEffort(destRpc, ctx.TxnId, ctx.DeferMetricsHandle, reason) {
+			j.addPendingRollbackTxn(ctx.TxnId)
+		}
+	}
+}
+
+func (j *Job) retryPendingRollbackTxns() {
+	if j.progress == nil || len(j.progress.PendingRollbackTxns) == 0 || j.isDeleted.Load() {
+		return
+	}
+	if j.factory == nil {
+		log.Warnf("job %s cannot retry %d pending rollback txns: job factory is nil",
+			j.Name, len(j.progress.PendingRollbackTxns))
+		return
+	}
+
+	destRpc, err := j.factory.NewFeRpc(&j.Dest)
+	if err != nil || destRpc == nil {
+		log.Warnf("job %s cannot create dest fe rpc to retry %d pending rollback txns: %v",
+			j.Name, len(j.progress.PendingRollbackTxns), err)
+		return
+	}
+
+	pending := j.progress.PendingRollbackTxns
+	remaining := make([]int64, 0, len(pending))
+	for _, txnId := range pending {
+		if j.isDeleted.Load() {
+			return
+		}
+		if !j.rollbackTxnBestEffort(destRpc, txnId, nil, "retry pending rollback") {
+			remaining = append(remaining, txnId)
+		}
+	}
+
+	if len(remaining) != len(pending) {
+		if len(remaining) == 0 {
+			remaining = nil
+		}
+		j.progress.PendingRollbackTxns = remaining
+		j.progress.Persist()
+	}
 }
