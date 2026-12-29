@@ -1760,38 +1760,9 @@ func (j *Job) fullSyncWithPermit() error {
 
 		switch j.SyncType {
 		case DBSync:
-			// refresh dest meta cache before building table mapping.
-			j.destMeta.ClearTablesCache()
-			tableMapping := make(map[int64]int64)
-			for srcTableId := range j.progress.TableCommitSeqMap {
-				var srcTableName string
-				if name, ok := j.progress.TableNameMapping[srcTableId]; ok {
-					srcTableName = name
-				} else {
-					// Keep compatible, but once the upstream table is renamed, the
-					// downstream table id will not be found here.
-					name, err := j.srcMeta.GetTableNameById(srcTableId)
-					if err != nil {
-						return err
-					}
-					srcTableName = name
-
-					// If srcTableName is empty, it may be deleted.
-					// No need to map it to dest table
-					if srcTableName == "" {
-						log.Warnf("the name of source table id: %d is empty, no need to map it to dest table", srcTableId)
-						continue
-					}
-				}
-
-				destTableId, err := j.destMeta.GetTableId(srcTableName)
-				if err != nil {
-					return err
-				}
-
-				log.Debugf("fullsync table mapping, src: %d, dest: %d, name: %s",
-					srcTableId, destTableId, srcTableName)
-				tableMapping[srcTableId] = destTableId
+			tableMapping, err := j.buildDestTableMappingForFullSync()
+			if err != nil {
+				return err
 			}
 
 			activeDestIds := make(map[int64]struct{}, len(tableMapping))
@@ -1887,6 +1858,96 @@ func (j *Job) fullSyncWithPermit() error {
 	}
 
 	return j.fullSync()
+}
+
+// buildDestTableMappingForFullSync refreshes the destination database table
+// directory once and builds the source-to-destination table ID mapping for all
+// tables restored by a DB-level full sync.
+func (j *Job) buildDestTableMappingForFullSync() (map[int64]int64, error) {
+	// refresh dest meta cache before building table mapping.
+	j.destMeta.ClearTablesCache()
+
+	tableMapping := make(map[int64]int64, len(j.progress.TableCommitSeqMap))
+	if len(j.progress.TableCommitSeqMap) == 0 {
+		return tableMapping, nil
+	}
+
+	var (
+		destTablesLoaded      bool
+		destExactByName       map[string]int64
+		destLowerByName       map[string]int64
+		caseInsensitiveLoaded bool
+		caseInsensitive       bool
+	)
+
+	for srcTableId := range j.progress.TableCommitSeqMap {
+		var srcTableName string
+		if name, ok := j.progress.TableNameMapping[srcTableId]; ok {
+			srcTableName = name
+		} else {
+			// Keep compatible, but once the upstream table is renamed, the
+			// downstream table id will not be found here.
+			name, err := j.srcMeta.GetTableNameById(srcTableId)
+			if err != nil {
+				return nil, err
+			}
+			srcTableName = name
+
+			// If srcTableName is empty, it may be deleted.
+			// No need to map it to dest table
+			if srcTableName == "" {
+				log.Warnf("the name of source table id: %d is empty, no need to map it to dest table", srcTableId)
+				continue
+			}
+		}
+
+		if !destTablesLoaded {
+			destTables, err := j.destMeta.GetTables()
+			if err != nil {
+				return nil, err
+			}
+			destExactByName = make(map[string]int64, len(destTables))
+			destLowerByName = make(map[string]int64, len(destTables))
+			for id, tbl := range destTables {
+				if tbl == nil || tbl.Name == "" {
+					continue
+				}
+				destExactByName[tbl.Name] = id
+				lowerName := strings.ToLower(tbl.Name)
+				if _, exists := destLowerByName[lowerName]; !exists {
+					destLowerByName[lowerName] = id
+				}
+			}
+			destTablesLoaded = true
+		}
+
+		destTableId, ok := destExactByName[srcTableName]
+		if !ok {
+			if ciId, ciOk := destLowerByName[strings.ToLower(srcTableName)]; ciOk {
+				if !caseInsensitiveLoaded {
+					var err error
+					caseInsensitive, err = j.isDestTableNameCaseInsensitive()
+					if err != nil {
+						return nil, err
+					}
+					caseInsensitiveLoaded = true
+				}
+				if caseInsensitive {
+					destTableId = ciId
+					ok = true
+				}
+			}
+		}
+		if !ok {
+			return nil, xerror.Errorf(xerror.Meta, "tableName %s tableId %v not found table", srcTableName, int64(0))
+		}
+
+		log.Debugf("fullsync table mapping, src: %d, dest: %d, name: %s",
+			srcTableId, destTableId, srcTableName)
+		tableMapping[srcTableId] = destTableId
+	}
+
+	return tableMapping, nil
 }
 
 func (j *Job) persistJob() error {

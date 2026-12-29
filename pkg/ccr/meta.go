@@ -91,7 +91,7 @@ func fmtHostPort(host string, port uint16) string {
 }
 
 // Meta stores cluster metadata with caching support.
-// All operations are not concurrent safe except for backend cache methods.
+// Backend cache methods and table directory cache methods are concurrent safe.
 type Meta struct {
 	*base.Spec
 	DatabaseMeta
@@ -99,7 +99,13 @@ type Meta struct {
 	Backends              map[int64]*base.Backend // backendId -> backend
 	DatabaseName2IdMap    map[string]int64
 	TableName2IdMap       map[string]int64
+	tableLowerName2IdMap  map[string]int64
 	BackendHostPort2IdMap map[string]int64
+
+	// tablesLock protects DatabaseMeta.Tables, TableName2IdMap, and tableLowerName2IdMap.
+	tablesLock sync.RWMutex
+	// fetchTablesFn replaces the FE query in fetchTables; tests only, nil in production.
+	fetchTablesFn func() (map[int64]*TableMeta, error)
 
 	// backend cache fields (protected by backendsLock)
 	backendsLock       sync.RWMutex
@@ -130,6 +136,7 @@ func NewMeta(spec *base.Spec) *Meta {
 		Backends:              make(map[int64]*base.Backend),
 		DatabaseName2IdMap:    make(map[string]int64),
 		TableName2IdMap:       make(map[string]int64),
+		tableLowerName2IdMap:  make(map[string]int64),
 		BackendHostPort2IdMap: make(map[string]int64),
 	}
 }
@@ -201,9 +208,11 @@ func (m *Meta) GetFullTableName(tableName string) string {
 	return fullTableName
 }
 
-// Update table meta, return xerror.Meta category if no such table exists.
-func (m *Meta) UpdateTable(tableName string, tableId int64) (*TableMeta, error) {
-	log.Tracef("UpdateTable tableName: %s, tableId: %d", tableName, tableId)
+// fetchTables reads the full table directory of the current database from FE.
+func (m *Meta) fetchTables() (map[int64]*TableMeta, error) {
+	if m.fetchTablesFn != nil {
+		return m.fetchTablesFn()
+	}
 
 	dbId, err := m.GetDbId()
 	if err != nil {
@@ -224,13 +233,14 @@ func (m *Meta) UpdateTable(tableName string, tableId int64) (*TableMeta, error) 
 	}
 
 	query := fmt.Sprintf("show proc '/dbs/%d/'", dbId)
-	log.Tracef("UpdateTable Sql: %s", query)
+	log.Tracef("fetchTables Sql: %s", query)
 	rows, err := db.Query(query)
 	if err != nil {
 		return nil, xerror.Wrap(err, xerror.Normal, query)
 	}
 	defer rows.Close()
 
+	tables := make(map[int64]*TableMeta)
 	for rows.Next() {
 		rowParser := utils.NewRowParser()
 		if err := rowParser.Parse(rows); err != nil {
@@ -250,20 +260,13 @@ func (m *Meta) UpdateTable(tableName string, tableId int64) (*TableMeta, error) 
 			return nil, xerror.Wrapf(err, xerror.Normal, query)
 		}
 
-		// match parsedDbname == dbname, return dbId
-		if parsedTableName == tableName || parsedTableId == tableId {
-			fullTableName := m.GetFullTableName(parsedTableName)
-			log.Tracef("update table found table:%s, tableId:%d, type:%s", fullTableName, parsedTableId, parsedTableType)
-			m.TableName2IdMap[fullTableName] = parsedTableId
-			tableMeta := &TableMeta{
-				DatabaseMeta:   &m.DatabaseMeta,
-				Id:             parsedTableId,
-				Name:           parsedTableName,
-				Type:           parsedTableType,
-				PartitionIdMap: make(map[int64]*PartitionMeta),
-			}
-			m.Tables[parsedTableId] = tableMeta
-			return tableMeta, nil
+		log.Debugf("found table: %s, id: %d, type: %s", m.GetFullTableName(parsedTableName), parsedTableId, parsedTableType)
+		tables[parsedTableId] = &TableMeta{
+			DatabaseMeta:   &m.DatabaseMeta,
+			Id:             parsedTableId,
+			Name:           parsedTableName,
+			Type:           parsedTableType,
+			PartitionIdMap: make(map[int64]*PartitionMeta),
 		}
 	}
 
@@ -271,12 +274,127 @@ func (m *Meta) UpdateTable(tableName string, tableId int64) (*TableMeta, error) 
 		return nil, xerror.Wrap(err, xerror.Normal, query)
 	}
 
+	return tables, nil
+}
+
+// replaceTablesCache atomically replaces the cached table directory and name indexes.
+// When preserveOtherPartitions is true, unchanged tables other than resetTableId keep
+// their previously cached *TableMeta (and thus their partition cache) without mutating
+// already-published *TableMeta pointers.
+func (m *Meta) replaceTablesCache(fetched map[int64]*TableMeta, preserveOtherPartitions bool, resetTableId int64) map[int64]*TableMeta {
+	tables := make(map[int64]*TableMeta, len(fetched))
+	tableName2IdMap := make(map[string]int64, len(fetched))
+	tableLowerName2IdMap := make(map[string]int64, len(fetched))
+	snapshot := make(map[int64]*TableMeta, len(fetched))
+
+	m.tablesLock.Lock()
+	oldTables := m.Tables
+	for id, tbl := range fetched {
+		if tbl == nil {
+			continue
+		}
+		var entry *TableMeta
+		if preserveOtherPartitions && id != resetTableId {
+			if prev, ok := oldTables[id]; ok && prev != nil && prev.Name == tbl.Name && prev.Type == tbl.Type {
+				entry = prev
+			}
+		}
+		if entry == nil {
+			partIdMap := tbl.PartitionIdMap
+			if partIdMap == nil {
+				partIdMap = make(map[int64]*PartitionMeta)
+			}
+			entry = &TableMeta{
+				DatabaseMeta:      &m.DatabaseMeta,
+				Id:                id,
+				Name:              tbl.Name,
+				Type:              tbl.Type,
+				BaseIndexId:       tbl.BaseIndexId,
+				PartitionIdMap:    partIdMap,
+				PartitionRangeMap: tbl.PartitionRangeMap,
+			}
+		}
+		tables[id] = entry
+		tableName2IdMap[m.GetFullTableName(entry.Name)] = id
+		lowerName := strings.ToLower(entry.Name)
+		if _, exists := tableLowerName2IdMap[lowerName]; !exists {
+			tableLowerName2IdMap[lowerName] = id
+		}
+		snapshot[id] = entry
+	}
+	m.Tables = tables
+	m.TableName2IdMap = tableName2IdMap
+	m.tableLowerName2IdMap = tableLowerName2IdMap
+	m.tablesLock.Unlock()
+
+	return snapshot
+}
+
+// Update table meta, return xerror.Meta category if no such table exists.
+// Because FE already enumerates the full database table directory for
+// `SHOW PROC '/dbs/{dbId}/'`, all fetched tables are cached together so
+// subsequent lookups do not re-enumerate the directory.
+func (m *Meta) UpdateTable(tableName string, tableId int64) (*TableMeta, error) {
+	log.Tracef("UpdateTable tableName: %s, tableId: %d", tableName, tableId)
+
+	fetched, err := m.fetchTables()
+	if err != nil {
+		return nil, err
+	}
+
+	var matchedId int64
+	var found bool
+	if tableId != 0 {
+		if tbl, ok := fetched[tableId]; ok && tbl != nil {
+			matchedId = tableId
+			found = true
+		}
+	}
+	if !found && tableName != "" {
+		var ciMatchedId int64
+		var ciFound bool
+		for id, tbl := range fetched {
+			if tbl == nil {
+				continue
+			}
+			if tbl.Name == tableName {
+				matchedId = id
+				found = true
+				break
+			}
+			if !ciFound && strings.EqualFold(tbl.Name, tableName) {
+				ciMatchedId = id
+				ciFound = true
+			}
+		}
+		if !found && ciFound {
+			caseInsensitive, err := m.IsTableNameCaseInsensitive()
+			if err != nil {
+				return nil, err
+			}
+			if caseInsensitive {
+				matchedId = ciMatchedId
+				found = true
+			}
+		}
+	}
+
+	snapshot := m.replaceTablesCache(fetched, true, matchedId)
+	if found {
+		tableMeta := snapshot[matchedId]
+		log.Tracef("update table found table:%s, tableId:%d, type:%s",
+			m.GetFullTableName(tableMeta.Name), tableMeta.Id, tableMeta.Type)
+		return tableMeta, nil
+	}
+
 	// not found
 	return nil, xerror.Errorf(xerror.Meta, "tableName %s tableId %v not found table", tableName, tableId)
 }
 
 func (m *Meta) GetTable(tableId int64) (*TableMeta, error) {
+	m.tablesLock.RLock()
 	tableMeta, ok := m.Tables[tableId]
+	m.tablesLock.RUnlock()
 	if !ok {
 		var err error
 		if tableMeta, err = m.UpdateTable("", tableId); err != nil {
@@ -288,8 +406,25 @@ func (m *Meta) GetTable(tableId int64) (*TableMeta, error) {
 
 func (m *Meta) GetTableId(tableName string) (int64, error) {
 	fullTableName := m.GetFullTableName(tableName)
-	if tableId, ok := m.TableName2IdMap[fullTableName]; ok {
+	m.tablesLock.RLock()
+	tableId, ok := m.TableName2IdMap[fullTableName]
+	var ciTableId int64
+	var ciOk bool
+	if !ok && tableName != "" && len(m.tableLowerName2IdMap) > 0 {
+		ciTableId, ciOk = m.tableLowerName2IdMap[strings.ToLower(tableName)]
+	}
+	m.tablesLock.RUnlock()
+	if ok {
 		return tableId, nil
+	}
+	if ciOk {
+		caseInsensitive, err := m.IsTableNameCaseInsensitive()
+		if err != nil {
+			return 0, err
+		}
+		if caseInsensitive {
+			return ciTableId, nil
+		}
 	}
 
 	if tableMeta, err := m.UpdateTable(tableName, 0); err != nil {
@@ -1288,73 +1423,11 @@ func (m *Meta) GetTableNameById(tableId int64) (string, error) {
 
 // this method not called frequently, so it behaves like update, get and cache it every time
 func (m *Meta) GetTables() (map[int64]*TableMeta, error) {
-	dbId, err := m.GetDbId()
+	fetched, err := m.fetchTables()
 	if err != nil {
 		return nil, err
 	}
-
-	// mysql> show proc '/dbs/{dbId}';
-	// 	mysql> show proc '/dbs/10116/';
-	// +---------+---------------+----------+---------------------+--------------+--------+------+--------------------------+--------------+
-	// | TableId | TableName     | IndexNum | PartitionColumnName | PartitionNum | State  | Type | LastConsistencyCheckTime | ReplicaCount |
-	// +---------+---------------+----------+---------------------+--------------+--------+------+--------------------------+--------------+
-	// | 10118   | enable_binlog | 1        | NULL                | 1            | NORMAL | OLAP | NULL                     | 3            |
-	// | 13004   | tbl_time      | 1        | k1                  | 3            | NORMAL | OLAP | NULL                     | 24           |
-	// +---------+---------------+----------+---------------------+--------------+--------+------+--------------------------+--------------+
-	db, err := m.Connect()
-	if err != nil {
-		return nil, err
-	}
-
-	query := fmt.Sprintf("show proc '/dbs/%d/'", dbId)
-	rows, err := db.Query(query)
-	if err != nil {
-		return nil, xerror.Wrapf(err, xerror.Normal, query)
-	}
-
-	tableName2IdMap := make(map[string]int64)
-	tables := make(map[int64]*TableMeta) // tableId -> table
-	defer rows.Close()
-	for rows.Next() {
-		rowParser := utils.NewRowParser()
-		if err := rowParser.Parse(rows); err != nil {
-			return nil, xerror.Wrapf(err, xerror.Normal, query)
-		}
-
-		tableId, err := rowParser.GetInt64("TableId")
-		if err != nil {
-			return nil, xerror.Wrapf(err, xerror.Normal, query)
-		}
-		tableName, err := rowParser.GetString("TableName")
-		if err != nil {
-			return nil, xerror.Wrapf(err, xerror.Normal, query)
-		}
-		tableType, err := rowParser.GetString("Type")
-		if err != nil {
-			return nil, xerror.Wrapf(err, xerror.Normal, "get tables Type failed, query: %s", query)
-		}
-
-		fullTableName := m.GetFullTableName(tableName)
-		log.Debugf("found table: %s, id: %d, type: %s", fullTableName, tableId, tableType)
-
-		// match parsedDbname == dbname, return dbId
-		tableName2IdMap[fullTableName] = tableId
-		tables[tableId] = &TableMeta{
-			DatabaseMeta:   &m.DatabaseMeta,
-			Id:             tableId,
-			Name:           tableName,
-			Type:           tableType,
-			PartitionIdMap: make(map[int64]*PartitionMeta),
-		}
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, xerror.Wrapf(err, xerror.Normal, query)
-	}
-
-	m.TableName2IdMap = tableName2IdMap
-	m.Tables = tables
-	return tables, nil
+	return m.replaceTablesCache(fetched, false, 0), nil
 }
 
 func (m *Meta) CheckBinlogFeature() error {
@@ -1538,12 +1611,21 @@ func (m *Meta) checkBEsBinlogFeature() error {
 }
 
 func (m *Meta) DirtyGetTables() map[int64]*TableMeta {
-	return m.Tables
+	m.tablesLock.RLock()
+	defer m.tablesLock.RUnlock()
+	snapshot := make(map[int64]*TableMeta, len(m.Tables))
+	for id, tbl := range m.Tables {
+		snapshot[id] = tbl
+	}
+	return snapshot
 }
 
 func (m *Meta) ClearTablesCache() {
+	m.tablesLock.Lock()
+	defer m.tablesLock.Unlock()
 	m.Tables = make(map[int64]*TableMeta)
 	m.TableName2IdMap = make(map[string]int64)
+	m.tableLowerName2IdMap = make(map[string]int64)
 }
 
 func (m *Meta) ClearDB(dbName string) {
@@ -1552,12 +1634,15 @@ func (m *Meta) ClearDB(dbName string) {
 		return
 	}
 
+	m.tablesLock.Lock()
+	defer m.tablesLock.Unlock()
 	// clear DatabaseMeta
 	m.DbId = 0
 	m.Tables = make(map[int64]*TableMeta)
 
 	m.DatabaseName2IdMap = make(map[string]int64)
 	m.TableName2IdMap = make(map[string]int64)
+	m.tableLowerName2IdMap = make(map[string]int64)
 }
 
 func (m *Meta) ClearTable(dbName string, tableName string) {
@@ -1566,16 +1651,29 @@ func (m *Meta) ClearTable(dbName string, tableName string) {
 		return
 	}
 
-	tableId, ok := m.TableName2IdMap[tableName]
+	m.tablesLock.Lock()
+	defer m.tablesLock.Unlock()
+	key := tableName
+	tableId, ok := m.TableName2IdMap[key]
+	if !ok {
+		key = m.GetFullTableName(tableName)
+		tableId, ok = m.TableName2IdMap[key]
+	}
 	if !ok {
 		log.Infof("table %s not found, skip clear", tableName)
 		return
 	}
 
+	if tbl, exists := m.Tables[tableId]; exists && tbl != nil {
+		lowerName := strings.ToLower(tbl.Name)
+		if m.tableLowerName2IdMap[lowerName] == tableId {
+			delete(m.tableLowerName2IdMap, lowerName)
+		}
+	}
 	// remove TableMeta in DatabaseMeta
 	delete(m.Tables, tableId)
 
-	delete(m.TableName2IdMap, tableName)
+	delete(m.TableName2IdMap, key)
 }
 
 func (m *Meta) IsPartitionDropped(partitionId int64) bool {

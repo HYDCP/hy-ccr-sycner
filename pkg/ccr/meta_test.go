@@ -18,12 +18,15 @@ package ccr
 
 import (
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/selectdb/ccr_syncer/pkg/ccr/base"
+	"github.com/selectdb/ccr_syncer/pkg/ccr/record"
+	"github.com/selectdb/ccr_syncer/pkg/xerror"
 )
 
 func newTestBackend(id int64, host string, bePort uint16) *base.Backend {
@@ -405,4 +408,233 @@ func TestUpdateBackendsGivesUpWhenAlwaysInvalidated(t *testing.T) {
 	if meta.isBackendsCacheValid() {
 		t.Fatal("expected the cache to stay invalid")
 	}
+}
+
+func makeTestTableCatalog(count int) map[int64]*TableMeta {
+	catalog := make(map[int64]*TableMeta, count)
+	for i := 1; i <= count; i++ {
+		id := int64(20000 + i)
+		tblType := record.TableTypeOlap
+		name := fmt.Sprintf("tbl_%03d", i)
+		if i%10 == 0 {
+			tblType = record.TableTypeView
+			name = fmt.Sprintf("view_%03d", i)
+		}
+		catalog[id] = &TableMeta{
+			Id:   id,
+			Name: name,
+			Type: tblType,
+		}
+	}
+	return catalog
+}
+
+// TestMetaUpdateTableCachesFullDirectory verifies that after a cache clear,
+// resolving 200 distinct tables via GetTableId / GetTable triggers only 1 FE
+// table directory enumeration (rather than 200).
+func TestMetaUpdateTableCachesFullDirectory(t *testing.T) {
+	meta := NewMeta(&base.Spec{Database: "dest_db"})
+	catalog := makeTestTableCatalog(200)
+
+	var fetchCalls atomic.Int32
+	meta.fetchTablesFn = func() (map[int64]*TableMeta, error) {
+		fetchCalls.Add(1)
+		return catalog, nil
+	}
+
+	meta.ClearTablesCache()
+	for id, tbl := range catalog {
+		gotId, err := meta.GetTableId(tbl.Name)
+		if err != nil {
+			t.Fatalf("GetTableId(%s) failed: %v", tbl.Name, err)
+		}
+		if gotId != id {
+			t.Fatalf("GetTableId(%s): got %d, want %d", tbl.Name, gotId, id)
+		}
+	}
+	if got := fetchCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 directory enumeration for 200 GetTableId calls, got %d", got)
+	}
+
+	for id, tbl := range catalog {
+		gotTbl, err := meta.GetTable(id)
+		if err != nil {
+			t.Fatalf("GetTable(%d) failed: %v", id, err)
+		}
+		if gotTbl.Name != tbl.Name || gotTbl.Type != tbl.Type {
+			t.Fatalf("GetTable(%d): got (%s, %s), want (%s, %s)", id, gotTbl.Name, gotTbl.Type, tbl.Name, tbl.Type)
+		}
+	}
+	if got := fetchCalls.Load(); got != 1 {
+		t.Fatalf("expected GetTable lookups to hit cache (still 1 enumeration), got %d", got)
+	}
+}
+
+// TestMetaUpdateTableRefreshesRenameAndPreservesOtherPartitions checks that
+// UpdateTable refreshes renamed/dropped tables in the cache while keeping
+// cached partition metadata for other unchanged tables.
+func TestMetaUpdateTableRefreshesRenameAndPreservesOtherPartitions(t *testing.T) {
+	meta := NewMeta(&base.Spec{Database: "dest_db"})
+	meta.fetchLowerCaseTableNamesFn = func() (int, error) { return 0, nil }
+
+	current := map[int64]*TableMeta{
+		101: {Id: 101, Name: "keep_tbl", Type: record.TableTypeOlap},
+		102: {Id: 102, Name: "old_name", Type: record.TableTypeOlap},
+		103: {Id: 103, Name: "dropped_tbl", Type: record.TableTypeOlap},
+	}
+	var mu sync.Mutex
+	var fetchCalls atomic.Int32
+	meta.fetchTablesFn = func() (map[int64]*TableMeta, error) {
+		fetchCalls.Add(1)
+		mu.Lock()
+		defer mu.Unlock()
+		out := make(map[int64]*TableMeta, len(current))
+		for id, tbl := range current {
+			cp := *tbl
+			out[id] = &cp
+		}
+		return out, nil
+	}
+
+	if _, err := meta.GetTables(); err != nil {
+		t.Fatalf("initial GetTables failed: %v", err)
+	}
+	keepTbl, err := meta.GetTable(101)
+	if err != nil {
+		t.Fatalf("GetTable(101) failed: %v", err)
+	}
+	keepTbl.PartitionIdMap[9001] = &PartitionMeta{Id: 9001, Name: "p1"}
+
+	// Simulate rename 102: old_name -> new_name and drop 103.
+	mu.Lock()
+	current = map[int64]*TableMeta{
+		101: {Id: 101, Name: "keep_tbl", Type: record.TableTypeOlap},
+		102: {Id: 102, Name: "new_name", Type: record.TableTypeOlap},
+	}
+	mu.Unlock()
+
+	gotId, err := meta.GetTableId("new_name")
+	if err != nil {
+		t.Fatalf("GetTableId(new_name) failed: %v", err)
+	}
+	if gotId != 102 {
+		t.Fatalf("expected id 102 for new_name, got %d", gotId)
+	}
+	if got := fetchCalls.Load(); got != 2 {
+		t.Fatalf("expected 2 directory enumerations, got %d", got)
+	}
+
+	// Unchanged table 101 keeps its cached partition map.
+	keepAfter, err := meta.GetTable(101)
+	if err != nil {
+		t.Fatalf("GetTable(101) after refresh failed: %v", err)
+	}
+	if _, ok := keepAfter.PartitionIdMap[9001]; !ok {
+		t.Fatal("expected unchanged table 101 to preserve cached PartitionIdMap")
+	}
+
+	// Stale old_name and dropped_tbl must not stay in cache; looking them up returns xerror.Meta.
+	if _, err := meta.GetTableId("old_name"); !xerror.IsCategory(err, xerror.Meta) {
+		t.Fatalf("expected xerror.Meta for renamed old_name, got %v", err)
+	}
+	if _, err := meta.GetTable(103); !xerror.IsCategory(err, xerror.Meta) {
+		t.Fatalf("expected xerror.Meta for dropped table 103, got %v", err)
+	}
+}
+
+func TestMetaGetTablesReturnsSnapshot(t *testing.T) {
+	meta := NewMeta(&base.Spec{Database: "dest_db"})
+	meta.fetchTablesFn = func() (map[int64]*TableMeta, error) {
+		return map[int64]*TableMeta{
+			101: {Id: 101, Name: "t1", Type: record.TableTypeOlap},
+		}, nil
+	}
+
+	tables, err := meta.GetTables()
+	if err != nil {
+		t.Fatalf("GetTables failed: %v", err)
+	}
+	delete(tables, 101)
+
+	dirty := meta.DirtyGetTables()
+	if _, ok := dirty[101]; !ok {
+		t.Fatal("expected mutating GetTables snapshot not to affect cached tables")
+	}
+	delete(dirty, 101)
+
+	if tbl, err := meta.GetTable(101); err != nil || tbl.Name != "t1" {
+		t.Fatalf("expected mutating DirtyGetTables snapshot not to affect cached tables, got tbl=%v err=%v", tbl, err)
+	}
+}
+
+// TestMetaTableCacheConcurrentAccess exercises table directory cache reads,
+// refreshes, and clears concurrently under -race.
+func TestMetaTableCacheConcurrentAccess(t *testing.T) {
+	meta := NewMeta(&base.Spec{Database: "dest_db"})
+	catalog := makeTestTableCatalog(64)
+	meta.fetchTablesFn = func() (map[int64]*TableMeta, error) {
+		return catalog, nil
+	}
+	meta.fetchLowerCaseTableNamesFn = func() (int, error) {
+		return 1, nil
+	}
+
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			if _, err := meta.GetTables(); err != nil {
+				t.Errorf("GetTables failed: %v", err)
+				return
+			}
+			if i%2 == 0 {
+				meta.ClearTablesCache()
+			} else {
+				meta.ClearTable("dest_db", "tbl_001")
+			}
+		}
+	}()
+
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; ; i++ {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				idx := (worker*13+i)%64 + 1
+				name := fmt.Sprintf("tbl_%03d", idx)
+				if idx%10 == 0 {
+					name = fmt.Sprintf("view_%03d", idx)
+				}
+				if i%3 == 0 {
+					name = "TBL_001"
+				}
+				if _, err := meta.GetTableId(name); err != nil {
+					t.Errorf("GetTableId(%s) failed: %v", name, err)
+					return
+				}
+				if _, err := meta.GetTable(int64(20000 + idx)); err != nil {
+					t.Errorf("GetTable(%d) failed: %v", 20000+idx, err)
+					return
+				}
+				_ = meta.DirtyGetTables()
+			}
+		}(g)
+	}
+
+	time.Sleep(100 * time.Millisecond)
+	close(done)
+	wg.Wait()
 }
