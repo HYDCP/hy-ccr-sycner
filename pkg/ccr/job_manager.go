@@ -40,6 +40,7 @@ type JobManager struct {
 	factory  *Factory
 	hostInfo string
 	stop     chan struct{}
+	stopOnce sync.Once
 	wg       sync.WaitGroup
 
 	// Lock-free copies for the monitoring endpoints, see job_lags.go.
@@ -159,7 +160,14 @@ func (jm *JobManager) RemoveJob(name string) error {
 		return fmt.Errorf("remove job [%s] in db failed, but job is stopped, if can resume/delete, please do it manually", name)
 	}
 
-	// Step 3: Don't remove from map here!
+	// Step 3: If the job goroutine is not running (e.g., Run() already exited early on error
+	// or panic), there is no goroutine left to clean up jm.jobs, so remove it now.
+	if !job.IsRunning() {
+		delete(jm.jobs, name)
+		jm.refreshJobsViewLocked()
+		log.Infof("job [%s] is not running, removed from map immediately", name)
+		return nil
+	}
 
 	log.Infof("job [%s] has been marked for deletion, will be removed from map after goroutine exits", name)
 	return nil
@@ -180,22 +188,24 @@ func (jm *JobManager) Start() error {
 // stop job manager
 // first stop all jobs, then stop job manager
 func (jm *JobManager) Stop() error {
-	jm.lock.RLock()
+	jobs := jm.snapshotJobs()
 
 	// stop all jobs
-	for _, job := range jm.jobs {
+	for _, job := range jobs {
 		job.Stop()
 	}
-	jm.lock.RUnlock()
 
 	// stop job manager
-	close(jm.stop)
+	jm.stopOnce.Do(func() {
+		close(jm.stop)
+	})
 	jm.wg.Wait()
 	return nil
 }
 
 // run job loop in job manager
 func (jm *JobManager) runJob(job *Job) {
+	job.markRunning()
 	jm.wg.Add(1)
 
 	go func() {
@@ -206,14 +216,18 @@ func (jm *JobManager) runJob(job *Job) {
 				job.errStats.recordFailure(fmt.Errorf("panic: %v", r), true, time.Now())
 			}
 
-			// 2. If job was deleted, remove from map after goroutine exits
+			// 2. Mark exited and, if job was deleted, remove from map under jm.lock
+			// so RemoveJob cannot race and leave a zombie entry behind.
+			jm.lock.Lock()
+			job.markExited()
 			if job.IsDeleted() {
-				jm.lock.Lock()
-				delete(jm.jobs, job.Name)
-				jm.refreshJobsViewLocked()
-				jm.lock.Unlock()
+				if cur, ok := jm.jobs[job.Name]; ok && cur == job {
+					delete(jm.jobs, job.Name)
+					jm.refreshJobsViewLocked()
+				}
 				log.Infof("job [%s] goroutine exited, removed from map", job.Name)
 			}
+			jm.lock.Unlock()
 
 			// 3. Always call wg.Done()
 			jm.wg.Done()
@@ -228,15 +242,32 @@ func (jm *JobManager) runJob(job *Job) {
 	}()
 }
 
-func (jm *JobManager) dealJob(jobName string, dealFunc func(job *Job) error) error {
+func (jm *JobManager) getJob(jobName string) (*Job, error) {
 	jm.lock.RLock()
-	defer jm.lock.RUnlock()
-
-	if job, ok := jm.jobs[jobName]; ok {
-		return dealFunc(job)
-	} else {
-		return xerror.Errorf(xerror.Normal, "job not exist: %s", jobName)
+	job, ok := jm.jobs[jobName]
+	jm.lock.RUnlock()
+	if !ok {
+		return nil, xerror.Errorf(xerror.Normal, "job not exist: %s", jobName)
 	}
+	return job, nil
+}
+
+func (jm *JobManager) snapshotJobs() []*Job {
+	jm.lock.RLock()
+	jobs := make([]*Job, 0, len(jm.jobs))
+	for _, job := range jm.jobs {
+		jobs = append(jobs, job)
+	}
+	jm.lock.RUnlock()
+	return jobs
+}
+
+func (jm *JobManager) dealJob(jobName string, dealFunc func(job *Job) error) error {
+	job, err := jm.getJob(jobName)
+	if err != nil {
+		return err
+	}
+	return dealFunc(job)
 }
 
 func (jm *JobManager) Pause(jobName string) error {
@@ -252,86 +283,60 @@ func (jm *JobManager) Resume(jobName string) error {
 }
 
 func (jm *JobManager) GetJobStatus(jobName string) (*JobStatus, error) {
-	jm.lock.RLock()
-	defer jm.lock.RUnlock()
-
-	if job, ok := jm.jobs[jobName]; ok {
-		return job.Status(), nil
-	} else {
-		return nil, xerror.Errorf(xerror.Normal, "job not exist: %s", jobName)
+	job, err := jm.getJob(jobName)
+	if err != nil {
+		return nil, err
 	}
+	return job.Status(), nil
 }
 
 func (jm *JobManager) Desync(jobName string) error {
-	jm.lock.RLock()
-	defer jm.lock.RUnlock()
-
-	if job, ok := jm.jobs[jobName]; ok {
+	return jm.dealJob(jobName, func(job *Job) error {
 		return job.Desync()
-	} else {
-		return xerror.Errorf(xerror.Normal, "job not exist: %s", jobName)
-	}
+	})
 }
 
 func (jm *JobManager) Sync(jobName string) error {
-	jm.lock.RLock()
-	defer jm.lock.RUnlock()
-
-	if job, ok := jm.jobs[jobName]; ok {
+	return jm.dealJob(jobName, func(job *Job) error {
 		return job.Sync()
-	} else {
-		return xerror.Errorf(xerror.Normal, "job not exist: %s", jobName)
-	}
+	})
 }
 
 func (jm *JobManager) ListJobs() []*JobStatus {
-	jm.lock.RLock()
-	defer jm.lock.RUnlock()
-
-	jobs := make([]*JobStatus, 0)
-	for _, job := range jm.jobs {
-		jobs = append(jobs, job.Status())
+	jobs := jm.snapshotJobs()
+	statuses := make([]*JobStatus, 0, len(jobs))
+	for _, job := range jobs {
+		statuses = append(statuses, job.Status())
 	}
-	return jobs
+	return statuses
 }
 
 func (jm *JobManager) UpdateHostMapping(jobName string, srcHostMapping, destHostMapping map[string]string) error {
-	jm.lock.Lock()
-	defer jm.lock.Unlock()
-
-	if job, ok := jm.jobs[jobName]; ok {
+	return jm.dealJob(jobName, func(job *Job) error {
 		return job.UpdateHostMapping(srcHostMapping, destHostMapping)
-	} else {
-		return xerror.Errorf(xerror.Normal, "job not exist: %s", jobName)
-	}
+	})
 }
 
 func (jm *JobManager) SkipBinlog(jobName string, params SkipBinlogParams) error {
-	jm.lock.Lock()
-	defer jm.lock.Unlock()
-
-	if job, ok := jm.jobs[jobName]; ok {
+	return jm.dealJob(jobName, func(job *Job) error {
 		return job.SkipBinlog(params)
-	} else {
-		return xerror.Errorf(xerror.Normal, "job not exist: %s", jobName)
-	}
+	})
 }
 
 // InvalidateBackendsCache invalidates backends cache. If jobName is empty, invalidates all jobs.
 func (jm *JobManager) InvalidateBackendsCache(jobName string) (int, error) {
-	jm.lock.RLock()
-	defer jm.lock.RUnlock()
-
 	if jobName != "" {
-		if job, ok := jm.jobs[jobName]; ok {
-			job.InvalidateBackendsCache()
-			return 1, nil
+		job, err := jm.getJob(jobName)
+		if err != nil {
+			return 0, err
 		}
-		return 0, xerror.Errorf(xerror.Normal, "job not exist: %s", jobName)
+		job.InvalidateBackendsCache()
+		return 1, nil
 	}
 
-	for _, job := range jm.jobs {
+	jobs := jm.snapshotJobs()
+	for _, job := range jobs {
 		job.InvalidateBackendsCache()
 	}
-	return len(jm.jobs), nil
+	return len(jobs), nil
 }

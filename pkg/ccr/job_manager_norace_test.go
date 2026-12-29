@@ -23,10 +23,13 @@
 package ccr
 
 import (
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/selectdb/ccr_syncer/pkg/ccr/base"
 	"github.com/selectdb/ccr_syncer/pkg/storage"
 	"github.com/stretchr/testify/require"
 )
@@ -35,6 +38,12 @@ import (
 type runTestDB struct{ storage.DB }
 
 func (runTestDB) IsProgressExist(string) (bool, error) { return false, errors.New("meta db down") }
+func (runTestDB) GetJobInfo(name string) (string, error) {
+	data, err := json.Marshal(&Job{Name: name, State: JobRunning})
+	return string(data), err
+}
+func (runTestDB) UpdateJob(string, string) error { return nil }
+func (runTestDB) RemoveJob(string) error         { return nil }
 
 func TestRunJobRecordsPanicAndRunError(t *testing.T) {
 	jm := NewJobManager(nil, nil, "test-syncer")
@@ -57,4 +66,36 @@ func TestRunJobRecordsPanicAndRunError(t *testing.T) {
 	require.True(t, status.Panicked)
 	require.Equal(t, int64(1), status.ConsecutiveFailures)
 	require.Contains(t, status.LastError, "meta db down")
+}
+
+func TestEarlyExitAfterIsProgressExistFailureAllowsRepeatedForceFullsync(t *testing.T) {
+	factory := NewFactory(nil, NewMetaFactory(), base.NewSpecerFactory(), DefaultThriftMetaFactory)
+	jm := NewJobManager(runTestDB{}, factory, "test-syncer")
+
+	require.NoError(t, jm.Recover([]string{"early_exit_job"}))
+	jm.wg.Wait()
+
+	// Add an unrelated healthy job to verify manager-wide operations remain unblocked.
+	healthyJob := newControlTestJob("healthy_job", runTestDB{}, true)
+	registerTestJobs(jm, healthyJob)
+
+	requireDoneWithin(t, 2*time.Second, func() {
+		// Two consecutive force_fullsync requests on the early-exited job must both return
+		// promptly with clear errors instead of blocking on a full InterruptCh.
+		for i := 0; i < 2; i++ {
+			err := jm.SkipBinlog("early_exit_job", SkipBinlogParams{SkipBy: SkipByFullSync})
+			require.Error(t, err)
+			require.Contains(t, err.Error(), "exited")
+		}
+
+		// Other jobs remain manageable.
+		require.NoError(t, jm.Pause("healthy_job"))
+		require.NoError(t, jm.Resume("healthy_job"))
+		require.NoError(t, jm.SkipBinlog("healthy_job", SkipBinlogParams{SkipBy: SkipByFullSync}))
+
+		// Deleting the early-exited job removes it immediately from the manager.
+		require.NoError(t, jm.RemoveJob("early_exit_job"))
+		_, err := jm.GetJobStatus("early_exit_job")
+		require.Error(t, err)
+	})
 }

@@ -87,6 +87,7 @@ func newSyncJobForTest(name string, syncType SyncType, db storage.DB, src, dest 
 	}
 	job.progress = NewJobProgress(name, syncType, db)
 	job.progress.isDeleted = &job.isDeleted
+	job.progress.stop = job.stop
 	job.progress.NextWithPersist(prevCommitSeq, incrementalSync, Done, "")
 	return job, nil
 }
