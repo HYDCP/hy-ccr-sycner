@@ -19,6 +19,7 @@ package base
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"flag"
 	"fmt"
 	"regexp"
@@ -297,6 +298,42 @@ func (s *Spec) Valid() error {
 func (s *Spec) Connect() (*sql.DB, error) {
 	dsn := fmt.Sprintf("%s:%s@tcp(%s:%s)/", s.User, s.Password, s.Host, s.Port)
 	return GetMysqlDB(dsn)
+}
+
+var waitTransactionPollInterval = time.Second
+
+func withMetaQueryTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if MetaQueryTimeout <= 0 {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, MetaQueryTimeout)
+}
+
+// QueryContext executes a query against the spec's MySQL endpoint with context cancellation support.
+func (s *Spec) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	db, err := s.Connect()
+	if err != nil {
+		return nil, err
+	}
+	return db.QueryContext(ctx, query, args...)
+}
+
+// ExecContext executes a statement against the spec's MySQL endpoint with context cancellation support.
+func (s *Spec) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	db, err := s.Connect()
+	if err != nil {
+		return nil, err
+	}
+	return db.ExecContext(ctx, query, args...)
 }
 
 // mysql> show create database ccr;
@@ -871,15 +908,15 @@ func (s *Spec) CreatePartialSnapshot(snapshotName, table string, partitions []st
 func (s *Spec) checkBackupFinished(snapshotName string) (BackupState, string, error) {
 	log.Tracef("check backup state of snapshot %s", snapshotName)
 
-	db, err := s.Connect()
-	if err != nil {
-		return BackupStateUnknown, "", err
-	}
-
 	sql := fmt.Sprintf("SHOW BACKUP FROM %s WHERE SnapshotName = \"%s\"", utils.FormatKeywordName(s.Database), snapshotName)
 	log.Debugf("check backup state sql: %s", sql)
-	rows, err := db.Query(sql)
+	queryCtx, cancel := withMetaQueryTimeout(context.Background())
+	defer cancel()
+	rows, err := s.QueryContext(queryCtx, sql)
 	if err != nil {
+		if queryErr := queryCtx.Err(); queryErr != nil {
+			return BackupStateUnknown, "", xerror.Wrapf(queryErr, xerror.Normal, "show backup timed out, sql: %s", sql)
+		}
 		return BackupStateUnknown, "", xerror.Wrapf(err, xerror.Normal, "show backup failed, sql: %s", sql)
 	}
 	defer rows.Close()
@@ -928,18 +965,33 @@ func (s *Spec) CheckBackupFinished(snapshotName string) (bool, error) {
 // Get the valid (running or finished) backup job with a unique prefix to indicate
 // if a backup job needs to be issued again.
 func (s *Spec) GetValidBackupJob(snapshotNamePrefix string) (string, error) {
+	return s.GetValidBackupJobWithContext(context.Background(), snapshotNamePrefix)
+}
+
+// GetValidBackupJobWithContext queries valid (running or finished) backup jobs with context cancellation support.
+func (s *Spec) GetValidBackupJobWithContext(ctx context.Context, snapshotNamePrefix string) (string, error) {
 	log.Tracef("get valid backup job if exists, database: %s, label prefix: %s", s.Database, snapshotNamePrefix)
 
-	db, err := s.Connect()
-	if err != nil {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
 		return "", err
 	}
 
 	query := fmt.Sprintf("SHOW BACKUP FROM %s WHERE SnapshotName LIKE \"%s%%\"",
 		utils.FormatKeywordName(s.Database), snapshotNamePrefix)
 	log.Debugf("show backup state sql: %s", query)
-	rows, err := db.Query(query)
+	queryCtx, cancel := withMetaQueryTimeout(ctx)
+	defer cancel()
+	rows, err := s.QueryContext(queryCtx, query)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", ctxErr
+		}
+		if queryErr := queryCtx.Err(); queryErr != nil {
+			return "", xerror.Wrapf(queryErr, xerror.Normal, "query backup state timed out, sql: %s", query)
+		}
 		return "", xerror.Wrap(err, xerror.Normal, "query backup state failed")
 	}
 	defer rows.Close()
@@ -967,6 +1019,12 @@ func (s *Spec) GetValidBackupJob(snapshotNamePrefix string) (string, error) {
 	}
 
 	if err := rows.Err(); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", ctxErr
+		}
+		if queryErr := queryCtx.Err(); queryErr != nil {
+			return "", xerror.Wrapf(queryErr, xerror.Normal, "get valid backup job timed out, sql: %s", query)
+		}
 		return "", xerror.Wrapf(err, xerror.Normal, "get valid backup job, sql: %s", query)
 	}
 
@@ -981,18 +1039,33 @@ func (s *Spec) GetValidBackupJob(snapshotNamePrefix string) (string, error) {
 // Get the valid (running or finished) restore job with a unique prefix to indicate
 // if a restore job needs to be issued again.
 func (s *Spec) GetValidRestoreJob(snapshotNamePrefix string) (string, error) {
+	return s.GetValidRestoreJobWithContext(context.Background(), snapshotNamePrefix)
+}
+
+// GetValidRestoreJobWithContext queries valid (running or finished) restore jobs with context cancellation support.
+func (s *Spec) GetValidRestoreJobWithContext(ctx context.Context, snapshotNamePrefix string) (string, error) {
 	log.Tracef("get valid restore job if exists, label prefix: %s", snapshotNamePrefix)
 
-	db, err := s.Connect()
-	if err != nil {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
 		return "", err
 	}
 
 	query := fmt.Sprintf("SHOW RESTORE FROM %s WHERE Label LIKE \"%s%%\"",
 		utils.FormatKeywordName(s.Database), snapshotNamePrefix)
 	log.Debugf("show restore state sql: %s", query)
-	rows, err := db.Query(query)
+	queryCtx, cancel := withMetaQueryTimeout(ctx)
+	defer cancel()
+	rows, err := s.QueryContext(queryCtx, query)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", ctxErr
+		}
+		if queryErr := queryCtx.Err(); queryErr != nil {
+			return "", xerror.Wrapf(queryErr, xerror.Normal, "query restore state timed out, sql: %s", query)
+		}
 		return "", xerror.Wrap(err, xerror.Normal, "query restore state failed")
 	}
 	defer rows.Close()
@@ -1020,6 +1093,12 @@ func (s *Spec) GetValidRestoreJob(snapshotNamePrefix string) (string, error) {
 	}
 
 	if err := rows.Err(); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", ctxErr
+		}
+		if queryErr := queryCtx.Err(); queryErr != nil {
+			return "", xerror.Wrapf(queryErr, xerror.Normal, "get valid restore job timed out, sql: %s", query)
+		}
 		return "", xerror.Wrapf(err, xerror.Normal, "get valid restore job, sql: %s", query)
 	}
 
@@ -1037,8 +1116,13 @@ func (s *Spec) queryRestoreInfo(db *sql.DB, snapshotName string) (*RestoreInfo, 
 		utils.FormatKeywordName(s.Database), snapshotName)
 
 	log.Debugf("query restore info sql: %s", query)
-	rows, err := db.Query(query)
+	queryCtx, cancel := withMetaQueryTimeout(context.Background())
+	defer cancel()
+	rows, err := db.QueryContext(queryCtx, query)
 	if err != nil {
+		if queryErr := queryCtx.Err(); queryErr != nil {
+			return nil, xerror.Wrapf(queryErr, xerror.Normal, "query restore state timed out, sql: %s", query)
+		}
 		return nil, xerror.Wrap(err, xerror.Normal, "query restore state failed")
 	}
 	defer rows.Close()
@@ -1139,9 +1223,11 @@ func (s *Spec) GetRestoreSignatureNotMatchedTableOrView(snapshotName string) (st
 	return "", false, nil
 }
 
-func (s *Spec) waitTransactionDone(txnId int64) error {
-	db, err := s.Connect()
-	if err != nil {
+func (s *Spec) waitTransactionDone(ctx context.Context, txnId int64) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 
@@ -1152,10 +1238,19 @@ func (s *Spec) waitTransactionDone(txnId int64) error {
 	// [label = label_name];
 	query := fmt.Sprintf("SHOW TRANSACTION FROM %s WHERE id = %d", utils.FormatKeywordName(s.Database), txnId)
 
+	queryCtx, cancel := withMetaQueryTimeout(ctx)
+	defer cancel()
+
 	log.Debugf("wait transaction done sql: %s", query)
-	rows, err := db.Query(query)
+	rows, err := s.QueryContext(queryCtx, query)
 	if err != nil {
-		return xerror.Wrap(err, xerror.Normal, "query restore state failed")
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		if queryErr := queryCtx.Err(); queryErr != nil {
+			return xerror.Wrapf(queryErr, xerror.Normal, "query transaction %d status timed out, sql: %s", txnId, query)
+		}
+		return xerror.Wrap(err, xerror.Normal, "query transaction status failed")
 	}
 	defer rows.Close()
 
@@ -1180,6 +1275,12 @@ func (s *Spec) waitTransactionDone(txnId int64) error {
 	}
 
 	if err := rows.Err(); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		if queryErr := queryCtx.Err(); queryErr != nil {
+			return xerror.Wrapf(queryErr, xerror.Normal, "get transaction %d status timed out, sql: %s", txnId, query)
+		}
 		return xerror.Wrapf(err, xerror.Normal, "get transaction status failed, sql: %s", query)
 	}
 
@@ -1187,12 +1288,47 @@ func (s *Spec) waitTransactionDone(txnId int64) error {
 }
 
 // WaitTransactionDoneWithContext waits for transaction to become VISIBLE, with context support for cancellation.
-// Returns nil if transaction is visible, or context.Canceled/context.DeadlineExceeded if cancelled.
+// Returns nil if transaction is visible, or context.Canceled/context.DeadlineExceeded if cancelled or timed out.
 func (s *Spec) WaitTransactionDoneWithContext(ctx context.Context, txnId int64) error {
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		log.Infof("wait transaction %d cancelled: %v", txnId, err)
+		return err
+	}
 
 	msg := fmt.Sprintf("transaction with id %d does not exist", txnId)
+	checkOnce := func() (bool, error) {
+		err := s.waitTransactionDone(ctx, txnId)
+		if err == nil {
+			log.Infof("transaction %d is visible", txnId)
+			return true, nil
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			log.Infof("wait transaction %d cancelled: %v", txnId, ctxErr)
+			return true, ctxErr
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			log.Warnf("wait transaction %d query interrupted: %v", txnId, err)
+			return true, err
+		}
+		if strings.Contains(err.Error(), msg) {
+			return true, xerror.Errorf(xerror.Meta, "txn %d does not exist, maybe already finished and cleaned up, spec: %s", txnId, s.String())
+		}
+		log.Debugf("transaction %d not visible yet, continue waiting: %v", txnId, err)
+		return false, nil
+	}
+
+	// Check immediately before starting the polling ticker so already-visible transactions
+	// do not incur a fixed 1-second delay.
+	if done, err := checkOnce(); done {
+		return err
+	}
+
+	ticker := time.NewTicker(waitTransactionPollInterval)
+	defer ticker.Stop()
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -1200,33 +1336,30 @@ func (s *Spec) WaitTransactionDoneWithContext(ctx context.Context, txnId int64) 
 			log.Infof("wait transaction %d cancelled: %v", txnId, ctx.Err())
 			return ctx.Err()
 		case <-ticker.C:
-			err := s.waitTransactionDone(txnId)
-			if err == nil {
-				log.Infof("transaction %d is visible", txnId)
-				return nil
+			if done, err := checkOnce(); done {
+				return err
 			}
-			if strings.Contains(err.Error(), msg) {
-				return xerror.Errorf(xerror.Meta, "txn %d does not exist, maybe already finished and cleaned up, spec: %s", txnId, s.String())
-			}
-			log.Debugf("transaction %d not visible yet, continue waiting: %v", txnId, err)
 		}
 	}
 }
 
-// Exec sql
-func (s *Spec) Exec(sql string) error {
+// ExecWithContext executes a SQL statement with context cancellation support.
+func (s *Spec) ExecWithContext(ctx context.Context, sql string) error {
 	defer xmetrics.RecordSqlExec(s.Host, s.Port, s.Database)()
 
-	db, err := s.Connect()
+	_, err := s.ExecContext(ctx, sql)
 	if err != nil {
-		return err
-	}
-
-	_, err = db.Exec(sql)
-	if err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return xerror.Wrapf(err, xerror.Normal, "exec sql %s failed", sql)
 	}
 	return nil
+}
+
+// Exec sql
+func (s *Spec) Exec(sql string) error {
+	return s.ExecWithContext(context.Background(), sql)
 }
 
 // impl SpecCleaner
