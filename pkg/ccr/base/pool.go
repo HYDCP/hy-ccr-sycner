@@ -28,19 +28,22 @@ import (
 )
 
 const (
-	DefaultMaxOpenConns    = 20
-	DefaultMaxIdleConns    = 5
-	DefaultMaxConnLifeTime = 0
+	DefaultMaxOpenConns     = 20
+	DefaultMaxIdleConns     = 5
+	DefaultMaxConnLifeTime  = 0
+	DefaultMetaQueryTimeout = 30 * time.Second
 )
 
 var (
-	MaxOpenConns    = DefaultMaxOpenConns
-	MaxConnLifeTime = time.Duration(DefaultMaxConnLifeTime) * time.Second
+	MaxOpenConns     = DefaultMaxOpenConns
+	MaxConnLifeTime  = time.Duration(DefaultMaxConnLifeTime) * time.Second
+	MetaQueryTimeout = DefaultMetaQueryTimeout
 )
 
 func init() {
 	flag.IntVar(&MaxOpenConns, "fe_max_open_conns", DefaultMaxOpenConns, "fe max open connections")
 	flag.DurationVar(&MaxConnLifeTime, "fe_max_conn_lifetime", time.Duration(DefaultMaxConnLifeTime)*time.Second, "fe max connection lifetime")
+	flag.DurationVar(&MetaQueryTimeout, "fe_meta_query_timeout", DefaultMetaQueryTimeout, "fe meta query timeout, 0 means no timeout")
 }
 
 type cachedMysqlDbPool struct {

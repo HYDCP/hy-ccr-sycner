@@ -310,7 +310,7 @@ func (j *Job) startCcrResyncInternal(resync *ccrResync) error {
 	if prevTxnId := j.progress.PrevTxnId; prevTxnId != -1 {
 		dest := &j.Dest
 		log.Infof("wait prev txn id: %d published", prevTxnId)
-		if err := dest.WaitTransactionDoneWithContext(j.ctx, prevTxnId); err != nil {
+		if err := dest.WaitTransactionDoneWithContext(j.jobContext(), prevTxnId); err != nil {
 			return err
 		}
 		j.progress.PrevTxnId = -1

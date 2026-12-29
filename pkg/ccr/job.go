@@ -342,6 +342,7 @@ func NewJobFromService(name string, ctx context.Context) (*Job, error) {
 	}
 
 	job.jobFactory = NewJobFactory()
+	job.ctx, job.cancel = context.WithCancel(context.Background())
 
 	return job, nil
 }
@@ -380,6 +381,7 @@ func NewJobFromJson(jsonData string, db storage.DB, factory *Factory) (*Job, err
 	job.jobFactory = NewJobFactory()
 	job.concurrencyManager = rpc.NewConcurrencyManager()
 	job.Extra.InterruptCh = make(chan any, 1)
+	job.ctx, job.cancel = context.WithCancel(context.Background())
 	return &job, nil
 }
 
@@ -722,7 +724,7 @@ func (j *Job) partialSync() error {
 		log.Infof("partial sync status: create snapshot with prefix %s", prefix)
 
 		if featureReuseRunningBackupRestoreJob {
-			snapshotName, err := j.ISrc.GetValidBackupJob(prefix)
+			snapshotName, err := j.getValidBackupJob(prefix)
 			if err != nil {
 				return err
 			}
@@ -910,8 +912,11 @@ func (j *Job) partialSync() error {
 		inMemoryData := j.progress.InMemoryData.(*inMemoryData)
 		snapshotName := inMemoryData.SnapshotName
 		if featureReuseRunningBackupRestoreJob {
-			name, err := j.IDest.GetValidRestoreJob(snapshotName)
+			name, err := j.getValidRestoreJob(snapshotName)
 			if err != nil {
+				if j.jobContext().Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					return err
+				}
 				return nil
 			}
 			if name != "" {
@@ -1286,7 +1291,7 @@ func (j *Job) fullSyncWithPermit() error {
 		log.Infof("fullsync status: create snapshot with prefix %s", prefix)
 
 		if featureReuseRunningBackupRestoreJob {
-			snapshotName, err := j.ISrc.GetValidBackupJob(prefix)
+			snapshotName, err := j.getValidBackupJob(prefix)
 			if err != nil {
 				return err
 			}
@@ -1480,8 +1485,11 @@ func (j *Job) fullSyncWithPermit() error {
 		inMemoryData := j.progress.InMemoryData.(*inMemoryData)
 		snapshotName := inMemoryData.SnapshotName
 		if featureReuseRunningBackupRestoreJob {
-			restoreSnapshotName, err := j.IDest.GetValidRestoreJob(snapshotName)
+			restoreSnapshotName, err := j.getValidRestoreJob(snapshotName)
 			if err != nil {
+				if j.jobContext().Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					return err
+				}
 				return nil
 			}
 			if restoreSnapshotName != "" {
@@ -2459,7 +2467,7 @@ func (j *Job) handleUpsert(binlog *festruct.TBinlog) error {
 
 		statusCode := resp.Status.GetStatusCode()
 		if statusCode == tstatus.TStatusCode_PUBLISH_TIMEOUT {
-			if err := dest.WaitTransactionDoneWithContext(j.ctx, txnId); err != nil {
+			if err := dest.WaitTransactionDoneWithContext(j.jobContext(), txnId); err != nil {
 				rollback(err, inMemoryData)
 				return err
 			}
@@ -4709,7 +4717,7 @@ func (j *Job) handleNonBarrierBinlog(binlog *festruct.TBinlog) error {
 	if prevTxnId := j.progress.PrevTxnId; prevTxnId != -1 {
 		dest := &j.Dest
 		log.Infof("wait prev txn id: %d published", prevTxnId)
-		if err := dest.WaitTransactionDoneWithContext(j.ctx, prevTxnId); err != nil {
+		if err := dest.WaitTransactionDoneWithContext(j.jobContext(), prevTxnId); err != nil {
 			return err
 		}
 		j.progress.PrevTxnId = -1
@@ -4902,7 +4910,7 @@ func (j *Job) incrementalSyncInternal() error {
 			// consume prev txn id for not to check and wait prev transaction finished
 			if j.progress.PrevTxnId != -1 {
 				log.Infof("consume prev txn id: %d", j.progress.PrevTxnId)
-				if err := j.Dest.WaitTransactionDoneWithContext(j.ctx, j.progress.PrevTxnId); err != nil {
+				if err := j.Dest.WaitTransactionDoneWithContext(j.jobContext(), j.progress.PrevTxnId); err != nil {
 					return err
 				}
 				j.progress.PrevTxnId = -1
@@ -5281,8 +5289,10 @@ func (j *Job) Run() error {
 
 	defer j.releasePermit()
 
-	// Initialize context for cancellation
-	j.ctx, j.cancel = context.WithCancel(context.Background())
+	// Initialize context for cancellation if not already initialized during construction
+	if j.ctx == nil {
+		j.ctx, j.cancel = context.WithCancel(context.Background())
+	}
 
 	// retry 3 times to check IsProgressExist
 	var isProgressExist bool
@@ -5409,8 +5419,36 @@ func (j *Job) CheckCreateTable(tableName, expectedStr string) (bool, error) {
 	return strings.Contains(createSql, expectedStr), nil
 }
 
+func (j *Job) jobContext() context.Context {
+	if j.ctx != nil {
+		return j.ctx
+	}
+	return context.Background()
+}
+
+func (j *Job) getValidBackupJob(snapshotNamePrefix string) (string, error) {
+	if q, ok := j.ISrc.(interface {
+		GetValidBackupJobWithContext(ctx context.Context, snapshotNamePrefix string) (string, error)
+	}); ok {
+		return q.GetValidBackupJobWithContext(j.jobContext(), snapshotNamePrefix)
+	}
+	return j.ISrc.GetValidBackupJob(snapshotNamePrefix)
+}
+
+func (j *Job) getValidRestoreJob(snapshotNamePrefix string) (string, error) {
+	if q, ok := j.IDest.(interface {
+		GetValidRestoreJobWithContext(ctx context.Context, snapshotNamePrefix string) (string, error)
+	}); ok {
+		return q.GetValidRestoreJobWithContext(j.jobContext(), snapshotNamePrefix)
+	}
+	return j.IDest.GetValidRestoreJob(snapshotNamePrefix)
+}
+
 // stop job
 func (j *Job) Stop() {
+	if j.cancel != nil {
+		j.cancel()
+	}
 	close(j.stop)
 }
 
