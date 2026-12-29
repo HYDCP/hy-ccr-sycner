@@ -81,3 +81,13 @@ func SetFeatureSeperatedHandlesForTest(enable bool) func() {
 func (j *Job) RecoverJobProgressForTest() error {
 	return j.recoverJobProgress()
 }
+
+// RunSyncRoundForTest exposes runSyncRound for external-package tests (e.g. ccr_test).
+func (j *Job) RunSyncRoundForTest() error {
+	return j.runSyncRound()
+}
+
+// SyncOnceForTest exposes sync for external-package tests (e.g. ccr_test).
+func (j *Job) SyncOnceForTest() error {
+	return j.sync()
+}

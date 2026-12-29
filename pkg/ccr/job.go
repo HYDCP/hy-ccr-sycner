@@ -583,6 +583,33 @@ func (j *Job) addExtraInfo(jobInfo []byte) ([]byte, error) {
 	return jobInfoBytes, nil
 }
 
+func (j *Job) markDroppedTableSkipped(tableId, dropSeq int64) {
+	if len(j.progress.TableCommitSeqMap) == 0 {
+		j.progress.TableCommitSeqMap = make(map[int64]int64)
+	}
+	if dropSeq > 0 {
+		// Skip binlogs strictly before DROP_TABLE so the DROP_TABLE binlog itself still runs
+		// and drops the target table along with its mapping.
+		skipUntil := dropSeq - 1
+		if existing, ok := j.progress.TableCommitSeqMap[tableId]; !ok || existing == math.MaxInt64 || existing < skipUntil {
+			j.progress.TableCommitSeqMap[tableId] = skipUntil
+		}
+	} else {
+		// Fallback for older FE without dropped_table_map: use MaxInt64 to skip non-drop
+		// binlogs; isDropTableBinlogCommitted still lets the DROP_TABLE binlog run and clean it up.
+		j.progress.TableCommitSeqMap[tableId] = math.MaxInt64
+	}
+}
+
+func (j *Job) skipPartialSyncForDroppedTable(tableId, dropSeq int64) error {
+	nextCommitSeq := j.progress.CommitSeq
+	j.markDroppedTableSkipped(tableId, dropSeq)
+	j.progress.PartialSyncData = nil
+	j.progress.TableAliases = nil
+	j.progress.NextWithPersist(nextCommitSeq, DBTablesIncrementalSync, Done, "")
+	return nil
+}
+
 func (j *Job) handlePartialSyncTableNotFound() error {
 	tableId := j.progress.PartialSyncData.TableId
 	table := j.progress.PartialSyncData.Table
@@ -596,28 +623,14 @@ func (j *Job) handlePartialSyncTableNotFound() error {
 		// skip this partial sync because table has been dropped
 		log.Warnf("skip this partial sync because table %s has been dropped, table id: %d, drop seq: %d",
 			table, tableId, dropSeq)
-		nextCommitSeq := j.progress.CommitSeq
-		if len(j.progress.TableCommitSeqMap) == 0 {
-			j.progress.TableCommitSeqMap = make(map[int64]int64)
-		}
-		if dropSeq > 0 {
-			// Skip binlogs strictly before DROP_TABLE so the DROP_TABLE binlog itself still runs
-			// and drops the target table along with its mapping.
-			skipUntil := dropSeq - 1
-			if existing, ok := j.progress.TableCommitSeqMap[tableId]; !ok || existing == math.MaxInt64 || existing < skipUntil {
-				j.progress.TableCommitSeqMap[tableId] = skipUntil
-			}
-		} else {
-			// Fallback for older FE without dropped_table_map: use MaxInt64 to skip non-drop
-			// binlogs; isDropTableBinlogCommitted still lets the DROP_TABLE binlog run and clean it up.
-			j.progress.TableCommitSeqMap[tableId] = math.MaxInt64
-		}
-		j.progress.NextWithPersist(nextCommitSeq, DBTablesIncrementalSync, Done, "")
-		return nil
+		return j.skipPartialSyncForDroppedTable(tableId, dropSeq)
 	} else if newTableName, err := j.srcMeta.GetTableNameById(tableId); err != nil {
 		return err
 	} else if j.SyncType == DBSync {
 		if j.progress.PartialSyncData.IsView {
+			if err := j.recordPendingDropDestTableBySrcId(tableId); err != nil {
+				return err
+			}
 			info := fmt.Sprintf("force full sync, since view %d has renamed from %s to %s during partial sync",
 				tableId, table, newTableName)
 			log.Warnf("%s", info)
@@ -810,12 +823,45 @@ func (j *Job) partialSync() error {
 
 		partitionCommitSeqMap := make(map[int64]int64)
 		tableCommitSeqMap := backupJobInfo.TableCommitSeqMap
+		if tableCommitSeqMap == nil {
+			tableCommitSeqMap = make(map[int64]int64)
+		}
 		tableNameMapping := backupJobInfo.TableNameMapping()
 		log.Debugf("table commit seq map: %v, table name mapping: %v", tableCommitSeqMap, tableNameMapping)
 		if j.progress.PartialSyncData.IsView {
 			view, ok := backupJobInfo.GetView(table)
 			if !ok {
 				return xerror.Errorf(xerror.Normal, "view %s not found in backup objects", table)
+			}
+			if tableId != 0 && view.Id != tableId {
+				dropped, dropSeq, err := j.checkTableDropped(tableId)
+				if err != nil {
+					return err
+				}
+				if dropped {
+					if j.SyncType == TableSync {
+						return xerror.Errorf(xerror.Normal, "table sync but view %s has been dropped, view id %d",
+							table, tableId)
+					}
+					log.Warnf("skip partial sync for view %s (src id %d) because source view has been dropped (drop seq %d) and replaced by view id %d",
+						table, tableId, dropSeq, view.Id)
+					return j.skipPartialSyncForDroppedTable(tableId, dropSeq)
+				}
+				if j.SyncType == TableSync {
+					return xerror.Errorf(xerror.Normal, "partial sync view `%s` id not match, view id %d, backup view id %d",
+						table, tableId, view.Id)
+				}
+				if err := j.recordPendingDropDestTableBySrcId(tableId); err != nil {
+					return err
+				}
+				if err := j.recordPendingDropDestTableBySrcId(view.Id); err != nil {
+					return err
+				}
+				j.addPendingDropDestTable(oldDestTableId, oldDestTableName)
+				info := fmt.Sprintf("partial sync view `%s` id not match, view id %d, backup view id %d",
+					table, tableId, view.Id)
+				log.Warnf("force full sync, because %s", info)
+				return j.NewSnapshot(j.progress.CommitSeq, info)
 			}
 			tableCommitSeqMap[view.Id] = snapshotResp.GetCommitSeq()
 		} else if backupObject, ok := backupJobInfo.BackupObjects[table]; !ok {
@@ -1145,6 +1191,7 @@ func (j *Job) partialSync() error {
 		}
 
 		log.Infof("partial sync status: persist restore info")
+		j.destMeta.ClearTablesCache()
 		destTable, err := j.destMeta.UpdateTable(targetName, 0)
 		if err != nil {
 			return err
@@ -1181,6 +1228,14 @@ func (j *Job) partialSync() error {
 				j.progress.TableMapping = make(map[int64]int64)
 			}
 			j.progress.TableMapping[tableId] = destTable.Id
+			if tableId > 0 && table != "" {
+				if j.progress.TableNameMapping == nil {
+					j.progress.TableNameMapping = make(map[int64]string)
+				}
+				if j.progress.TableNameMapping[tableId] == "" {
+					j.progress.TableNameMapping[tableId] = table
+				}
+			}
 			// A whole-table snapshot covering CREATE supersedes an unpublished
 			// alias. Save its identity with the mapping before replay can clear it.
 			p := j.progress.PendingCreate
@@ -2616,14 +2671,34 @@ func (j *Job) ApplyCreateTable(commitSeq int64, createTable *record.CreateTable)
 		return nil
 	}
 
-	if FeatureCreateViewDropExists {
+	if createTable.IsCreateView() {
 		tableName := strings.TrimSpace(createTable.TableName)
-		if createTable.IsCreateView() && len(tableName) > 0 {
-			// drop view if exists
-			log.Infof("feature_create_view_drop_exists is enabled, try drop view %s before creating", tableName)
-			if err := j.IDest.DropView(tableName); err != nil {
-				return xerror.Wrapf(err, xerror.Normal, "drop view before create view %s, table id=%d",
-					tableName, createTable.TableId)
+		if len(tableName) > 0 {
+			existingId, _, found, err := j.findLiveDestTableByName(tableName)
+			if err != nil {
+				return err
+			}
+			if found {
+				if otherSrcId, managed := j.findManagedSrcTableByDestId(existingId); managed && otherSrcId != createTable.TableId {
+					dropped, dropSeq, err := j.checkTableDropped(createTable.TableId)
+					if err != nil {
+						return err
+					}
+					if dropped {
+						log.Warnf("skip stale create view %s (src id %d, commit seq %d): source view has been dropped (drop seq %d) and dest is already managed by src id %d (dest id %d)",
+							tableName, createTable.TableId, commitSeq, dropSeq, otherSrcId, existingId)
+						j.markDroppedTableSkipped(createTable.TableId, dropSeq)
+						return nil
+					}
+				}
+			}
+			if FeatureCreateViewDropExists {
+				// drop view if exists
+				log.Infof("feature_create_view_drop_exists is enabled, try drop view %s before creating", tableName)
+				if err := j.IDest.DropView(tableName); err != nil {
+					return xerror.Wrapf(err, xerror.Normal, "drop view before create view %s, table id=%d",
+						tableName, createTable.TableId)
+				}
 			}
 		}
 	}
@@ -2906,10 +2981,10 @@ func (j *Job) clearReplaceTableConflict() {
 	}
 }
 
-// ResolveDestDropTableName verifies the target table name to drop for a non-view DROP_TABLE
-// binlog against the mapped destination table ID, preventing dropping an unrelated table when
-// an earlier RENAME_TABLE was skipped. Returns alreadyGone=true if the mapped destination table
-// ID no longer exists on the target.
+// ResolveDestDropTableName verifies the target object name to drop for a DROP_TABLE
+// (including DROP VIEW) binlog against the mapped destination ID, preventing dropping an
+// unrelated table or newer-generation view when an earlier DDL was skipped or reordered.
+// Returns alreadyGone=true if the mapped destination ID no longer exists on the target.
 func (j *Job) ResolveDestDropTableName(dropTable *record.DropTable) (string, bool, error) {
 	destTableId := j.progress.TableMapping[dropTable.TableId]
 	if destTableId <= 0 {
@@ -2922,11 +2997,18 @@ func (j *Job) ResolveDestDropTableName(dropTable *record.DropTable) (string, boo
 		return "", false, err
 	}
 	if actualName == "" {
-		log.Warnf("mapped dest table id %d for src table %d (binlog name %s) no longer exists on target, skip DropTable",
-			destTableId, dropTable.TableId, dropTable.TableName)
+		log.Warnf("mapped dest table id %d for src table %d (binlog name %s, isView: %t) no longer exists on target, skip drop",
+			destTableId, dropTable.TableId, dropTable.TableName, dropTable.IsView)
 		return "", true, nil
 	}
 	expectedName := j.progress.TableNameMapping[dropTable.TableId]
+	if expectedName == "" && dropTable.TableName == "" && dropTable.IsView {
+		// Compatibility for older Doris (< 2.0.0) DROP VIEW binlogs without TableName.
+		dirtySrcTables := j.srcMeta.DirtyGetTables()
+		if srcTable, ok := dirtySrcTables[dropTable.TableId]; ok && srcTable != nil {
+			expectedName = srcTable.Name
+		}
+	}
 	matchBinlog, err := j.destTableNameMatches(actualName, dropTable.TableName)
 	if err != nil {
 		return "", false, err
@@ -2940,64 +3022,46 @@ func (j *Job) ResolveDestDropTableName(dropTable *record.DropTable) (string, boo
 	}
 	if !matchBinlog && !matchMapped {
 		return "", false, j.ownershipConflict("DROP", dropTable.TableId, destTableId, destTableId, actualName,
-			"dest table id %d has unexpected name %q for drop table binlog (src table id %d, binlog name %q, mapped name %q)",
-			destTableId, actualName, dropTable.TableId, dropTable.TableName, expectedName)
+			"dest table id %d has unexpected name %q for drop table binlog (src table id %d, isView: %t, binlog name %q, mapped name %q)",
+			destTableId, actualName, dropTable.TableId, dropTable.IsView, dropTable.TableName, expectedName)
 	}
 	return actualName, false, nil
 }
 
-// handleDropTable
-func (j *Job) handleDropTable(binlog *festruct.TBinlog) error {
-	log.Infof("handle drop table binlog, prevCommitSeq: %d, commitSeq: %d",
-		j.progress.PrevCommitSeq, j.progress.CommitSeq)
-
+// HandleDropTableRecord executes a DROP_TABLE (including DROP VIEW) binlog record.
+// Shared by Job.handleDropTable and pkg/ccr/handle.DropTableHandle so both dispatch
+// paths enforce identical mapped-object identity verification.
+func (j *Job) HandleDropTableRecord(commitSeq int64, dropTable *record.DropTable) error {
 	if j.SyncType != DBSync {
 		return xerror.Errorf(xerror.Normal, "invalid sync type: %v", j.SyncType)
 	}
 
-	data := binlog.GetData()
-	dropTable, err := record.NewDropTableFromJson(data)
-	if err != nil {
-		return err
+	if _, ok := j.progress.TableMapping[dropTable.TableId]; !ok {
+		log.Warnf("the dest table/view is not found in table mapping, skip drop binlog, src id: %d, isView: %t, commit seq: %d",
+			dropTable.TableId, dropTable.IsView, commitSeq)
+		// So that the sync state would convert to DBIncrementalSync,
+		// see handlePartialSyncTableNotFound for details.
+		delete(j.progress.TableNameMapping, dropTable.TableId)
+		delete(j.progress.TableCommitSeqMap, dropTable.TableId)
+		return nil
 	}
 
-	if !dropTable.IsView {
-		if _, ok := j.progress.TableMapping[dropTable.TableId]; !ok {
-			log.Warnf("the dest table is not found, skip drop table binlog, src table id: %d, commit seq: %d",
-				dropTable.TableId, binlog.GetCommitSeq())
-			// So that the sync state would convert to DBIncrementalSync,
-			// see handlePartialSyncTableNotFound for details.
-			delete(j.progress.TableCommitSeqMap, dropTable.TableId)
-			return nil
-		}
-	}
-
-	if j.isDropTableBinlogCommitted(dropTable.TableId, binlog.GetCommitSeq()) {
+	if j.isDropTableBinlogCommitted(dropTable.TableId, commitSeq) {
 		// So that the sync state would convert to DBIncrementalSync,
 		// see handlePartialSyncTableNotFound for details.
 		return nil
 	}
 
-	if dropTable.IsView {
-		tableName := dropTable.TableName
-		// deprecated, `TableName` has been added after doris 2.0.0
-		if tableName == "" {
-			dirtySrcTables := j.srcMeta.DirtyGetTables()
-			srcTable, ok := dirtySrcTables[dropTable.TableId]
-			if !ok {
-				return xerror.Errorf(xerror.Normal, "table not found, tableId: %d", dropTable.TableId)
+	tableName, alreadyGone, err := j.ResolveDestDropTableName(dropTable)
+	if err != nil {
+		return err
+	}
+	if !alreadyGone {
+		if dropTable.IsView {
+			if err = j.IDest.DropView(tableName); err != nil {
+				return xerror.Wrapf(err, xerror.Normal, "drop view %s", tableName)
 			}
-			tableName = srcTable.Name
-		}
-		if err = j.IDest.DropView(tableName); err != nil {
-			return xerror.Wrapf(err, xerror.Normal, "drop view %s", tableName)
-		}
-	} else {
-		tableName, alreadyGone, err := j.ResolveDestDropTableName(dropTable)
-		if err != nil {
-			return err
-		}
-		if !alreadyGone {
+		} else {
 			if err = j.IDest.DropTable(tableName, true); err != nil {
 				// In apache/doris/common/ErrorCode.java
 				//
@@ -3017,6 +3081,24 @@ func (j *Job) handleDropTable(binlog *festruct.TBinlog) error {
 	delete(j.progress.TableMapping, dropTable.TableId)
 	delete(j.progress.TableCommitSeqMap, dropTable.TableId)
 	return nil
+}
+
+// handleDropTable
+func (j *Job) handleDropTable(binlog *festruct.TBinlog) error {
+	log.Infof("handle drop table binlog, prevCommitSeq: %d, commitSeq: %d",
+		j.progress.PrevCommitSeq, j.progress.CommitSeq)
+
+	if j.SyncType != DBSync {
+		return xerror.Errorf(xerror.Normal, "invalid sync type: %v", j.SyncType)
+	}
+
+	data := binlog.GetData()
+	dropTable, err := record.NewDropTableFromJson(data)
+	if err != nil {
+		return err
+	}
+
+	return j.HandleDropTableRecord(binlog.GetCommitSeq(), dropTable)
 }
 
 func (j *Job) handleDummy(binlog *festruct.TBinlog) error {
