@@ -77,6 +77,8 @@ type TxnIngestResult struct {
 type JobPipelineContext struct {
 	// The next commit seq to get binlogs
 	NextCommitSeq int64
+	// The highest commit seq of UPSERT binlogs skipped (filtered or SkipBySilence) in this pipeline
+	SkippedCommitSeq int64
 	// The binlogs cached in the job
 	Binlogs []*festruct.TBinlog
 	// The commitable upsert txns ingesting result
@@ -220,9 +222,10 @@ func (j *Job) pipelineSync() error {
 			}
 
 			if exit, err := j.maySkipBinlog(); err != nil {
+				j.clearPipeline()
 				return err
 			} else if exit {
-				j.resetPipeline()
+				j.clearPipeline()
 				return nil
 			}
 
@@ -236,9 +239,8 @@ func (j *Job) pipelineSync() error {
 			}
 
 			// Trigger a partial snapshot
-			if j.Extra.PartialSnapshotParams != nil {
+			if params := j.Extra.PartialSnapshotParams; params != nil {
 				j.resetPipeline()
-				params := j.Extra.PartialSnapshotParams
 				return j.NewPartialSnapshot(params.TableId, params.TableName, params.Partitions, params.Replace, params.IsView)
 			}
 
@@ -250,9 +252,10 @@ func (j *Job) pipelineSync() error {
 
 			binlog := j.pipelineCtx.getNextBinlog()
 			if err, back := j.handleBinlog(binlog); err != nil {
+				j.clearPipeline()
 				return err
 			} else if back {
-				j.resetPipeline()
+				j.clearPipeline()
 				return nil
 			} else {
 				j.pipelineCtx.consumeNextBinlog()
@@ -266,6 +269,7 @@ func (j *Job) pipelineSync() error {
 			// fetch the binlogs, if the binlogs is empty.
 			if !j.pipelineCtx.hasBinlogs() {
 				if err := j.getNextBinlogs(); err != nil {
+					j.resetPipeline()
 					return err
 				}
 				hasMoreBinlogs = len(j.pipelineCtx.Binlogs) > 0
@@ -320,14 +324,44 @@ func (j *Job) pipelineSync() error {
 				// All the txns are committed, and the pipeline is finished.
 				log.Tracef("pipeline sync step done, skip binlog: %t, pipeline close: %t, has running txn: %t, has non upsert binlog: %t",
 					j.Extra.SkipBinlog, j.pipelineCtx.Close, hasRunningTxn, j.pipelineCtx.hasNonUpsertBinlog())
-				j.progress.NextSubCheckpoint(Done, nil)
+				if j.advanceSkippedCommitSeq() {
+					j.progress.DoneSubCheckpoint(Done, nil)
+					j.clearCommittedSkipBySilence()
+					if err := j.lockBinlog(j.progress.PrevCommitSeq); err != nil {
+						j.clearPipeline()
+						return err
+					}
+					j.updateJobStatus()
+				} else {
+					j.progress.NextSubCheckpoint(Done, nil)
+					j.clearCommittedSkipBySilence()
+				}
 			} else if !j.pipelineCtx.Close && hasMoreBinlogs && data.hasAvailableSlot() {
+				// Persist progress at batch boundaries when all recent UPSERTs were skipped and no txn is running.
+				if !hasRunningTxn && !j.pipelineCtx.hasBinlogs() && j.advanceSkippedCommitSeq() {
+					j.progress.DoneSubCheckpoint(CommitPipeline, data)
+					j.clearCommittedSkipBySilence()
+					if err := j.lockBinlog(j.progress.PrevCommitSeq); err != nil {
+						j.clearPipeline()
+						return err
+					}
+					j.updateJobStatus()
+				}
 				// There is a chance that to launch more upsert binlogs
 				j.progress.NextSubVolatile(LaunchTransaction, data)
 			} else if !hasMoreBinlogs && !hasRunningTxn {
 				// No more binlogs, no running txns, yield the pipeline.
-				// update the progress, event if the binlog is skipped by the launchTxn.
+				// update the progress, even if the binlog is skipped by the launchTxn.
+				advanced := j.advanceSkippedCommitSeq()
 				j.progress.DoneSubCheckpoint(CommitPipeline, data)
+				j.clearCommittedSkipBySilence()
+				if advanced {
+					if err := j.lockBinlog(j.progress.PrevCommitSeq); err != nil {
+						j.clearPipeline()
+						return err
+					}
+					j.updateJobStatus()
+				}
 				// An idle pipeline can stay in CommitPipeline indefinitely without reaching Done.
 				j.retryCreateCleanup()
 				return nil
@@ -339,6 +373,7 @@ func (j *Job) pipelineSync() error {
 			log.Tracef("pipeline sync: commit pipeline transaction")
 			data := j.progress.InMemoryData.(*PipelineInMemoryData)
 			if data.CommitableTxn == nil {
+				j.clearPipeline()
 				return xerror.Errorf(xerror.Normal, "commitable txn is nil but state is commit pipeline transaction")
 			}
 
@@ -361,6 +396,7 @@ func (j *Job) pipelineSync() error {
 
 			// release the binlogs before PrevCommitSeq.
 			if err := j.lockBinlog(j.progress.PrevCommitSeq); err != nil {
+				j.clearPipeline()
 				return err
 			}
 
@@ -396,6 +432,7 @@ func (j *Job) pipelineSync() error {
 			j.progress.NextSubCheckpoint(Done, nil)
 
 		default:
+			j.clearPipeline()
 			return xerror.Errorf(xerror.Normal, "unknown pipeline sync state: %v", j.progress.SubSyncState)
 		}
 	}
@@ -458,8 +495,41 @@ func (j *Job) resetPipeline() {
 		panic("should not be here")
 	}
 
-	j.pipelineCtx.Cancel()
-	j.pipelineCtx = nil
+	j.clearPipeline()
+}
+
+func (j *Job) clearPipeline() {
+	if j.pipelineCtx != nil {
+		if j.pipelineCtx.Cancel != nil {
+			j.pipelineCtx.Cancel()
+		}
+		j.pipelineCtx = nil
+	}
+	j.Extra.PartialSnapshotParams = nil
+}
+
+func (j *Job) recordSkippedCommitSeq(commitSeq int64) {
+	if j.pipelineCtx != nil && commitSeq > j.pipelineCtx.SkippedCommitSeq {
+		j.pipelineCtx.SkippedCommitSeq = commitSeq
+	}
+}
+
+func (j *Job) advanceSkippedCommitSeq() bool {
+	if j.pipelineCtx == nil || j.pipelineCtx.SkippedCommitSeq <= j.progress.CommitSeq {
+		return false
+	}
+	skippedSeq := j.pipelineCtx.SkippedCommitSeq
+	j.progress.CommitSeq = skippedSeq
+	j.afterHandleBinlog(skippedSeq)
+	return true
+}
+
+func (j *Job) clearCommittedSkipBySilence() {
+	if j.Extra.SkipBinlog && j.Extra.SkipBy == SkipBySilence && j.Extra.SkipCommitSeq <= j.progress.PrevCommitSeq {
+		j.Extra.SkipBinlog = false
+		log.Infof("reset skip binlog, skip by: %s, skip commit seq: %d, prev commit seq: %d",
+			j.Extra.SkipBy, j.Extra.SkipCommitSeq, j.progress.PrevCommitSeq)
+	}
 }
 
 func (j *Job) isNeedRollbackPipeline() bool {
@@ -526,8 +596,9 @@ func (j *Job) getNextBinlogs() error {
 	switch status.StatusCode {
 	case tstatus.TStatusCode_OK:
 	case tstatus.TStatusCode_BINLOG_TOO_OLD_COMMIT_SEQ:
-		// Handled as OK, as before; only report it.
 		j.reportBinlogTooOld("pipeline sync", commitSeq, getBinlogResp)
+		return xerror.Errorf(xerror.Meta, "binlog too old, commit seq: %d, msg: %s",
+			commitSeq, utils.FirstOr(status.GetErrorMsgs(), ""))
 	case tstatus.TStatusCode_BINLOG_TOO_NEW_COMMIT_SEQ:
 		// consume prev txn id for not to check and wait prev transaction finished
 		if j.progress.PrevTxnId != -1 {
@@ -555,12 +626,33 @@ func (j *Job) getNextBinlogs() error {
 		return xerror.Errorf(xerror.Normal, "no binlog, but status code is: %v", status.StatusCode)
 	}
 
-	lastBinlog := binlogs[len(binlogs)-1]
+	filtered := make([]*festruct.TBinlog, 0, len(binlogs))
+	maxSeq := commitSeq
+	for _, binlog := range binlogs {
+		if binlog == nil {
+			continue
+		}
+		seq := binlog.GetCommitSeq()
+		if seq <= commitSeq {
+			log.Warnf("skip stale binlog in pipeline sync, commit seq: %d, next commit seq: %d, prev commit seq: %d, job: %s",
+				seq, commitSeq, j.progress.PrevCommitSeq, j.Name)
+			continue
+		}
+		filtered = append(filtered, binlog)
+		if seq > maxSeq {
+			maxSeq = seq
+		}
+	}
+	if len(filtered) == 0 {
+		log.Warnf("all %d fetched binlogs are stale (<= %d), ignore stale batch, job: %s",
+			len(binlogs), commitSeq, j.Name)
+		return nil
+	}
 
-	j.pipelineCtx.Binlogs = binlogs
-	j.pipelineCtx.NextCommitSeq = lastBinlog.GetCommitSeq()
+	j.pipelineCtx.Binlogs = filtered
+	j.pipelineCtx.NextCommitSeq = maxSeq
 
-	log.Tracef("get %d binlogs, next commit seq: %d", len(binlogs), j.pipelineCtx.NextCommitSeq)
+	log.Tracef("get %d binlogs, next commit seq: %d", len(filtered), j.pipelineCtx.NextCommitSeq)
 	return nil
 }
 
@@ -569,20 +661,27 @@ func (j *Job) launchTxn(binlog *festruct.TBinlog) error {
 		return xerror.Errorf(xerror.Normal, "launch txn but binlog type: %v is not a UPSERT", binlog.GetType())
 	}
 
+	commitSeq := binlog.GetCommitSeq()
+	binlogType := binlog.GetType()
+	log.Debugf("binlog type: %s, commit seq: %d, binlog data: %s", binlogType, commitSeq, binlog.GetData())
+
+	if j.Extra.SkipBinlog && j.Extra.SkipBy == SkipBySilence && j.Extra.SkipCommitSeq == commitSeq {
+		log.Warnf("silently skip upsert binlog %d by user, binlog data: %s", commitSeq, binlog.GetData())
+		j.recordSkippedCommitSeq(commitSeq)
+		return nil
+	}
+
 	if utils.HasJobFailpoint(j.Name, "handle_binlog_failed") {
 		log.Warnf("fail to handle binlog by failpoint, binlog type: %s, binlog data: %s", festruct.TBinlogType_UPSERT, binlog.GetData())
 		return xerror.Errorf(xerror.Normal, "fail to handle binlog by failpoint")
 	}
-
-	commitSeq := binlog.GetCommitSeq()
-	binlogType := binlog.GetType()
-	log.Debugf("binlog type: %s, commit seq: %d, binlog data: %s", binlogType, commitSeq, binlog.GetData())
 
 	ctx, err := j.buildTxnContextWithRetry(binlog)
 	if err != nil {
 		return err
 	} else if ctx == nil {
 		// Skip the binlog since txn context is nil
+		j.recordSkippedCommitSeq(commitSeq)
 		return nil
 	} else if err = j.beginTxn(ctx); err != nil {
 		return err
@@ -714,12 +813,14 @@ func (j *Job) beginTxn(ctx *TxnContext) error {
 
 	if beginTxnResp.GetStatus().GetStatusCode() != tstatus.TStatusCode_OK {
 		if isTableNotFound(beginTxnResp.GetStatus()) && j.SyncType == DBSync {
-			// It might caused by the staled TableMapping entries.
-			// In order to rebuild the dest table ids, this progress should be rollback.
-			j.progress.Rollback()
+			// It might be caused by staled TableMapping entries.
+			// Remove them and persist without calling j.progress.Rollback(), so
+			// SubSyncState stays non-Done and RollbackPipeline still rolls back
+			// all prior inflight txns before retrying with rebuilt dest table ids.
 			for _, tableRecord := range ctx.TableRecords {
 				delete(j.progress.TableMapping, tableRecord.Id)
 			}
+			j.progress.Persist()
 		}
 		return xerror.Errorf(xerror.Normal, "begin txn failed, status: %v", beginTxnResp.GetStatus())
 	}

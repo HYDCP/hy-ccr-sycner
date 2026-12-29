@@ -2341,11 +2341,11 @@ func (j *Job) handleUpsert(binlog *festruct.TBinlog) error {
 		if beginTxnResp.GetStatus().GetStatusCode() != tstatus.TStatusCode_OK {
 			if isTableNotFound(beginTxnResp.GetStatus()) && j.SyncType == DBSync {
 				// It might caused by the staled TableMapping entries.
-				// In order to rebuild the dest table ids, this progress should be rollback.
-				j.progress.Rollback()
+				// Remove them before Rollback() so the deletion is persisted together.
 				for _, tableRecord := range inMemoryData.TableRecords {
 					delete(j.progress.TableMapping, tableRecord.Id)
 				}
+				j.progress.Rollback()
 			}
 			return xerror.Errorf(xerror.Normal, "begin txn failed, status: %v", beginTxnResp.GetStatus())
 		}
@@ -4193,6 +4193,14 @@ func (j *Job) handleBinlogs(binlogs []*festruct.TBinlog) (error, bool) {
 	log.Tracef("handle binlogs, binlogs size: %d", len(binlogs))
 
 	for _, binlog := range binlogs {
+		if binlog == nil {
+			continue
+		}
+		if binlog.GetCommitSeq() <= j.progress.PrevCommitSeq {
+			log.Warnf("skip stale binlog, commit seq: %d, prev commit seq: %d, job: %s",
+				binlog.GetCommitSeq(), j.progress.PrevCommitSeq, j.Name)
+			continue
+		}
 		// Step 1: dispatch handle binlog
 		if err, ok := j.handleBinlog(binlog); err != nil {
 			return err, false
@@ -4873,8 +4881,9 @@ func (j *Job) incrementalSyncInternal() error {
 		switch status.StatusCode {
 		case tstatus.TStatusCode_OK:
 		case tstatus.TStatusCode_BINLOG_TOO_OLD_COMMIT_SEQ:
-			// Handled as OK, as before; only report it.
 			j.reportBinlogTooOld("incremental sync", commitSeq, getBinlogResp)
+			return xerror.Errorf(xerror.Meta, "binlog too old, commit seq: %d, msg: %s",
+				commitSeq, utils.FirstOr(status.GetErrorMsgs(), ""))
 		case tstatus.TStatusCode_BINLOG_TOO_NEW_COMMIT_SEQ:
 			// consume prev txn id for not to check and wait prev transaction finished
 			if j.progress.PrevTxnId != -1 {
@@ -4903,8 +4912,26 @@ func (j *Job) incrementalSyncInternal() error {
 			return xerror.Errorf(xerror.Normal, "no binlog, but status code is: %v", status.StatusCode)
 		}
 
+		filtered := make([]*festruct.TBinlog, 0, len(binlogs))
+		for _, binlog := range binlogs {
+			if binlog == nil {
+				continue
+			}
+			if binlog.GetCommitSeq() <= j.progress.PrevCommitSeq {
+				log.Warnf("skip stale binlog in incremental sync, commit seq: %d, prev commit seq: %d, job: %s",
+					binlog.GetCommitSeq(), j.progress.PrevCommitSeq, j.Name)
+				continue
+			}
+			filtered = append(filtered, binlog)
+		}
+		if len(filtered) == 0 {
+			log.Warnf("all %d fetched binlogs are stale (<= %d), ignore stale batch, job: %s",
+				len(binlogs), j.progress.PrevCommitSeq, j.Name)
+			return nil
+		}
+
 		// Step 2.3: dispatch handle binlogs
-		if err, backToRunLoop := j.handleBinlogs(binlogs); err != nil {
+		if err, backToRunLoop := j.handleBinlogs(filtered); err != nil {
 			return err
 		} else if backToRunLoop {
 			return nil
@@ -5117,6 +5144,8 @@ func (j *Job) NewSnapshot(commitSeq int64, fullSyncInfo string) error {
 	log.Infof("new snapshot, commitSeq: %d, prevCommitSeq: %d, prevSyncState: %s, prevSubSyncState: %s",
 		commitSeq, j.progress.PrevCommitSeq, j.progress.SyncState, j.progress.SubSyncState)
 
+	j.clearPipeline()
+
 	if fullSyncInfo != "" {
 		j.progress.SetFullSyncInfo(fullSyncInfo)
 	}
@@ -5223,7 +5252,7 @@ func (j *Job) newPartialSnapshotWithMeta(tableId int64, table string, partitions
 			commitSeq, tableId, table, partitions, isView)
 	}
 
-	j.Extra.PartialSnapshotParams = nil
+	j.clearPipeline()
 	switch j.SyncType {
 	case TableSync:
 		j.progress.NextWithPersist(commitSeq, TablePartialSync, BeginCreateSnapshot, "")
@@ -5736,8 +5765,9 @@ func (j *Job) GetSpecifiedBinlog(commitSeq int64) (*festruct.TBinlog, error) {
 	switch status.StatusCode {
 	case tstatus.TStatusCode_OK:
 	case tstatus.TStatusCode_BINLOG_TOO_OLD_COMMIT_SEQ:
-		// Handled as OK, as before; only report it.
 		j.reportBinlogTooOld("get specified binlog", prevCommitSeq, getBinlogResp)
+		return nil, xerror.Errorf(xerror.Meta, "binlog too old, commit seq: %d, msg: %s",
+			commitSeq, utils.FirstOr(status.GetErrorMsgs(), ""))
 	case tstatus.TStatusCode_BINLOG_TOO_NEW_COMMIT_SEQ:
 		return nil, xerror.Errorf(xerror.Normal, "binlog is too new, commit seq: %d", commitSeq)
 	case tstatus.TStatusCode_BINLOG_DISABLE:
@@ -5773,7 +5803,7 @@ func (j *Job) GetSpecifiedBinlog(commitSeq int64) (*festruct.TBinlog, error) {
 }
 
 func (j *Job) lockBinlog(lockCommitSeq int64) error {
-	if lockCommitSeq != LockLastBinlogCommitSeq && j.progress.LockedCommitSeq+256 > lockCommitSeq {
+	if lockCommitSeq != LockLastBinlogCommitSeq && j.progress.binlogLocked && j.progress.LockedCommitSeq+256 > lockCommitSeq {
 		// Avoid frequent lock binlog
 		return nil
 	}
@@ -5801,6 +5831,7 @@ func (j *Job) lockBinlog(lockCommitSeq int64) error {
 		// Keep compatibility with old version
 		log.Debugf("lock binlog failed, because of unknown method, src: %v", src)
 		j.progress.LockedCommitSeq = lockCommitSeq
+		j.progress.binlogLocked = true
 		return nil
 	} else if err != nil {
 		log.Errorf("lock binlog failed, src: %v, err: %+v", src, err)
@@ -5819,6 +5850,7 @@ func (j *Job) lockBinlog(lockCommitSeq int64) error {
 	log.Debugf("lock binlog success, commit seq: %d, locked commit seq: %d", lockCommitSeq, lockedCommitSeq)
 
 	j.progress.LockedCommitSeq = lockedCommitSeq
+	j.progress.binlogLocked = true
 	return nil
 }
 
