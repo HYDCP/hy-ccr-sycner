@@ -18,6 +18,7 @@ package ccr
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -544,6 +545,12 @@ func (j *IngestBinlogJob) preparePartition(srcTableId, destTableId int64,
 	// 还是要求一下和下游对齐的index length，这个是不可以recover的
 	// 思考那些是recover用的，主要就是tablet那块的
 
+	if partitionRecord.IsTemp {
+		log.Debugf("skip prepare partition for temp partition, id: %d range: %s, version: %d",
+			partitionRecord.Id, partitionRecord.Range, partitionRecord.Version)
+		return
+	}
+
 	if len(indexIds) == 0 {
 		j.setError(xerror.Errorf(xerror.Meta, "index ids is empty"))
 		return
@@ -711,13 +718,33 @@ func (j *IngestBinlogJob) prepareTable(tableRecord *record.TableRecord) {
 			continue
 		}
 		rangeKey := partitionRecord.Range
-		if _, ok := srcPartitionMap[rangeKey]; !ok {
-			log.Debugf("the expected partition range: '%s', the source partition map: %v", rangeKey, srcPartitionMap)
-			err = xerror.Errorf(xerror.Meta, "partition range: %s not in src cluster", rangeKey)
-			j.setError(err)
-			return
+		if srcPartition, ok := srcPartitionMap[rangeKey]; !ok || srcPartition.IsTemp {
+			if !j.hasSrcPartitionById(srcTableId, partitionRecord) {
+				if _, lookupErr := j.srcMeta.GetPartitionIdByRange(srcTableId, rangeKey); lookupErr != nil && errors.Is(lookupErr, errAmbiguousPartitionRange) {
+					j.setError(lookupErr)
+					return
+				}
+				if ok && srcPartition.IsTemp {
+					err = xerror.Errorf(xerror.Normal, "partition range: %s matched temp partition %d in src cluster", rangeKey, srcPartition.Id)
+					j.setError(err)
+					return
+				}
+				log.Debugf("the expected partition range: '%s', the source partition map: %v", rangeKey, srcPartitionMap)
+				err = xerror.Errorf(xerror.Meta, "partition range: %s not in src cluster", rangeKey)
+				j.setError(err)
+				return
+			}
 		}
-		if _, ok := destPartitionMap[rangeKey]; !ok {
+		if destPartition, ok := destPartitionMap[rangeKey]; !ok || destPartition.IsTemp {
+			if _, lookupErr := j.destMeta.GetPartitionIdByRange(destTableId, rangeKey); lookupErr != nil && errors.Is(lookupErr, errAmbiguousPartitionRange) {
+				j.setError(lookupErr)
+				return
+			}
+			if ok && destPartition.IsTemp {
+				err = xerror.Errorf(xerror.Normal, "partition range: %s matched temp partition %d in dest cluster", rangeKey, destPartition.Id)
+				j.setError(err)
+				return
+			}
 			log.Debugf("the expected partition range: '%s', the dest partition map: %v", rangeKey, destPartitionMap)
 			err = xerror.Errorf(xerror.Meta, "partition range: %s not in dest cluster", rangeKey)
 			j.setError(err)
@@ -742,6 +769,22 @@ func (j *IngestBinlogJob) prepareTable(tableRecord *record.TableRecord) {
 			return
 		}
 	}
+}
+
+func (j *IngestBinlogJob) hasSrcPartitionById(srcTableId int64, partitionRecord record.PartitionRecord) bool {
+	tm, ok := j.srcMeta.(*ThriftMeta)
+	if !ok {
+		return false
+	}
+	tableMeta, err := tm.GetTable(srcTableId)
+	if err != nil {
+		return false
+	}
+	if _, ambiguous := tableMeta.AmbiguousPartitionRanges[partitionRecord.Range]; !ambiguous {
+		return false
+	}
+	partitionMeta, ok := tableMeta.PartitionIdMap[partitionRecord.Id]
+	return ok && !partitionMeta.IsTemp && partitionMeta.Range == partitionRecord.Range
 }
 
 func (j *IngestBinlogJob) prepareBackendMap() {
