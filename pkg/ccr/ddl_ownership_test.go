@@ -1088,3 +1088,330 @@ func TestOwnershipConflictRetryStats(t *testing.T) {
 		}
 	}
 }
+
+type overrideTableTypeMeta struct {
+	Metaer
+	tableID   int64
+	tableType string
+}
+
+func (m overrideTableTypeMeta) GetTables() (map[int64]*TableMeta, error) {
+	tables, err := m.Metaer.GetTables()
+	if err != nil {
+		return nil, err
+	}
+	if tbl := tables[m.tableID]; tbl != nil {
+		cp := *tbl
+		cp.Type = m.tableType
+		tables[m.tableID] = &cp
+	}
+	return tables, nil
+}
+
+type lowercaseRenameSpec struct {
+	*lostReplySpec
+}
+
+func (s *lowercaseRenameSpec) RenameTableWithName(from, to string) error {
+	return s.lostReplySpec.RenameTableWithName(from, strings.ToLower(to))
+}
+
+func TestPublishedCreateCleanupAfterFullSyncTakeover(t *testing.T) {
+	withFlag(t, &featureCleanTableAndPartitions, false)
+	withFlag(t, resyncNotContinuousPartitions, false)
+	for _, pipeline := range []bool{false, true} {
+		for _, scenario := range []string{
+			"renamed_and_recreated",
+			"active_reused",
+			"independent_same_name",
+			"target_renamed_unverified",
+			"unexpected_type",
+			"retry_drop",
+			"lost_drop_reply_and_reused_name",
+			"case_insensitive",
+		} {
+			t.Run(fmt.Sprintf("pipeline=%t/%s", pipeline, scenario), func(t *testing.T) {
+				withFlag(t, &featurePipelineCommit, pipeline)
+				f, j, fe := ownershipFixture(t)
+				destSpec := j.IDest.(*fakeE2ESpecer)
+				createName := "x"
+				liveName := "x"
+				if scenario == "case_insensitive" {
+					fe.dest.caseInsensitive = true
+					createName = "X"
+					liveName = "x"
+				}
+				spec := &lostReplySpec{fakeE2ESpecer: destSpec, lose: "rename"}
+				if scenario == "case_insensitive" {
+					j.IDest = &lowercaseRenameSpec{lostReplySpec: spec}
+				} else {
+					j.IDest = spec
+				}
+				f.srcMeta.tableNames[1003] = createName
+				serveOwnershipBinlogs(fe, makeCreateTableBinlog(t, 102, 1003, createName))
+				if err := j.sync(); err == nil || !strings.Contains(err.Error(), "unexpected EOF") {
+					t.Fatalf("expected lost RENAME reply, got %v", err)
+				}
+				saved, _ := f.stored()
+				if saved.PendingCreate == nil || len(spec.created) != 1 {
+					t.Fatalf("missing published CREATE checkpoint: %+v", saved.PendingCreate)
+				}
+				p := *saved.PendingCreate
+				publishedID := spec.created[0]
+				if p.DestID != publishedID || p.Name != createName || fe.dest.exactExistsByName(p.Alias) || fe.dest.nameById(publishedID) != liveName {
+					t.Fatalf("unexpected published state: pending=%+v tables=%v", p, fe.dest.snapshotTables())
+				}
+
+				// Restart after the lost RENAME reply and switch to a full sync that supersedes commit 102.
+				j = f.restart(j)
+				destSpec = j.IDest.(*fakeE2ESpecer)
+				var independentID int64
+				var restoredID int64
+				snapshotTable := "w"
+				if scenario == "active_reused" {
+					snapshotTable = "x"
+					restoredID = publishedID
+				}
+				f.srcMeta.tableNames[1003] = snapshotTable
+				j.ISrc.(*fakeE2ESpecer).onGetAllTables = func() ([]string, error) { return []string{snapshotTable}, nil }
+				fe.onGetSnapshot = func(string) (*festruct.TGetSnapshotResult_, error) {
+					return makeSnapshotResp(t, 103, snapshotTable, 1003, map[string]int64{"p": 4001}), nil
+				}
+				fe.onRestore = func(req *rpc.RestoreSnapshotRequest) (*festruct.TRestoreSnapshotResult_, error) {
+					if req.CleanTables {
+						t.Fatal("unexpected CleanTables=true")
+					}
+					if scenario != "active_reused" {
+						restoredID = fe.dest.createTable(snapshotTable)
+					}
+					resp := festruct.NewTRestoreSnapshotResult_()
+					resp.Status = &tstatus.TStatus{StatusCode: tstatus.TStatusCode_OK}
+					return resp, nil
+				}
+
+				switch scenario {
+				case "independent_same_name":
+					fe.dest.dropByName(liveName)
+					independentID = fe.dest.createTable(liveName)
+				case "target_renamed_unverified":
+					if err := fe.dest.rename(liveName, "moved"); err != nil {
+						t.Fatal(err)
+					}
+					independentID = fe.dest.createTable(liveName)
+				case "unexpected_type":
+					j.destMeta = overrideTableTypeMeta{Metaer: j.destMeta, tableID: publishedID, tableType: record.TableTypeView}
+				case "retry_drop", "lost_drop_reply_and_reused_name":
+					destSpec.onDropTable = func(name string) error {
+						s, _ := f.stored()
+						if name != liveName || len(s.PendingCreateCleanup) != 1 || s.PendingCreateCleanup[0] != p || s.PendingCreate != nil || !s.IsDone() || s.TableMapping[1003] != restoredID {
+							t.Fatalf("DROP before durable handoff: name=%s progress=%+v", name, s)
+						}
+						if scenario == "lost_drop_reply_and_reused_name" {
+							fe.dest.dropByName(name)
+						}
+						return io.ErrUnexpectedEOF
+					}
+				}
+
+				j.Extra.SkipBinlog = true
+				j.Extra.SkipBy = SkipByFullSync
+				for step := 0; step < 16 && (fe.restoreCalls == 0 || j.progress.SyncState == DBFullSync); step++ {
+					if err := j.sync(); err != nil {
+						t.Fatal(err)
+					}
+				}
+				saved, _ = f.stored()
+				if fe.restoreCalls != 1 || !saved.IsDone() || saved.PendingCreate != nil || saved.PrevCommitSeq != 103 || saved.TableMapping[1003] != restoredID {
+					t.Fatalf("unexpected full sync result: %+v tables=%v", saved, fe.dest.snapshotTables())
+				}
+
+				switch scenario {
+				case "renamed_and_recreated", "case_insensitive":
+					if len(saved.PendingCreateCleanup) != 0 || fe.dest.nameById(publishedID) != "" || fe.dest.nameById(restoredID) != snapshotTable {
+						t.Fatalf("published table not cleaned: cleanup=%+v tables=%v", saved.PendingCreateCleanup, fe.dest.snapshotTables())
+					}
+					// Restart and recreate table x on source; must succeed cleanly without conflict.
+					j = f.restart(j)
+					recreateSpec := &lostReplySpec{fakeE2ESpecer: j.IDest.(*fakeE2ESpecer)}
+					j.IDest = recreateSpec
+					serveOwnershipBinlogs(fe, makeCreateTableBinlog(t, 104, 1004, createName))
+					if err := j.sync(); err != nil {
+						t.Fatalf("recreate %s after cleanup failed: %v", createName, err)
+					}
+					saved, _ = f.stored()
+					newID := saved.TableMapping[1004]
+					if saved.PrevCommitSeq != 104 || len(saved.PendingCreateCleanup) != 0 || newID <= 0 || newID == publishedID ||
+						fe.dest.nameById(newID) != createName || fe.dest.nameById(restoredID) != snapshotTable {
+						t.Fatalf("unexpected recreate state: progress=%+v tables=%v", saved, fe.dest.snapshotTables())
+					}
+
+				case "active_reused":
+					if len(saved.PendingCreateCleanup) != 0 || fe.dest.nameById(publishedID) != liveName || saved.TableMapping[1003] != publishedID {
+						t.Fatalf("active reused table altered or cleanup leaked: cleanup=%+v mapping=%v tables=%v",
+							saved.PendingCreateCleanup, saved.TableMapping, fe.dest.snapshotTables())
+					}
+
+				case "independent_same_name":
+					if len(saved.PendingCreateCleanup) != 0 || fe.dest.nameById(independentID) != liveName || fe.dest.nameById(restoredID) != snapshotTable {
+						t.Fatalf("independent table touched: cleanup=%+v tables=%v", saved.PendingCreateCleanup, fe.dest.snapshotTables())
+					}
+
+				case "target_renamed_unverified":
+					if len(saved.PendingCreateCleanup) != 1 || saved.PendingCreateCleanup[0] != p ||
+						fe.dest.nameById(publishedID) != "moved" || fe.dest.nameById(independentID) != liveName {
+						t.Fatalf("unverified target not retained: cleanup=%+v tables=%v", saved.PendingCreateCleanup, fe.dest.snapshotTables())
+					}
+					// Once operator removes the moved table, retry clears the record without touching independent x.
+					fe.dest.dropByName("moved")
+					j = f.restart(j)
+					serveOwnershipBinlogs(fe)
+					if err := j.sync(); err != nil {
+						t.Fatal(err)
+					}
+					saved, _ = f.stored()
+					if len(saved.PendingCreateCleanup) != 0 || fe.dest.nameById(independentID) != liveName {
+						t.Fatalf("cleanup not cleared after operator drop: cleanup=%+v tables=%v", saved.PendingCreateCleanup, fe.dest.snapshotTables())
+					}
+
+				case "unexpected_type":
+					if len(saved.PendingCreateCleanup) != 1 || saved.PendingCreateCleanup[0] != p || fe.dest.nameById(publishedID) != liveName {
+						t.Fatalf("unexpected-type object should be retained: cleanup=%+v tables=%v", saved.PendingCreateCleanup, fe.dest.snapshotTables())
+					}
+
+				case "retry_drop":
+					if len(saved.PendingCreateCleanup) != 1 || saved.PendingCreateCleanup[0] != p || fe.dest.nameById(publishedID) != liveName {
+						t.Fatalf("expected retained cleanup after DROP error: cleanup=%+v tables=%v", saved.PendingCreateCleanup, fe.dest.snapshotTables())
+					}
+					destSpec.onDropTable = nil
+					j = f.restart(j)
+					recreateSpec := &lostReplySpec{fakeE2ESpecer: j.IDest.(*fakeE2ESpecer)}
+					j.IDest = recreateSpec
+					serveOwnershipBinlogs(fe, makeCreateTableBinlog(t, 104, 1004, "x"))
+					if err := j.sync(); err != nil {
+						t.Fatalf("retry cleanup + recreate failed: %v", err)
+					}
+					saved, _ = f.stored()
+					newID := saved.TableMapping[1004]
+					if saved.PrevCommitSeq != 104 || len(saved.PendingCreateCleanup) != 0 || fe.dest.nameById(publishedID) != "" ||
+						newID <= 0 || newID == publishedID || fe.dest.nameById(newID) != "x" {
+						t.Fatalf("unexpected retry state: progress=%+v tables=%v", saved, fe.dest.snapshotTables())
+					}
+
+				case "lost_drop_reply_and_reused_name":
+					if len(saved.PendingCreateCleanup) != 1 || saved.PendingCreateCleanup[0] != p || fe.dest.nameById(publishedID) != "" {
+						t.Fatalf("expected retained cleanup after lost DROP reply: cleanup=%+v tables=%v", saved.PendingCreateCleanup, fe.dest.snapshotTables())
+					}
+					independentID = fe.dest.createTable(liveName)
+					destSpec.onDropTable = nil
+					j = f.restart(j)
+					serveOwnershipBinlogs(fe)
+					if err := j.sync(); err != nil {
+						t.Fatal(err)
+					}
+					saved, _ = f.stored()
+					if len(saved.PendingCreateCleanup) != 0 || fe.dest.nameById(independentID) != liveName {
+						t.Fatalf("independent table dropped on lost-reply retry: cleanup=%+v tables=%v", saved.PendingCreateCleanup, fe.dest.snapshotTables())
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestPublishedCreateCleanupAfterPartialSyncTakeover(t *testing.T) {
+	withFlag(t, resyncNotContinuousPartitions, false)
+	for _, pipeline := range []bool{false, true} {
+		for _, scenario := range []string{"renamed_and_recreated", "active_reused"} {
+			t.Run(fmt.Sprintf("pipeline=%t/%s", pipeline, scenario), func(t *testing.T) {
+				withFlag(t, &featurePipelineCommit, pipeline)
+				f, j, fe := ownershipFixture(t)
+				spec := &lostReplySpec{fakeE2ESpecer: j.IDest.(*fakeE2ESpecer), lose: "rename"}
+				j.IDest = spec
+				f.srcMeta.tableNames[1003] = "x"
+				bCreate := makeCreateTableBinlog(t, 102, 1003, "x")
+				bRename := makeRenameTableBinlog(t, 103, 1003, "x", "w")
+				bRecreate := makeCreateTableBinlog(t, 104, 1004, "x")
+				serveOwnershipBinlogs(fe, bCreate, bRename, bRecreate)
+				if err := j.sync(); err == nil || !strings.Contains(err.Error(), "unexpected EOF") {
+					t.Fatalf("expected lost RENAME reply, got %v", err)
+				}
+				j = f.restart(j)
+				if j.progress.PendingCreate == nil || len(spec.created) != 1 {
+					t.Fatalf("missing published CREATE checkpoint: %+v", j.progress.PendingCreate)
+				}
+				publishedID := spec.created[0]
+				if j.progress.PendingCreate.DestID != publishedID || fe.dest.nameById(publishedID) != "x" {
+					t.Fatalf("unexpected published state: %+v tables=%v", j.progress.PendingCreate, fe.dest.snapshotTables())
+				}
+
+				if scenario == "renamed_and_recreated" {
+					// Source renamed x -> w; whole-table partial sync restores w at seq 103.
+					f.srcMeta.tableNames[1003] = "w"
+					j.srcMeta = skipSourceMeta{j.srcMeta}
+					if err := j.SkipBinlog(SkipBinlogParams{SkipBy: SkipByPartialSync, SkipTable: "w", SkipTableId: 1003}); err != nil {
+						t.Fatal(err)
+					}
+					j.consumeInterruptSignals()
+					for i := 0; i < 2 && j.isIncrementalSync(); i++ {
+						if err := j.sync(); err != nil {
+							t.Fatal(err)
+						}
+					}
+					j = restartBeforePartialSwap(t, f, j, fe, "w", 103)
+					if err := j.sync(); err != nil {
+						t.Fatal(err)
+					}
+					saved, _ := f.stored()
+					restoredW := saved.TableMapping[1003]
+					if saved.PendingCreate != nil || len(saved.PendingCreateCleanup) != 0 ||
+						restoredW <= 0 || restoredW == publishedID ||
+						fe.dest.nameById(restoredW) != "w" || fe.dest.nameById(publishedID) != "" {
+						t.Fatalf("partial sync takeover did not clean published x: progress=%+v tables=%v", saved, fe.dest.snapshotTables())
+					}
+					// Restart and advance past covered 102/103 to recreate x (src 1004, seq 104).
+					j = f.restart(j)
+					j.IDest = &lostReplySpec{fakeE2ESpecer: j.IDest.(*fakeE2ESpecer)}
+					for step := 0; step < 8 && j.progress.PrevCommitSeq < 104; step++ {
+						if err := j.sync(); err != nil {
+							t.Fatalf("step %d: %v", step, err)
+						}
+					}
+					saved, _ = f.stored()
+					newX := saved.TableMapping[1004]
+					if saved.PrevCommitSeq != 104 || len(saved.PendingCreateCleanup) != 0 ||
+						saved.TableMapping[1003] != restoredW || newX <= 0 || newX == publishedID ||
+						fe.dest.nameById(restoredW) != "w" || fe.dest.nameById(newX) != "x" {
+						t.Fatalf("after recreate: progress=%+v tables=%v", saved, fe.dest.snapshotTables())
+					}
+					return
+				}
+
+				// active_reused: whole-table partial sync without replace alias reuses published 20/x.
+				fe.onGetSnapshot = func(string) (*festruct.TGetSnapshotResult_, error) {
+					return makeSnapshotResp(t, 102, "x", 1003, map[string]int64{"p": 4003}), nil
+				}
+				fe.onRestore = func(req *rpc.RestoreSnapshotRequest) (*festruct.TRestoreSnapshotResult_, error) {
+					if len(req.TableRefs) != 0 {
+						t.Fatalf("expected non-aliased partial restore, got %v", req.TableRefs)
+					}
+					resp := festruct.NewTRestoreSnapshotResult_()
+					resp.Status = &tstatus.TStatus{StatusCode: tstatus.TStatusCode_OK}
+					return resp, nil
+				}
+				if err := j.NewPartialSnapshot(1003, "x", nil, false, false); err != nil {
+					t.Fatal(err)
+				}
+				for step := 0; step < 12 && j.progress.SyncState == DBPartialSync; step++ {
+					if err := j.sync(); err != nil {
+						t.Fatal(err)
+					}
+				}
+				saved, _ := f.stored()
+				if saved.PendingCreate != nil || len(saved.PendingCreateCleanup) != 0 ||
+					saved.TableMapping[1003] != publishedID || fe.dest.nameById(publishedID) != "x" {
+					t.Fatalf("active reused published table damaged: progress=%+v tables=%v", saved, fe.dest.snapshotTables())
+				}
+			})
+		}
+	}
+}
