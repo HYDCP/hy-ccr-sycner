@@ -2184,12 +2184,22 @@ func (j *Job) handleUpsertWithRetry(binlog *festruct.TBinlog) error {
 		return err
 	}
 
-	log.Warnf("a meta error occurred, retry to handle upsert binlog again, commitSeq: %d", binlog.GetCommitSeq())
+	commitSeq := binlog.GetCommitSeq()
+	log.Warnf("a meta error occurred, retry to handle upsert binlog again, commitSeq: %d", commitSeq)
 	if j.progress.SubSyncState == RollbackTransaction {
 		// rollback transaction firstly
 		if err = j.handleUpsert(nil); err != nil {
 			return err
 		}
+		if j.progress.IsDone() && j.progress.PrevCommitSeq >= commitSeq {
+			// RollbackTransaction discovered that the transaction was already committed.
+			return nil
+		}
+	}
+	if j.progress.CommitSeq != commitSeq {
+		// Rollback() resets CommitSeq back to PrevCommitSeq; re-register the current
+		// binlog commitSeq before retrying so checkpoints and Done() persist it.
+		j.progress.StartHandle(commitSeq)
 	}
 	return j.handleUpsert(binlog)
 }
@@ -2233,6 +2243,16 @@ func (j *Job) handleUpsert(binlog *festruct.TBinlog) error {
 
 	committed := func() {
 		inMemoryData := j.progress.InMemoryData.(*inMemoryData)
+		if inMemoryData.CommitSeq > 0 && j.progress.CommitSeq != inMemoryData.CommitSeq {
+			log.Warnf("txn %d committed with mismatched progress commitSeq: progress=%d, txn=%d",
+				inMemoryData.TxnId, j.progress.CommitSeq, inMemoryData.CommitSeq)
+			if inMemoryData.CommitSeq > j.progress.CommitSeq {
+				j.progress.CommitSeq = inMemoryData.CommitSeq
+				if j.progress.LastCommitSeq < inMemoryData.CommitSeq {
+					j.progress.LastCommitSeq = inMemoryData.CommitSeq
+				}
+			}
+		}
 		log.Debugf("txn %d committed, commitSeq: %d, cleanup", inMemoryData.TxnId, j.progress.CommitSeq)
 		commitSeq := j.progress.CommitSeq
 		destTableIds := inMemoryData.DestTableIds
