@@ -17,57 +17,127 @@
 package rpc
 
 import (
+	"context"
 	"flag"
 	"sync"
+	"sync/atomic"
+
+	"github.com/selectdb/ccr_syncer/pkg/xerror"
+	log "github.com/sirupsen/logrus"
 )
+
+const DefaultMaxIngestConcurrencyPerBackend int64 = 48
 
 var (
 	FlagMaxIngestConcurrencyPerBackend int64
+	nonPositiveLimitWarned             atomic.Bool
 )
 
 func init() {
-	flag.Int64Var(&FlagMaxIngestConcurrencyPerBackend, "max_ingest_concurrency_per_backend", 48,
-		"The max concurrency of the binlog ingesting per backend")
+	flag.Int64Var(&FlagMaxIngestConcurrencyPerBackend, "max_ingest_concurrency_per_backend", DefaultMaxIngestConcurrencyPerBackend,
+		"The max concurrency of binlog ingesting per backend per job (must be > 0)")
+}
+
+// ValidateMaxIngestConcurrencyPerBackend rejects non-positive concurrency limits.
+func ValidateMaxIngestConcurrencyPerBackend(limit int64) error {
+	if limit <= 0 {
+		return xerror.Errorf(xerror.Normal, "max_ingest_concurrency_per_backend must be positive (> 0), got %d", limit)
+	}
+	return nil
+}
+
+// EffectiveMaxIngestConcurrencyPerBackend returns the runtime concurrency limit
+// per backend per job. If FlagMaxIngestConcurrencyPerBackend is non-positive
+// (e.g. startup validation was bypassed in tests or library callers), it falls
+// back to 1 and logs a warning so ingesting never deadlocks at zero throughput.
+func EffectiveMaxIngestConcurrencyPerBackend() int64 {
+	limit := atomic.LoadInt64(&FlagMaxIngestConcurrencyPerBackend)
+	if limit <= 0 {
+		if nonPositiveLimitWarned.CompareAndSwap(false, true) {
+			log.Warnf("invalid max_ingest_concurrency_per_backend=%d, fallback to 1 to avoid deadlock", limit)
+		}
+		return 1
+	}
+	nonPositiveLimitWarned.Store(false)
+	return limit
 }
 
 type ConcurrencyWindow struct {
-	mu   *sync.Mutex
-	cond *sync.Cond
-
+	mu        sync.Mutex
 	id        int64
 	inflights int64
+	notify    chan struct{}
 }
 
-func newCongestionWindow(id int64) *ConcurrencyWindow {
-	mu := &sync.Mutex{}
+func newConcurrencyWindow(id int64) *ConcurrencyWindow {
 	return &ConcurrencyWindow{
-		mu:        mu,
-		cond:      sync.NewCond(mu),
 		id:        id,
 		inflights: 0,
 	}
 }
 
-func (cw *ConcurrencyWindow) Acquire() {
-	cw.mu.Lock()
-	defer cw.mu.Unlock()
-
-	for cw.inflights+1 > FlagMaxIngestConcurrencyPerBackend {
-		cw.cond.Wait()
+// AcquireContext acquires one concurrency slot or returns ctx.Err() if ctx is
+// canceled before a slot becomes available.
+func (cw *ConcurrencyWindow) AcquireContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	cw.inflights += 1
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		cw.mu.Lock()
+		limit := EffectiveMaxIngestConcurrencyPerBackend()
+		if cw.inflights < limit {
+			if err := ctx.Err(); err != nil {
+				cw.mu.Unlock()
+				return err
+			}
+			cw.inflights++
+			cw.mu.Unlock()
+			return nil
+		}
+		if cw.notify == nil {
+			cw.notify = make(chan struct{})
+		}
+		ch := cw.notify
+		cw.mu.Unlock()
+
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ch:
+		}
+	}
+}
+
+func (cw *ConcurrencyWindow) Acquire() {
+	_ = cw.AcquireContext(context.Background())
 }
 
 func (cw *ConcurrencyWindow) Release() {
 	cw.mu.Lock()
 	defer cw.mu.Unlock()
 
-	if cw.inflights == 0 {
+	if cw.inflights <= 0 {
 		return
 	}
 
-	cw.inflights -= 1
-	cw.cond.Signal()
+	cw.inflights--
+	if cw.notify != nil {
+		close(cw.notify)
+		cw.notify = nil
+	}
+}
+
+// Inflights returns the number of currently acquired slots in this window.
+func (cw *ConcurrencyWindow) Inflights() int64 {
+	cw.mu.Lock()
+	defer cw.mu.Unlock()
+
+	return cw.inflights
 }
 
 type ConcurrencyManager struct {
@@ -81,8 +151,8 @@ func NewConcurrencyManager() *ConcurrencyManager {
 func (cm *ConcurrencyManager) GetWindow(id int64) *ConcurrencyWindow {
 	value, ok := cm.windows.Load(id)
 	if !ok {
-		window := newCongestionWindow(id)
-		value, ok = cm.windows.LoadOrStore(id, window)
+		window := newConcurrencyWindow(id)
+		value, _ = cm.windows.LoadOrStore(id, window)
 	}
 	return value.(*ConcurrencyWindow)
 }

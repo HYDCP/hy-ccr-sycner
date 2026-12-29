@@ -25,7 +25,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/modern-go/gls"
 	"github.com/selectdb/ccr_syncer/pkg/ccr/base"
 	"github.com/selectdb/ccr_syncer/pkg/ccr/record"
 	"github.com/selectdb/ccr_syncer/pkg/rpc"
@@ -164,22 +163,74 @@ type tabletIngestBinlogHandler struct {
 
 	deltaRows int64
 
-	*commitInfosCollector
-	*subTxnInfosCollector
-
 	cancel atomic.Bool
-	wg     sync.WaitGroup
 }
 
-// handle Replica
-func (h *tabletIngestBinlogHandler) handleReplica(ctx context.Context, srcReplica, destReplica *ReplicaMeta) bool {
+type replicaIngestTask struct {
+	handler       *tabletIngestBinlogHandler
+	destReplicaId int64
+	destBackendId int64
+	destRpc       rpc.IBeRpc
+	req           *bestruct.TIngestBinlogRequest
+	commitInfo    *ttypes.TTabletCommitInfo
+}
+
+func (t *replicaIngestTask) execute(ctx context.Context) {
+	h := t.handler
+	j := h.ingestJob
+
+	if h.cancel.Load() {
+		log.Infof("txn %d job canceled, replica id: %d", j.txnId, t.destReplicaId)
+		return
+	}
+
+	var options []rpc.BeRpcOption
+	if h.deltaRows > 0 {
+		// estimate downloading time according to delta rows
+		estimatedBytes := h.deltaRows * 1024         // each row 1KB
+		estimatedDownloadSpeed := int64(1024 * 1024) // a slow download speed 1MB/s
+		estimatedElapsed := estimatedBytes / estimatedDownloadSpeed
+		estimatedDuration := time.Duration(estimatedElapsed) * time.Second
+		if estimatedDuration > time.Hour {
+			estimatedDuration = time.Hour
+		}
+		if estimatedDuration > rpc.RpcTimeout {
+			options = append(options, rpc.WithBeRpcTimeout(estimatedDuration))
+		}
+	}
+
+	resp, err := t.destRpc.IngestBinlog(ctx, t.req, options...)
+	if err != nil {
+		j.setError(err)
+		return
+	}
+
+	log.Tracef("txn %d tablet ingest binlog resp: %v", j.txnId, resp)
+	if resp == nil || !resp.IsSetStatus() {
+		err = xerror.Errorf(xerror.BE, "ingest resp status not set, req: %+v", t.req)
+		j.setError(err)
+		return
+	} else if resp.Status.StatusCode != tstatus.TStatusCode_OK {
+		err = xerror.Errorf(xerror.BE, "ingest error, req %v, resp status code: %v, msg: %v", t.req, resp.Status.StatusCode, resp.Status.ErrorMsgs)
+		j.setError(err)
+		return
+	}
+
+	j.appendCommitInfos(t.commitInfo)
+	// for txn insert
+	if h.stid != 0 {
+		j.appendSubTxnCommitInfos(h.stid, h.destTableId, t.commitInfo)
+	}
+}
+
+func (h *tabletIngestBinlogHandler) buildReplicaTask(srcReplica, destReplica *ReplicaMeta) (*replicaIngestTask, bool) {
 	destReplicaId := destReplica.Id
 	log.Tracef("txn %d tablet ingest binlog: handle dest replica id: %d, dest tablet id %d",
 		h.ingestJob.txnId, destReplicaId, h.destTablet.Id)
 
 	if h.cancel.Load() {
 		log.Infof("txn %d job canceled, replica id: %d", h.ingestJob.txnId, destReplicaId)
-		return true
+		return nil, true
 	}
 
 	j := h.ingestJob
@@ -191,20 +242,20 @@ func (h *tabletIngestBinlogHandler) handleReplica(ctx context.Context, srcReplic
 	destBackend := j.GetDestBackend(destReplica.BackendId)
 	if destBackend == nil {
 		j.setError(xerror.XWrapf(errBackendNotFound, "backend id: %d", destReplica.BackendId))
-		return false
+		return nil, false
 	}
 	destTabletId := destReplica.TabletId
 
 	destRpc, err := h.ingestJob.ccrJob.factory.NewBeRpc(destBackend)
 	if err != nil {
 		j.setError(err)
-		return false
+		return nil, false
 	}
 	srcBackendId := srcReplica.BackendId
 	srcBackend := j.GetSrcBackend(srcBackendId)
 	if srcBackend == nil {
 		j.setError(xerror.XWrapf(errBackendNotFound, "backend id: %d", srcBackendId))
-		return false
+		return nil, false
 	}
 	loadId := ttypes.NewTUniqueId()
 	loadId.SetHi(-1)
@@ -229,66 +280,22 @@ func (h *tabletIngestBinlogHandler) handleReplica(ctx context.Context, srcReplic
 		TabletId:  destTabletId,
 		BackendId: destBackend.Id,
 	}
-	cwind := h.ingestJob.ccrJob.concurrencyManager.GetWindow(destBackend.Id)
 
-	h.wg.Add(1)
-	go func() {
-		defer h.wg.Done()
-
-		gls.ResetGls(gls.GoID(), map[any]any{"job": j.ccrJob.Name})
-		defer gls.DeleteGls(gls.GoID())
-
-		cwind.Acquire()
-		defer cwind.Release()
-
-		var options []rpc.BeRpcOption
-		if h.deltaRows > 0 {
-			// estimate downloading time according to delta rows
-			estimatedBytes := h.deltaRows * 1024         // each row 1KB
-			estimatedDownloadSpeed := int64(1024 * 1024) // a slow download speed 1MB/s
-			estimatedElapsed := estimatedBytes / estimatedDownloadSpeed
-			estimatedDuration := time.Duration(estimatedElapsed) * time.Second
-			if estimatedDuration > time.Hour {
-				estimatedDuration = time.Hour
-			}
-			if estimatedDuration > rpc.RpcTimeout {
-				options = append(options, rpc.WithBeRpcTimeout(estimatedDuration))
-			}
-		}
-
-		resp, err := destRpc.IngestBinlog(ctx, req, options...)
-		if err != nil {
-			j.setError(err)
-			return
-		}
-
-		log.Tracef("txn %d tablet ingest binlog resp: %v", j.txnId, resp)
-		if !resp.IsSetStatus() {
-			err = xerror.Errorf(xerror.BE, "ingest resp status not set, req: %+v", req)
-			j.setError(err)
-			return
-		} else if resp.Status.StatusCode != tstatus.TStatusCode_OK {
-			err = xerror.Errorf(xerror.BE, "ingest error, req %v, resp status code: %v, msg: %v", req, resp.Status.StatusCode, resp.Status.ErrorMsgs)
-			j.setError(err)
-			return
-		} else {
-			h.appendCommitInfos(commitInfo)
-
-			// for txn insert
-			if destStid != 0 {
-				h.appendSubTxnCommitInfos(destStid, h.destTableId, commitInfo)
-			}
-		}
-	}()
-
-	return true
+	return &replicaIngestTask{
+		handler:       h,
+		destReplicaId: destReplicaId,
+		destBackendId: destBackend.Id,
+		destRpc:       destRpc,
+		req:           req,
+		commitInfo:    commitInfo,
+	}, true
 }
 
-func (h *tabletIngestBinlogHandler) handle(ctx context.Context) {
+func (h *tabletIngestBinlogHandler) collectReplicaTasks(ctx context.Context, tasksByBackend map[int64][]*replicaIngestTask) bool {
 	log.Tracef("txn %d, tablet ingest binlog, src tablet id: %d, dest tablet id: %d, total %d replicas",
 		h.ingestJob.txnId, h.srcTablet.Id, h.destTablet.Id, h.srcTablet.ReplicaMetas.Len())
 
-	// all src replicas version > binlogVersion
+	// all src replicas version >= binlogVersion
 	srcReplicas := make([]*ReplicaMeta, 0, h.srcTablet.ReplicaMetas.Len())
 	h.srcTablet.ReplicaMetas.Scan(func(srcReplicaId int64, srcReplica *ReplicaMeta) bool {
 		if srcReplica.Version >= h.binlogVersion {
@@ -299,24 +306,37 @@ func (h *tabletIngestBinlogHandler) handle(ctx context.Context) {
 
 	if len(srcReplicas) == 0 {
 		h.ingestJob.setError(xerror.Errorf(xerror.Meta, "no src replica version > %d", h.binlogVersion))
-		return
+		return false
 	}
 
 	srcReplicaIndex := 0
+	added := 0
+	ok := true
 	h.destTablet.ReplicaMetas.Scan(func(destReplicaId int64, destReplica *ReplicaMeta) bool {
-		// round robbin
+		if err := ctx.Err(); err != nil {
+			h.ingestJob.setError(err)
+			ok = false
+			return false
+		}
+		// round robin
 		srcReplica := srcReplicas[srcReplicaIndex%len(srcReplicas)]
 		srcReplicaIndex++
-		return h.handleReplica(ctx, srcReplica, destReplica)
+		task, cont := h.buildReplicaTask(srcReplica, destReplica)
+		if !cont {
+			ok = false
+			return false
+		}
+		if task != nil {
+			tasksByBackend[task.destBackendId] = append(tasksByBackend[task.destBackendId], task)
+			added++
+		}
+		return true
 	})
-	h.wg.Wait()
 
-	h.ingestJob.appendCommitInfos(h.CommitInfos()...)
-	// for txn insert
-	if h.stid != 0 {
-		commitInfos := h.SubTxnToCommitInfos()[h.stid]
-		h.ingestJob.appendSubTxnCommitInfos(h.stid, h.destTableId, commitInfos...)
+	if ok && added == 0 && h.stid != 0 {
+		h.ingestJob.appendSubTxnCommitInfos(h.stid, h.destTableId)
 	}
+	return ok
 }
 
 type IngestContext struct {
@@ -410,7 +430,7 @@ func (j *IngestBinlogJob) GetDestBackend(destBackendId int64) *base.Backend {
 }
 
 func (j *IngestBinlogJob) GetTabletCommitInfos() []*ttypes.TTabletCommitInfo {
-	return j.commitInfos
+	return j.CommitInfos()
 }
 
 // CcrPartitionSources returns the source state tokens of the target partitions this job ingests into.
@@ -446,10 +466,15 @@ func (j *IngestBinlogJob) GetSubTxnInfos() []*festruct.TSubTxnInfo {
 }
 
 func (j *IngestBinlogJob) setError(err error) {
+	if err == nil {
+		return
+	}
 	j.errLock.Lock()
 	defer j.errLock.Unlock()
 
-	j.err = err
+	if j.err == nil {
+		j.err = err
+	}
 }
 
 func (j *IngestBinlogJob) Error() error {
@@ -523,9 +548,6 @@ func (j *IngestBinlogJob) prepareIndex(arg *prepareIndexArg) {
 			destPartitionId: arg.destPartitionId,
 			destTableId:     arg.destTableId,
 			deltaRows:       arg.deltaRows[srcTablet.Id],
-
-			commitInfosCollector: newCommitInfosCollector(),
-			subTxnInfosCollector: newSubTxnInfosCollector(),
 		}
 		j.tabletIngestJobs = append(j.tabletIngestJobs, tabletIngestBinlogHandler)
 
@@ -778,14 +800,73 @@ func (j *IngestBinlogJob) prepareTabletIngestJobs() {
 	}
 }
 
-func (j *IngestBinlogJob) runTabletIngestJobs(ctx context.Context) {
-	log.Infof("txn %d ingest binlog: run %d tablet ingest jobs", j.txnId, len(j.tabletIngestJobs))
+func (j *IngestBinlogJob) collectReplicaIngestTasks(ctx context.Context) map[int64][]*replicaIngestTask {
+	tasksByBackend := make(map[int64][]*replicaIngestTask)
 	for _, tabletIngestJob := range j.tabletIngestJobs {
+		if err := ctx.Err(); err != nil {
+			j.setError(err)
+			return nil
+		}
+		if !tabletIngestJob.collectReplicaTasks(ctx, tasksByBackend) {
+			return nil
+		}
+	}
+	return tasksByBackend
+}
+
+func (j *IngestBinlogJob) runBackendReplicaTasks(ctx context.Context, destBackendId int64, tasks []*replicaIngestTask) {
+	withJobGls(j.ccrJob.Name, func() {
+		cwind := j.ccrJob.concurrencyManager.GetWindow(destBackendId)
+		var beWg sync.WaitGroup
+		defer beWg.Wait()
+
+		for _, task := range tasks {
+			if j.Error() != nil {
+				return
+			}
+			if err := cwind.AcquireContext(ctx); err != nil {
+				j.setError(err)
+				return
+			}
+			if j.Error() != nil {
+				cwind.Release()
+				return
+			}
+
+			beWg.Add(1)
+			go func(task *replicaIngestTask) {
+				defer beWg.Done()
+				defer cwind.Release()
+
+				withJobGls(j.ccrJob.Name, func() {
+					task.execute(ctx)
+				})
+			}(task)
+		}
+	})
+}
+
+func (j *IngestBinlogJob) runTabletIngestJobs(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		j.setError(err)
+		return
+	}
+
+	log.Infof("txn %d ingest binlog: run %d tablet ingest jobs", j.txnId, len(j.tabletIngestJobs))
+	tasksByBackend := j.collectReplicaIngestTasks(ctx)
+	if len(tasksByBackend) == 0 {
+		return
+	}
+
+	for destBackendId, tasks := range tasksByBackend {
 		j.wg.Add(1)
-		go func(tabletIngestJob *tabletIngestBinlogHandler) {
-			tabletIngestJob.handle(ctx)
-			j.wg.Done()
-		}(tabletIngestJob)
+		go func(destBackendId int64, tasks []*replicaIngestTask) {
+			defer j.wg.Done()
+			j.runBackendReplicaTasks(ctx, destBackendId, tasks)
+		}(destBackendId, tasks)
 	}
 	j.wg.Wait()
 }

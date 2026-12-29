@@ -98,6 +98,15 @@ func applyBackendsCacheTTL(ttl time.Duration) error {
 	return nil
 }
 
+// applyMaxIngestConcurrencyPerBackend validates the -max_ingest_concurrency_per_backend flag.
+func applyMaxIngestConcurrencyPerBackend(limit int64) error {
+	if err := rpc.ValidateMaxIngestConcurrencyPerBackend(limit); err != nil {
+		return err
+	}
+	log.Infof("max ingest concurrency per backend (per job): %d", limit)
+	return nil
+}
+
 func parseConfigFile() error {
 	file, err := os.Open(syncer.Config_file)
 	if err != nil {
@@ -179,6 +188,11 @@ func main() {
 	if err := applyBackendsCacheTTL(syncer.Backends_cache_ttl); err != nil {
 		fmt.Printf("invalid backends_cache_ttl: %v\n", err)
 		log.Fatalf("invalid backends_cache_ttl: %+v", err)
+	}
+
+	if err := applyMaxIngestConcurrencyPerBackend(rpc.FlagMaxIngestConcurrencyPerBackend); err != nil {
+		fmt.Printf("invalid max_ingest_concurrency_per_backend: %v\n", err)
+		log.Fatalf("invalid max_ingest_concurrency_per_backend: %+v", err)
 	}
 
 	// Step 1: Check db
