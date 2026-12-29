@@ -201,10 +201,36 @@ type PendingDropDestTable struct {
 	DestTableName string `json:"dest_table_name"`
 }
 
+type persistedProgressState struct {
+	valid                 bool
+	syncState             SyncState
+	subSyncState          SubSyncState
+	prevCommitSeq         int64
+	commitSeq             int64
+	lastCommitSeq         int64
+	unknownCommitSeq      int64
+	persistData           string
+	prevTxnId             int64
+	tableMappingLen       int
+	tableNameMappingLen   int
+	tableCommitSeqMapLen  int
+	partitionCommitSeqLen int
+	hasPartialSyncData    bool
+	hasCcrResync          bool
+	pendingCreateCleanLen int
+	hasPendingCreate      bool
+	guardReplaceRestore   bool
+	hasReplaceConflict    bool
+	pendingDropDestLen    int
+	retainedManagedLen    int
+	shadowIndexesLen      int
+}
+
 type JobProgress struct {
-	JobName   string       `json:"job_name"`
-	db        storage.DB   `json:"-"`
-	isDeleted *atomic.Bool `json:"-"` // Reference to Job's isDeleted flag, used to prevent persist after deletion
+	JobName   string                 `json:"job_name"`
+	db        storage.DB             `json:"-"`
+	isDeleted *atomic.Bool           `json:"-"` // Reference to Job's isDeleted flag, used to prevent persist after deletion
+	persisted persistedProgressState `json:"-"`
 
 	// Table/DB big sync state machine states
 	SyncState SyncState `json:"sync_state"`
@@ -343,6 +369,7 @@ func NewJobProgressFromJson(jobName string, db storage.DB) (*JobProgress, error)
 	} else {
 		jobProgress.InMemoryData = nil
 		jobProgress.db = db
+		jobProgress.recordPersisted()
 		return &jobProgress, nil
 	}
 }
@@ -461,6 +488,68 @@ func (j *JobProgress) NextWithPersist(commitSeq int64, syncState SyncState, subS
 
 func (j *JobProgress) IsDone() bool { return j.SubSyncState == Done && j.PrevCommitSeq == j.CommitSeq }
 
+func (j *JobProgress) recordPersisted() {
+	j.persisted = persistedProgressState{
+		valid:                 true,
+		syncState:             j.SyncState,
+		subSyncState:          j.SubSyncState,
+		prevCommitSeq:         j.PrevCommitSeq,
+		commitSeq:             j.CommitSeq,
+		lastCommitSeq:         j.LastCommitSeq,
+		unknownCommitSeq:      j.UnknownCommitSeq,
+		persistData:           j.PersistData,
+		prevTxnId:             j.PrevTxnId,
+		tableMappingLen:       len(j.TableMapping),
+		tableNameMappingLen:   len(j.TableNameMapping),
+		tableCommitSeqMapLen:  len(j.TableCommitSeqMap),
+		partitionCommitSeqLen: len(j.PartitionCommitSeqMap),
+		hasPartialSyncData:    j.PartialSyncData != nil,
+		hasCcrResync:          j.CcrResync != nil,
+		pendingCreateCleanLen: len(j.PendingCreateCleanup),
+		hasPendingCreate:      j.PendingCreate != nil,
+		guardReplaceRestore:   j.GuardReplaceRestore,
+		hasReplaceConflict:    j.ReplaceTableConflict != nil,
+		pendingDropDestLen:    len(j.PendingDropDestTables),
+		retainedManagedLen:    len(j.RetainedManagedDestTables),
+		shadowIndexesLen:      len(j.ShadowIndexes),
+	}
+}
+
+// isIdleDonePersisted reports whether the last persisted checkpoint in DB is already a clean
+// Done state with no pending state changes. pipelineSync moves SubSyncState to LaunchTransaction
+// and CommitPipeline via NextSubVolatile without persisting, so this checks persisted.subSyncState
+// instead of the volatile in-memory j.SubSyncState.
+func (j *JobProgress) isIdleDonePersisted() bool {
+	p := &j.persisted
+	if !p.valid {
+		return false
+	}
+	return p.subSyncState == Done &&
+		p.persistData == "" &&
+		j.PersistData == "" &&
+		j.PrevCommitSeq == j.CommitSeq &&
+		p.syncState == j.SyncState &&
+		p.prevCommitSeq == j.PrevCommitSeq &&
+		p.commitSeq == j.CommitSeq &&
+		p.lastCommitSeq == j.LastCommitSeq &&
+		p.unknownCommitSeq == j.UnknownCommitSeq &&
+		p.prevTxnId == j.PrevTxnId &&
+		p.tableMappingLen == len(j.TableMapping) &&
+		p.tableNameMappingLen == len(j.TableNameMapping) &&
+		p.tableCommitSeqMapLen == len(j.TableCommitSeqMap) &&
+		p.partitionCommitSeqLen == len(j.PartitionCommitSeqMap) &&
+		p.hasPartialSyncData == (j.PartialSyncData != nil) &&
+		!p.hasCcrResync &&
+		j.CcrResync == nil &&
+		p.pendingCreateCleanLen == len(j.PendingCreateCleanup) &&
+		p.hasPendingCreate == (j.PendingCreate != nil) &&
+		p.guardReplaceRestore == j.GuardReplaceRestore &&
+		p.hasReplaceConflict == (j.ReplaceTableConflict != nil) &&
+		p.pendingDropDestLen == len(j.PendingDropDestTables) &&
+		p.retainedManagedLen == len(j.RetainedManagedDestTables) &&
+		p.shadowIndexesLen == len(j.ShadowIndexes)
+}
+
 // TODO(Drogon): check reset some fields
 func (j *JobProgress) Done() {
 	log.Debugf("job %s step next, sync state: %s, commitSeq: %d, prevCommitSeq: %d",
@@ -529,6 +618,8 @@ func (j *JobProgress) Persist() {
 
 		break
 	}
+
+	j.recordPersisted()
 
 	log.Tracef("update job progress done, state: %s, subState: %s, commitSeq: %d, prevCommitSeq: %d",
 		j.SyncState, j.SubSyncState, j.CommitSeq, j.PrevCommitSeq)
