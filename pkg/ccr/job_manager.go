@@ -25,6 +25,7 @@ import (
 
 	"github.com/selectdb/ccr_syncer/pkg/storage"
 	"github.com/selectdb/ccr_syncer/pkg/xerror"
+	"github.com/selectdb/ccr_syncer/pkg/xmetrics"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -212,6 +213,7 @@ func (jm *JobManager) runJob(job *Job) {
 				delete(jm.jobs, job.Name)
 				jm.refreshJobsViewLocked()
 				jm.lock.Unlock()
+				xmetrics.DeleteJobMetrics(job.Name)
 				log.Infof("job [%s] goroutine exited, removed from map", job.Name)
 			}
 

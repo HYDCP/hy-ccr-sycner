@@ -36,7 +36,7 @@ default: ccr_syncer
 
 .PHONY: build
 ## build : Build binary
-build: ccr_syncer get_binlog ingest_binlog get_meta snapshot_op get_master_token spec_checker rows_parse
+build: ccr_syncer get_binlog ingest_binlog get_meta get_master_token spec_checker rows_parse
 
 .PHONY: bin
 ## bin : Create bin directory
@@ -57,7 +57,7 @@ fmt:
 .PHONY: test
 ## test : Run test
 test:
-	$(V)go test $(shell go list ./... | grep -v github.com/selectdb/ccr_syncer/cmd | grep -v github.com/selectdb/ccr_syncer/pkg/rpc/kitex_gen/) ./cmd/ccr_syncer
+	$(V)go test $(shell go list ./... | grep -v github.com/selectdb/ccr_syncer/pkg/rpc/kitex_gen/)
 
 .PHONY: help
 ## help : Print help message
@@ -110,11 +110,6 @@ ingest_binlog: bin
 ## get_meta : Build get_meta binary
 get_meta: bin
 	$(V)go build -o bin/get_meta ./cmd/get_meta
-
-.PHONY: snapshot_op
-## snapshot_op : Build snapshot_op binary
-snapshot_op: bin
-	$(V)go build -o bin/snapshot_op ./cmd/snapshot_op
 
 .PHONY: get_master_token
 ## get_master_token : Build get_master_token binary
