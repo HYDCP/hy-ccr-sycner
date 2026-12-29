@@ -195,6 +195,13 @@ func (ctx *JobPipelineContext) takeNextCommitableTxn(wait bool) (*TxnContext, er
 func (j *Job) pipelineSync() error {
 	log.Trace("start pipeline sync")
 
+	// Compatible with serial -> pipeline mode switch: finish any in-flight serial
+	// upsert transaction before entering the pipeline state machine.
+	if j.progress.SubSyncState.BinlogType == BinlogUpsert {
+		log.Infof("job progress is in serial upsert state %s, recover before pipeline sync", j.progress.SubSyncState)
+		return j.recoverIncrementalSync()
+	}
+
 	// May rollback the pipeline
 	if j.isNeedRollbackPipeline() {
 		if err := j.rollbackPipeline(); err != nil {
@@ -278,6 +285,9 @@ func (j *Job) pipelineSync() error {
 					return err
 				}
 				j.pipelineCtx.consumeNextBinlog()
+				if j.progress.SubSyncState == Done {
+					continue
+				}
 			}
 
 			j.progress.NextSubVolatile(CommitPipeline, j.progress.InMemoryData)
@@ -369,31 +379,9 @@ func (j *Job) pipelineSync() error {
 		case RollbackPipeline:
 			// NOTE: pipelineCtx may be nil, if the pipeline is not started.
 			log.Tracef("pipeline sync: rollback pipeline")
-			if err := j.mayLoadPipelineInMemoryData(); err != nil {
+			if err := j.executeRollbackPipeline(); err != nil {
 				return err
 			}
-
-			// Rollback all the inflighting txns in the pipeline
-			data := j.progress.InMemoryData.(*PipelineInMemoryData)
-			for _, ctx := range data.RunningTxnList {
-				resync, err := j.rollbackTxn(ctx)
-				if err != nil {
-					return err
-				}
-				if resync != nil {
-					// The txn was found committed and the result of its commit was not received, so all its
-					// partitions are to be synced again. rollbackTxn applied the txn, so persist the resync with its
-					// commit seq right away, as the commit does, and not after the rollback of the later txns: that
-					// may fail, and the retry may find the txn visible by then, which the target FE does not know to
-					// roll back, so nothing would plan the resync again. The prev commit seq moves too, otherwise the
-					// Done state finds the progress not done and rolls the commit seq back, to handle the committed
-					// txn again. The state stays to roll back the later txns, and the Done state it ends with starts
-					// the resync before it handles any binlog, so no later txn is committed before it.
-					j.progress.CcrResync = mergeCcrResync(j.progress.CcrResync, resync)
-					j.progress.DoneSubCheckpoint(RollbackPipeline, data)
-				}
-			}
-			j.progress.NextSubCheckpoint(Done, nil)
 
 		default:
 			return xerror.Errorf(xerror.Normal, "unknown pipeline sync state: %v", j.progress.SubSyncState)
@@ -462,6 +450,88 @@ func (j *Job) resetPipeline() {
 	j.pipelineCtx = nil
 }
 
+func isPipelineSubSyncState(state SubSyncState) bool {
+	switch state {
+	case LaunchTransaction, CommitPipeline, CommitPipelineTransaction, RollbackPipeline:
+		return true
+	default:
+		return false
+	}
+}
+
+func (j *Job) recoverPipelineState() error {
+	if j.pipelineCtx != nil {
+		j.resetPipeline()
+	}
+	if j.isNeedRollbackPipeline() {
+		if err := j.rollbackPipeline(); err != nil {
+			return err
+		}
+	}
+	return j.executeRollbackPipeline()
+}
+
+func (j *Job) executeRollbackPipeline() error {
+	if err := j.mayLoadPipelineInMemoryData(); err != nil {
+		return err
+	}
+
+	// Rollback all the inflighting txns in the pipeline.
+	// Only a continuous committed prefix at the head of RunningTxnList can advance
+	// PrevCommitSeq; once an earlier txn is rolled back / uncommitted, a later
+	// committed txn indicates an out-of-order anomaly and must fail explicitly.
+	data := j.progress.InMemoryData.(*PipelineInMemoryData)
+	var firstUncommitted *TxnContext
+	for i := 0; i < len(data.RunningTxnList); {
+		ctx := data.RunningTxnList[i]
+
+		// Backward-compatibility: an older checkpoint may retain a head txn
+		// whose commit seq was already confirmed and persisted as PrevCommitSeq.
+		if firstUncommitted == nil && ctx.CommitSeq > 0 && ctx.CommitSeq <= j.progress.PrevCommitSeq {
+			log.Infof("skip already confirmed pipeline txn %d (commit seq %d <= prev commit seq %d)",
+				ctx.TxnId, ctx.CommitSeq, j.progress.PrevCommitSeq)
+			if data.CommitableTxn != nil && data.CommitableTxn.TxnId == ctx.TxnId {
+				data.CommitableTxn = nil
+			}
+			data.RunningTxnList = data.RunningTxnList[1:]
+			continue
+		}
+
+		committed, err := j.rollbackTxn(ctx)
+		if err != nil {
+			return err
+		}
+		if committed {
+			if firstUncommitted != nil {
+				return xerror.Errorf(xerror.Normal,
+					"pipeline rollback detected out-of-order committed txn: txn %d (commit seq %d) is already committed/visible after uncommitted txn %d (commit seq %d)",
+					ctx.TxnId, ctx.CommitSeq, firstUncommitted.TxnId, firstUncommitted.CommitSeq)
+			}
+			j.applyTxn(ctx)
+			if resync := j.planCcrUnknownResultResync(ctx.CommitSeq, ctx.TxnId,
+				"the txn was found committed by its rollback, the result of its commit was not received", nil,
+				ccrSourcesToCommit(ctx.IsTxnInsert, ctx.CcrSources), ctx.TableRecords); resync != nil {
+				j.progress.CcrResync = mergeCcrResync(j.progress.CcrResync, resync)
+			}
+			if data.CommitableTxn != nil && data.CommitableTxn.TxnId == ctx.TxnId {
+				data.CommitableTxn = nil
+			}
+			// Pop the confirmed head txn and persist the advanced PrevCommitSeq together
+			// with the remaining uncommitted RunningTxnList (and any planned CcrResync).
+			data.RunningTxnList = data.RunningTxnList[1:]
+			j.progress.DoneSubCheckpoint(RollbackPipeline, data)
+			continue
+		}
+
+		if firstUncommitted == nil {
+			firstUncommitted = ctx
+		}
+		i++
+	}
+	j.progress.NextSubCheckpoint(Done, nil)
+	return nil
+}
+
 func (j *Job) isNeedRollbackPipeline() bool {
 	// It seems that we are rebootted, and the pipeline is not finished.
 	return j.pipelineCtx == nil && j.progress.SubSyncState != Done
@@ -473,8 +543,8 @@ func (j *Job) rollbackPipeline() error {
 	}
 
 	if j.progress.SubSyncState.BinlogType == BinlogUpsert {
-		// compatible with the old version, convert it to Done state to rollback it.
-		j.progress.NextSubVolatile(Done, nil)
+		// Compatible with serial -> pipeline switch: keep BinlogUpsert intact
+		// so recoverIncrementalSync runs handleUpsert(nil).
 		return nil
 	}
 
@@ -584,7 +654,9 @@ func (j *Job) launchTxn(binlog *festruct.TBinlog) error {
 	} else if ctx == nil {
 		// Skip the binlog since txn context is nil
 		return nil
-	} else if err = j.beginTxn(ctx); err != nil {
+	} else if err = j.beginTxn(ctx); err == errTxnAlreadyCommitted {
+		return nil
+	} else if err != nil {
 		return err
 	} else {
 		return j.launchIngestJob(ctx)
@@ -680,6 +752,8 @@ func (j *Job) buildTxnContext(binlog *festruct.TBinlog) (*TxnContext, error) {
 	return ctx, nil
 }
 
+var errTxnAlreadyCommitted = xerror.NewWithoutStack(xerror.Normal, "txn already committed")
+
 func (j *Job) beginTxn(ctx *TxnContext) error {
 	commitSeq := ctx.CommitSeq
 	sourceStids := ctx.SourceStids
@@ -713,6 +787,42 @@ func (j *Job) beginTxn(ctx *TxnContext) error {
 	log.Tracef("begin txn resp: %v", beginTxnResp)
 
 	if beginTxnResp.GetStatus().GetStatusCode() != tstatus.TStatusCode_OK {
+		if beginTxnResp.GetStatus().GetStatusCode() == tstatus.TStatusCode_LABEL_ALREADY_EXISTS {
+			existingTxnId, alreadyCommitted, resolveErr := j.resolveExistingLabelTxn(label, beginTxnResp)
+			if resolveErr != nil {
+				return resolveErr
+			}
+			if alreadyCommitted {
+				data := j.progress.InMemoryData.(*PipelineInMemoryData)
+				if len(data.RunningTxnList) > 0 {
+					return xerror.Errorf(xerror.Normal,
+						"label [%s] for commit seq %d already committed/visible while earlier pipeline txns are still running",
+						label, ctx.CommitSeq)
+				}
+				if existingTxnId > 0 {
+					ctx.TxnId = existingTxnId
+				} else {
+					ctx.TxnId = -1
+				}
+				j.applyTxn(ctx)
+				resync := j.planCcrUnknownResultResync(ctx.CommitSeq, ctx.TxnId,
+					"the txn label already exists as committed/visible during begin", nil,
+					ccrSourcesToCommit(ctx.IsTxnInsert, ctx.CcrSources), ctx.TableRecords)
+				if resync != nil {
+					j.progress.CcrResync = mergeCcrResync(j.progress.CcrResync, resync)
+					j.progress.DoneSubCheckpoint(Done, nil)
+				} else {
+					j.progress.DoneSubCheckpoint(CommitPipeline, data)
+				}
+				// Advance TxnLink so subsequent txns do not block waiting on this skipped ingest.
+				ctx.Link.Done(func() {})
+				if err := j.lockBinlog(j.progress.PrevCommitSeq); err != nil {
+					return err
+				}
+				j.updateJobStatus()
+				return errTxnAlreadyCommitted
+			}
+		}
 		if isTableNotFound(beginTxnResp.GetStatus()) && j.SyncType == DBSync {
 			// It might caused by the staled TableMapping entries.
 			// In order to rebuild the dest table ids, this progress should be rollback.
@@ -894,6 +1004,13 @@ func (j *Job) commitTxn(ctx *TxnContext) (*ccrResync, error) {
 			return nil, err
 		}
 	} else if statusCode != tstatus.TStatusCode_OK {
+		if isTxnCommitted(resp.Status) {
+			log.Infof("commit txn %d already committed/visible, commit seq: %d, status: %v", txnId, ctx.CommitSeq, resp.Status)
+			j.applyTxn(ctx)
+			return j.planCcrUnknownResultResync(ctx.CommitSeq, txnId,
+				"the txn was found already committed during commit, the final result of its commit was not received", nil,
+				ccrSources, ctx.TableRecords), nil
+		}
 		err := xerror.Errorf(xerror.Normal, "commit txn failed, status: %v", resp.Status)
 		return nil, err
 	}
@@ -931,20 +1048,20 @@ func (j *Job) applyTxn(ctx *TxnContext) {
 	j.afterHandleBinlog(commitSeq)
 }
 
-// rollbackTxn rolls the txn back. A txn that turns out to be committed already is applied instead, and the resync of
-// its partitions is returned, if any: the result of its commit was not received (the rpc failed, or the syncer
-// restarted before it persisted the commit), so it is not known whether they continue their CCR sources.
-func (j *Job) rollbackTxn(ctx *TxnContext) (*ccrResync, error) {
+// rollbackTxn probes and rolls back the txn on the target FE. It returns
+// committed=true when the FE reports that the txn is already COMMITTED or VISIBLE,
+// leaving prefix validation and progress persistence to executeRollbackPipeline.
+func (j *Job) rollbackTxn(ctx *TxnContext) (bool, error) {
 	dest := &j.Dest
 	destRpc, err := j.factory.NewFeRpc(dest)
 	if err != nil {
-		return nil, err
+		return false, err
 	}
 
 	txnId := ctx.TxnId
 	resp, err := destRpc.RollbackTransaction(dest, txnId)
 	if err != nil {
-		return nil, err
+		return false, err
 	}
 	if resp.Status.GetStatusCode() != tstatus.TStatusCode_OK {
 		if isTxnNotFound(resp.Status) {
@@ -952,13 +1069,10 @@ func (j *Job) rollbackTxn(ctx *TxnContext) (*ccrResync, error) {
 		} else if isTxnAborted(resp.Status) {
 			log.Infof("txn already aborted, txnId: %d", txnId)
 		} else if isTxnCommitted(resp.Status) {
-			log.Infof("txn already committed, txnId: %d", txnId)
-			j.applyTxn(ctx)
-			return j.planCcrUnknownResultResync(ctx.CommitSeq, txnId,
-				"the txn was found committed by its rollback, the result of its commit was not received", nil,
-				ccrSourcesToCommit(ctx.IsTxnInsert, ctx.CcrSources), ctx.TableRecords), nil
+			log.Infof("txn already committed/visible, txnId: %d", txnId)
+			return true, nil
 		} else {
-			return nil, xerror.Errorf(xerror.Normal, "rollback txn failed, status: %v", resp.Status)
+			return false, xerror.Errorf(xerror.Normal, "rollback txn failed, status: %v", resp.Status)
 		}
 	}
 
@@ -967,5 +1081,5 @@ func (j *Job) rollbackTxn(ctx *TxnContext) (*ccrResync, error) {
 	}
 
 	log.Infof("rollback txn %d success", txnId)
-	return nil, nil
+	return false, nil
 }

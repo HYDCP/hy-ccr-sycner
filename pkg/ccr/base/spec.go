@@ -19,6 +19,7 @@ package base
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"flag"
 	"fmt"
 	"regexp"
@@ -38,6 +39,7 @@ import (
 var ErrRestoreSignatureNotMatched = xerror.NewWithoutStack(xerror.Normal, "The signature is not matched, the table already exist but with different schema")
 var ErrBackupTableNotFound = xerror.NewWithoutStack(xerror.Normal, "backup table not found")
 var ErrBackupPartitionNotFound = xerror.NewWithoutStack(xerror.Normal, "backup partition not found")
+var ErrTransactionAborted = xerror.NewWithoutStack(xerror.Normal, "transaction aborted")
 
 const (
 	BACKUP_CHECK_DURATION  = time.Second * 3
@@ -1172,9 +1174,12 @@ func (s *Spec) waitTransactionDone(txnId int64) error {
 		}
 
 		log.Debugf("check transaction %d status: [%v]", txnId, transactionStatus)
-		if transactionStatus == "VISIBLE" {
+		switch strings.ToUpper(strings.TrimSpace(transactionStatus)) {
+		case "VISIBLE":
 			return nil
-		} else {
+		case "ABORTED":
+			return xerror.XWrapf(ErrTransactionAborted, "transaction %d status: %s", txnId, transactionStatus)
+		default:
 			return xerror.Errorf(xerror.Normal, "transaction %d status: %s", txnId, transactionStatus)
 		}
 	}
@@ -1186,8 +1191,52 @@ func (s *Spec) waitTransactionDone(txnId int64) error {
 	return xerror.Errorf(xerror.Normal, "no transaction status found")
 }
 
+// GetTransactionStatusByLabel queries SHOW TRANSACTION by label and returns (txnId, transactionStatus).
+func (s *Spec) GetTransactionStatusByLabel(label string) (int64, string, error) {
+	db, err := s.Connect()
+	if err != nil {
+		return -1, "", err
+	}
+
+	query := fmt.Sprintf("SHOW TRANSACTION FROM %s WHERE label = '%s'",
+		utils.FormatKeywordName(s.Database), utils.EscapeStringValue(label))
+
+	log.Debugf("get transaction status by label sql: %s", query)
+	rows, err := db.Query(query)
+	if err != nil {
+		return -1, "", xerror.Wrap(err, xerror.Normal, "query transaction status by label failed")
+	}
+	defer rows.Close()
+
+	if rows.Next() {
+		rowParser := utils.NewRowParser()
+		if err := rowParser.Parse(rows); err != nil {
+			return -1, "", xerror.Wrap(err, xerror.Normal, "scan transaction status by label failed")
+		}
+
+		txnId, err := rowParser.GetInt64("TransactionId")
+		if err != nil {
+			txnId = -1
+		}
+
+		transactionStatus, err := rowParser.GetString("TransactionStatus")
+		if err != nil {
+			return -1, "", xerror.Wrap(err, xerror.Normal, "scan transaction status by label failed")
+		}
+
+		log.Debugf("check transaction label %s (txn %d) status: [%v]", label, txnId, transactionStatus)
+		return txnId, transactionStatus, nil
+	}
+
+	if err := rows.Err(); err != nil {
+		return -1, "", xerror.Wrapf(err, xerror.Normal, "get transaction status by label failed, sql: %s", query)
+	}
+
+	return -1, "", xerror.Errorf(xerror.Normal, "no transaction status found for label %s", label)
+}
+
 // WaitTransactionDoneWithContext waits for transaction to become VISIBLE, with context support for cancellation.
-// Returns nil if transaction is visible, or context.Canceled/context.DeadlineExceeded if cancelled.
+// Returns nil if transaction is visible, ErrTransactionAborted if aborted, or context.Canceled/context.DeadlineExceeded if cancelled.
 func (s *Spec) WaitTransactionDoneWithContext(ctx context.Context, txnId int64) error {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
@@ -1204,6 +1253,10 @@ func (s *Spec) WaitTransactionDoneWithContext(ctx context.Context, txnId int64) 
 			if err == nil {
 				log.Infof("transaction %d is visible", txnId)
 				return nil
+			}
+			if errors.Is(err, ErrTransactionAborted) {
+				log.Warnf("transaction %d is aborted, stop waiting: %v", txnId, err)
+				return err
 			}
 			if strings.Contains(err.Error(), msg) {
 				return xerror.Errorf(xerror.Meta, "txn %d does not exist, maybe already finished and cleaned up, spec: %s", txnId, s.String())

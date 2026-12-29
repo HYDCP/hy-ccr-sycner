@@ -21,6 +21,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net"
 	"strings"
 	"sync"
 	"time"
@@ -81,10 +82,26 @@ func canUseNextAddr(err error) bool {
 	if strings.Contains(errMsg, "connection reset by peer") {
 		return true
 	}
-	if strings.Contains(errMsg, "connection reset by peer") {
+
+	return false
+}
+
+// canUseNextAddrBeforeSend returns true only for errors guaranteed to happen
+// before any request bytes are transmitted to the remote FE. Non-idempotent
+// write RPCs (BeginTransaction / CommitTransaction) may only fail over on these
+// pre-connection errors or an explicit NOT_MASTER status, never on post-send
+// connection resets whose server-side execution outcome is unknown.
+func canUseNextAddrBeforeSend(err error) bool {
+	if errors.Is(err, kerrors.ErrNoConnection) ||
+		errors.Is(err, kerrors.ErrNoResolver) ||
+		errors.Is(err, kerrors.ErrNoDestAddress) ||
+		errors.Is(err, kerrors.ErrGetConnection) {
 		return true
 	}
-
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Op == "dial" {
+		return true
+	}
 	return false
 }
 
@@ -231,9 +248,10 @@ func (rpc *FeRpc) getCacheFeAddrs() map[string]bool {
 }
 
 type retryWithMasterRedirectAndCachedClientsRpc struct {
-	rpc            *FeRpc
-	caller         callerType
-	notriedClients map[string]IFeRpc
+	rpc             *FeRpc
+	caller          callerType
+	notriedClients  map[string]IFeRpc
+	onlyPreSendFail bool
 }
 
 type call0Result struct {
@@ -250,7 +268,11 @@ func (r *retryWithMasterRedirectAndCachedClientsRpc) call0(masterClient IFeRpc) 
 	// Step 1: check error
 	if err != nil {
 		addr := masterClient.Address()
-		if !canUseNextAddr(err) {
+		retryable := canUseNextAddr(err)
+		if r.onlyPreSendFail {
+			retryable = canUseNextAddrBeforeSend(err)
+		}
+		if !retryable {
 			return &call0Result{
 				canUseNextAddr: false,
 				err:            xerror.Wrapf(err, xerror.FE, "addr [%s] thrift error", addr),
@@ -322,7 +344,7 @@ const (
 
 func (r *retryWithMasterRedirectAndCachedClientsRpc) call() (RetryCall, resultType, error) {
 	rpc := r.rpc
-	masterClient := rpc.masterClient
+	masterClient := rpc.getMasterClient()
 
 	// Step 1: try master
 	result := r.call0(masterClient)
@@ -374,11 +396,7 @@ func (r *retryWithMasterRedirectAndCachedClientsRpc) call() (RetryCall, resultTy
 	return RetryCallDelayed, nil, nil
 }
 
-func (rpc *FeRpc) callWithMasterRedirect(caller callerType) (resultType, error) {
-	r := &retryWithMasterRedirectAndCachedClientsRpc{
-		rpc:    rpc,
-		caller: caller,
-	}
+func (r *retryWithMasterRedirectAndCachedClientsRpc) run() (resultType, error) {
 	for {
 		retryCall, resultType, err := r.call()
 		if err != nil {
@@ -398,6 +416,23 @@ func (rpc *FeRpc) callWithMasterRedirect(caller callerType) (resultType, error) 
 	}
 }
 
+func (rpc *FeRpc) callWithMasterRedirect(caller callerType) (resultType, error) {
+	r := &retryWithMasterRedirectAndCachedClientsRpc{
+		rpc:    rpc,
+		caller: caller,
+	}
+	return r.run()
+}
+
+func (rpc *FeRpc) callWithMasterRedirectNoPostSendRetry(caller callerType) (resultType, error) {
+	r := &retryWithMasterRedirectAndCachedClientsRpc{
+		rpc:             rpc,
+		caller:          caller,
+		onlyPreSendFail: true,
+	}
+	return r.run()
+}
+
 func convertResult[T any](result any, err error) (*T, error) {
 	if result == nil {
 		return nil, err
@@ -411,7 +446,7 @@ func (rpc *FeRpc) BeginTransaction(spec *base.Spec, label string, tableIds []int
 	caller := func(client IFeRpc) (resultType, error) {
 		return client.BeginTransaction(spec, label, tableIds)
 	}
-	result, err := rpc.callWithMasterRedirect(caller)
+	result, err := rpc.callWithMasterRedirectNoPostSendRetry(caller)
 	return convertResult[festruct.TBeginTxnResult_](result, err)
 }
 
@@ -420,7 +455,7 @@ func (rpc *FeRpc) BeginTransactionForTxnInsert(spec *base.Spec, label string, ta
 	caller := func(client IFeRpc) (resultType, error) {
 		return client.BeginTransactionForTxnInsert(spec, label, tableIds, stidNum)
 	}
-	result, err := rpc.callWithMasterRedirect(caller)
+	result, err := rpc.callWithMasterRedirectNoPostSendRetry(caller)
 	return convertResult[festruct.TBeginTxnResult_](result, err)
 }
 
@@ -429,7 +464,7 @@ func (rpc *FeRpc) CommitTransaction(spec *base.Spec, txnId int64, commitInfos []
 	caller := func(client IFeRpc) (resultType, error) {
 		return client.CommitTransaction(spec, txnId, commitInfos, onlyCommit, sources...)
 	}
-	result, err := rpc.callWithMasterRedirect(caller)
+	result, err := rpc.callWithMasterRedirectNoPostSendRetry(caller)
 	return convertResult[festruct.TCommitTxnResult_](result, err)
 }
 
@@ -438,7 +473,7 @@ func (rpc *FeRpc) CommitTransactionForTxnInsert(spec *base.Spec, txnId int64, is
 	caller := func(client IFeRpc) (resultType, error) {
 		return client.CommitTransactionForTxnInsert(spec, txnId, isTxnInsert, subTxnInfos)
 	}
-	result, err := rpc.callWithMasterRedirect(caller)
+	result, err := rpc.callWithMasterRedirectNoPostSendRetry(caller)
 	return convertResult[festruct.TCommitTxnResult_](result, err)
 }
 

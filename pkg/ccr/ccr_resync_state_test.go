@@ -1855,8 +1855,13 @@ func TestCcrPipelineRollbackRetryKeepsResync(t *testing.T) {
 
 				expectTickResult(t, m, true, nil, err)
 				expectApplied(t, f, m, j, partialResyncWithSrc(3001, 3002))
-				if got := f.env.eventsWithPrefix("rpc.RollbackTransaction"); len(got) != 4 {
-					t.Fatalf("both txns are rolled back by each of the two ticks: %v", got)
+				wantRollbacks := []string{
+					fmt.Sprintf("rpc.RollbackTransaction(%s,%d)", f.destHost, resyncTxnId),
+					fmt.Sprintf("rpc.RollbackTransaction(%s,%d)", f.destHost, resyncTxnId+1),
+					fmt.Sprintf("rpc.RollbackTransaction(%s,%d)", f.destHost, resyncTxnId+1),
+				}
+				if got := f.env.eventsWithPrefix("rpc.RollbackTransaction"); !reflect.DeepEqual(got, wantRollbacks) {
+					t.Fatalf("confirmed head txn must not be rolled back again on retry: got %v, want %v", got, wantRollbacks)
 				}
 				if got := f.env.eventsWithPrefix("rpc.GetBinlog"); len(got) != 0 {
 					t.Fatalf("the pending resync must block the binlogs: %v", got)
