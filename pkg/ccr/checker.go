@@ -18,6 +18,7 @@ package ccr
 
 import (
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/selectdb/ccr_syncer/pkg/storage"
@@ -71,6 +72,7 @@ type Checker struct {
 	deadSyncers []string
 	err         error
 	stop        chan struct{}
+	stopOnce    sync.Once
 }
 
 func NewChecker(hostInfo string, db storage.DB, jm *JobManager) *Checker {
@@ -127,11 +129,22 @@ func (c *Checker) handleRefresh() {
 }
 
 func (c *Checker) handleUpdate() {
-	var jobs []string
-	c.lastStamp, jobs, c.err = c.db.GetStampAndJobs(c.hostInfo)
-	if len(jobs) != 0 {
-		c.err = c.jobManager.Recover(jobs)
+	stamp, jobs, err := c.db.GetStampAndJobs(c.hostInfo)
+	if err != nil {
+		c.err = err
+		return
 	}
+	if len(jobs) != 0 {
+		hasLoadErr, recoverErr := c.jobManager.recoverJobs(jobs)
+		if recoverErr != nil {
+			log.Errorf("recover jobs failed: %+v", recoverErr)
+			if hasLoadErr {
+				c.err = recoverErr
+				return
+			}
+		}
+	}
+	c.lastStamp = stamp
 	log.Infof("update jobs %v", jobs)
 }
 
@@ -190,7 +203,11 @@ func (c *Checker) Start() error {
 
 func (c *Checker) Stop() {
 	log.Info("checker stopping")
-	close(c.stop)
+	c.stopOnce.Do(func() {
+		if c.stop != nil {
+			close(c.stop)
+		}
+	})
 }
 
 func (c *Checker) run() error {

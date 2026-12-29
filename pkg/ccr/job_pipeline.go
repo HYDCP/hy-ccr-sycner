@@ -442,7 +442,10 @@ func (j *Job) initializePipelineContext() {
 	log.Debugf("initial a pipeline, commit seq: %d", j.progress.CommitSeq)
 	txnLink := make(chan any, 1)
 	txnLink <- struct{}{} // Send a signal to the channel, to indicate that the previous txn is ready.
+
 	ctx, cancel := context.WithCancel(context.Background())
+	j.cancelMu.Lock()
+	alreadyStopped := j.stopped.Load() || j.isDeleted.Load()
 	j.pipelineCtx = &JobPipelineContext{
 		NextCommitSeq: j.progress.CommitSeq,
 		CommitCh:      make(chan TxnIngestResult, 100),
@@ -451,15 +454,26 @@ func (j *Job) initializePipelineContext() {
 		Context:       ctx,
 		Cancel:        cancel,
 	}
+	j.cancelMu.Unlock()
+
+	if alreadyStopped {
+		cancel()
+	}
 }
 
 func (j *Job) resetPipeline() {
-	if j.pipelineCtx == nil {
+	j.cancelMu.Lock()
+	pipelineCtx := j.pipelineCtx
+	j.pipelineCtx = nil
+	j.cancelMu.Unlock()
+
+	if pipelineCtx == nil {
 		panic("should not be here")
 	}
 
-	j.pipelineCtx.Cancel()
-	j.pipelineCtx = nil
+	if pipelineCtx.Cancel != nil {
+		pipelineCtx.Cancel()
+	}
 }
 
 func (j *Job) isNeedRollbackPipeline() bool {
