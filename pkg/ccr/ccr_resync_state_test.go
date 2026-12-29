@@ -543,6 +543,12 @@ func (f *resyncFixture) newJob(syncType SyncType, srcTable, destTable string, re
 	j.progress.PrevCommitSeq = resyncCommitSeq
 	j.progress.CcrResync = resync
 	j.progress.Persist()
+	if jobBytes, err := json.Marshal(j); err == nil {
+		if exist, _ := f.db.IsJobExist(j.Name); !exist {
+			_ = f.db.AddSyncer("test-syncer:9190")
+			_ = f.db.AddJob(j.Name, string(jobBytes), "test-syncer:9190")
+		}
+	}
 	return j
 }
 

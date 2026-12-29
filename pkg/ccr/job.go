@@ -192,7 +192,7 @@ type JobExtra struct {
 
 	allowTableExists bool `json:"-"` // Only for FirstRun(), don't need to persist.
 
-	// Skip a specified binlog or binlogs, don't need to persist.
+	// Skip a specified binlog or binlogs; persisted in job metadata until consumed.
 	// See Job.SkipBinlog for more details.
 	SkipBinlog    bool   `json:"skip_binlog,omitempty"`
 	SkipCommitSeq int64  `json:"skip_commit_seq,omitempty"`
@@ -4240,6 +4240,10 @@ func (j *Job) handleBinlog(binlog *festruct.TBinlog) (error, bool) {
 		j.progress.Done()
 	}
 
+	if j.Extra.SkipBinlog && j.Extra.SkipBy == SkipBySilence && j.Extra.SkipCommitSeq <= j.progress.PrevCommitSeq {
+		j.clearSkipBinlog()
+	}
+
 	// release the binlogs before PrevCommitSeq.
 	if err := j.lockBinlog(j.progress.PrevCommitSeq); err != nil {
 		return err, false
@@ -4800,12 +4804,45 @@ func (j *Job) incrementalSync() error {
 	}
 }
 
+func (j *Job) shouldSilentlySkipBinlog(binlog *festruct.TBinlog) bool {
+	if binlog == nil || !binlog.IsSetCommitSeq() {
+		return false
+	}
+	return j.Extra.SkipBinlog && j.Extra.SkipBy == SkipBySilence && j.Extra.SkipCommitSeq == binlog.GetCommitSeq()
+}
+
+func (j *Job) clearSkipBinlog() {
+	if !j.Extra.SkipBinlog {
+		return
+	}
+	var prevCommitSeq int64
+	if j.progress != nil {
+		prevCommitSeq = j.progress.PrevCommitSeq
+	}
+	log.Infof("reset skip binlog, skip by: %s, skip commit seq: %d, prev commit seq: %d, skip table: %s, skip table id: %d",
+		j.Extra.SkipBy, j.Extra.SkipCommitSeq, prevCommitSeq, j.Extra.SkipTable, j.Extra.SkipTableId)
+	j.Extra.SkipBinlog = false
+	j.Extra.SkipCommitSeq = 0
+	j.Extra.SkipBy = ""
+	j.Extra.SkipTable = ""
+	j.Extra.SkipTableId = 0
+	if j.db != nil {
+		if err := j.persistJob(); err != nil {
+			log.Warnf("persist cleared skip binlog for job %s failed: %+v", j.Name, err)
+		}
+	}
+}
+
 func (j *Job) maySkipBinlog() (bool, error) {
 	// Force fullsync unconditionally
 	if j.Extra.SkipBinlog && j.Extra.SkipBy == SkipByFullSync {
 		info := fmt.Sprintf("the user required skipping the binlog, commit seq %d", j.progress.CommitSeq)
 		log.Warnf("force full sync, because %s", info)
-		return true, j.NewSnapshot(j.progress.CommitSeq, info)
+		if err := j.NewSnapshot(j.progress.CommitSeq, info); err != nil {
+			return false, err
+		}
+		j.clearSkipBinlog()
+		return true, nil
 	} else if j.Extra.SkipBinlog && j.Extra.SkipBy == SkipByPartialSync {
 		log.Warnf("force partial sync, because the user required skipping the binlog, commit seq %d, table id %d, table %s",
 			j.progress.CommitSeq, j.Extra.SkipTableId, j.Extra.SkipTable)
@@ -4814,10 +4851,14 @@ func (j *Job) maySkipBinlog() (bool, error) {
 		} else if !exists {
 			log.Warnf("the user required table %s (id %d) is not exists in source, ignore this skipping requirement",
 				j.Extra.SkipTable, j.Extra.SkipTableId)
-			j.Extra.SkipBinlog = false
+			j.clearSkipBinlog()
 		} else {
 			replace, isView := true, false
-			return true, j.NewPartialSnapshot(j.Extra.SkipTableId, j.Extra.SkipTable, nil, replace, isView)
+			if err := j.NewPartialSnapshot(j.Extra.SkipTableId, j.Extra.SkipTable, nil, replace, isView); err != nil {
+				return false, err
+			}
+			j.clearSkipBinlog()
+			return true, nil
 		}
 	}
 	return false, nil
@@ -4993,6 +5034,7 @@ func (j *Job) sync() error {
 			}
 		case SkipByPartialSync:
 			if (j.progress.SyncState == DBPartialSync || j.progress.SyncState == TablePartialSync) &&
+				j.progress.PartialSyncData != nil &&
 				j.progress.PartialSyncData.Table == j.Extra.SkipTable &&
 				j.progress.PartialSyncData.TableId == j.Extra.SkipTableId &&
 				j.progress.PartialSyncData.Partitions == nil {
@@ -5001,9 +5043,7 @@ func (j *Job) sync() error {
 			}
 		}
 		if committed {
-			j.Extra.SkipBinlog = false
-			log.Infof("reset skip binlog, skip by: %s, skip commit seq: %d, prev commit seq: %d, skip table: %s, skip table id: %d",
-				j.Extra.SkipBy, j.Extra.SkipCommitSeq, j.progress.PrevCommitSeq, j.Extra.SkipTable, j.Extra.SkipTableId)
+			j.clearSkipBinlog()
 		}
 	}
 
@@ -5304,9 +5344,15 @@ func (j *Job) desyncDB() error {
 		return err
 	}
 
-	tableNames := []string{}
+	tableNames := make([]string, 0, len(tables))
 	for _, tableMeta := range tables {
+		if tableMeta.Type == record.TableTypeView {
+			continue
+		}
 		tableNames = append(tableNames, tableMeta.Name)
+	}
+	if len(tableNames) == 0 {
+		return nil
 	}
 
 	return j.IDest.DesyncTables(tableNames...)
@@ -5343,9 +5389,15 @@ func (j *Job) syncDB() error {
 		return err
 	}
 
-	tableNames := []string{}
+	tableNames := make([]string, 0, len(tables))
 	for _, tableMeta := range tables {
+		if tableMeta.Type == record.TableTypeView {
+			continue
+		}
 		tableNames = append(tableNames, tableMeta.Name)
+	}
+	if len(tableNames) == 0 {
+		return nil
 	}
 
 	return j.IDest.SyncTables(tableNames...)
@@ -5693,11 +5745,28 @@ func (j *Job) SkipBinlog(params SkipBinlogParams) error {
 	j.lock.Lock()
 	defer j.lock.Unlock()
 
+	oldSkipBinlog := j.Extra.SkipBinlog
+	oldSkipCommitSeq := j.Extra.SkipCommitSeq
+	oldSkipBy := j.Extra.SkipBy
+	oldSkipTable := j.Extra.SkipTable
+	oldSkipTableId := j.Extra.SkipTableId
+
 	j.Extra.SkipBinlog = true
 	j.Extra.SkipCommitSeq = params.SkipCommitSeq
 	j.Extra.SkipBy = params.SkipBy
 	j.Extra.SkipTable = params.SkipTable
 	j.Extra.SkipTableId = params.SkipTableId
+
+	if j.db != nil {
+		if err := j.persistJob(); err != nil {
+			j.Extra.SkipBinlog = oldSkipBinlog
+			j.Extra.SkipCommitSeq = oldSkipCommitSeq
+			j.Extra.SkipBy = oldSkipBy
+			j.Extra.SkipTable = oldSkipTable
+			j.Extra.SkipTableId = oldSkipTableId
+			return err
+		}
+	}
 
 	log.Infof("skip binlog by %s, commit seq %d, skip table %s, skip table id %d, job %s",
 		params.SkipBy, params.SkipCommitSeq, params.SkipTable, params.SkipTableId, j.Name)

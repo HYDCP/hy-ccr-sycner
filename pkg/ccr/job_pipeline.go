@@ -273,6 +273,14 @@ func (j *Job) pipelineSync() error {
 
 			binlog := j.pipelineCtx.getNextUpsertBinlog()
 			if binlog != nil {
+				if j.shouldSilentlySkipBinlog(binlog) {
+					data, _ := j.progress.InMemoryData.(*PipelineInMemoryData)
+					if data != nil && len(data.RunningTxnList) > 0 {
+						// Wait for in-flight txns to commit before advancing commitSeq past the skipped binlog.
+						j.progress.NextSubVolatile(CommitPipeline, j.progress.InMemoryData)
+						continue
+					}
+				}
 				if err := j.launchTxn(binlog); err != nil {
 					j.resetPipeline() // reset the pipeline context, to force the pipeline to rollback.
 					return err
@@ -295,7 +303,9 @@ func (j *Job) pipelineSync() error {
 				// 		wait for the txns to be committed.
 				// 4. The pipeline has non-upsert binlogs:
 				// 		when the left txns are committed, the pipeline will be closed.
-				waitTxn := j.pipelineCtx.Close || !hasMoreBinlogs || !data.hasAvailableSlot() || j.pipelineCtx.hasNonUpsertBinlog()
+				// 5. A skip binlog instruction is pending:
+				// 		drain in-flight txns before executing full/partial sync or silent skip.
+				waitTxn := j.pipelineCtx.Close || !hasMoreBinlogs || !data.hasAvailableSlot() || j.pipelineCtx.hasNonUpsertBinlog() || j.Extra.SkipBinlog
 				log.Tracef("pipeline sync: take next commitable txn, wait: %t", waitTxn)
 				if ctx, err := j.pipelineCtx.takeNextCommitableTxn(waitTxn); err == errTriggerPartialSnapshot {
 					j.progress.NextSubCheckpoint(RollbackPipeline, data)
@@ -316,12 +326,13 @@ func (j *Job) pipelineSync() error {
 
 			// Determine the next state
 			hasRunningTxn := len(data.RunningTxnList) > 0
-			if (j.Extra.SkipBinlog || j.pipelineCtx.hasNonUpsertBinlog() || j.pipelineCtx.Close) && !hasRunningTxn {
+			isSkipPendingForDone := j.Extra.SkipBinlog && j.Extra.SkipBy != SkipBySilence
+			if (isSkipPendingForDone || j.pipelineCtx.hasNonUpsertBinlog() || j.pipelineCtx.Close) && !hasRunningTxn {
 				// All the txns are committed, and the pipeline is finished.
-				log.Tracef("pipeline sync step done, skip binlog: %t, pipeline close: %t, has running txn: %t, has non upsert binlog: %t",
-					j.Extra.SkipBinlog, j.pipelineCtx.Close, hasRunningTxn, j.pipelineCtx.hasNonUpsertBinlog())
+				log.Tracef("pipeline sync step done, skip binlog: %t, skip by: %s, pipeline close: %t, has running txn: %t, has non upsert binlog: %t",
+					j.Extra.SkipBinlog, j.Extra.SkipBy, j.pipelineCtx.Close, hasRunningTxn, j.pipelineCtx.hasNonUpsertBinlog())
 				j.progress.NextSubCheckpoint(Done, nil)
-			} else if !j.pipelineCtx.Close && hasMoreBinlogs && data.hasAvailableSlot() {
+			} else if !j.pipelineCtx.Close && !isSkipPendingForDone && !(j.Extra.SkipBinlog && hasRunningTxn) && hasMoreBinlogs && data.hasAvailableSlot() {
 				// There is a chance that to launch more upsert binlogs
 				j.progress.NextSubVolatile(LaunchTransaction, data)
 			} else if !hasMoreBinlogs && !hasRunningTxn {
@@ -569,13 +580,31 @@ func (j *Job) launchTxn(binlog *festruct.TBinlog) error {
 		return xerror.Errorf(xerror.Normal, "launch txn but binlog type: %v is not a UPSERT", binlog.GetType())
 	}
 
+	commitSeq := binlog.GetCommitSeq()
+	binlogType := binlog.GetType()
+	if j.shouldSilentlySkipBinlog(binlog) {
+		if data, ok := j.progress.InMemoryData.(*PipelineInMemoryData); ok && data != nil && len(data.RunningTxnList) > 0 {
+			return xerror.Errorf(xerror.Normal, "cannot silently skip binlog %d while %d txns are in flight", commitSeq, len(data.RunningTxnList))
+		}
+		log.Warnf("silently skip binlog %d by user, binlog type: %s, binlog data: %s",
+			commitSeq, binlogType, binlog.GetData())
+		j.progress.CommitSeq = commitSeq
+		j.progress.LastCommitSeq = commitSeq
+		j.afterHandleBinlog(commitSeq)
+		j.progress.DoneSubCheckpoint(CommitPipeline, j.progress.InMemoryData)
+		j.clearSkipBinlog()
+		if err := j.lockBinlog(j.progress.PrevCommitSeq); err != nil {
+			return err
+		}
+		j.updateJobStatus()
+		return nil
+	}
+
 	if utils.HasJobFailpoint(j.Name, "handle_binlog_failed") {
 		log.Warnf("fail to handle binlog by failpoint, binlog type: %s, binlog data: %s", festruct.TBinlogType_UPSERT, binlog.GetData())
 		return xerror.Errorf(xerror.Normal, "fail to handle binlog by failpoint")
 	}
 
-	commitSeq := binlog.GetCommitSeq()
-	binlogType := binlog.GetType()
 	log.Debugf("binlog type: %s, commit seq: %d, binlog data: %s", binlogType, commitSeq, binlog.GetData())
 
 	ctx, err := j.buildTxnContextWithRetry(binlog)
