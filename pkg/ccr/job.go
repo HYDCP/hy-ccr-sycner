@@ -207,6 +207,8 @@ type JobExtra struct {
 	// The dropped indexes, is used to avoid the parallel execution of drop index and upsert.
 	// It does not need to be persisted and falls back to fullsync after restart.
 	DroppedIndexes map[int64]any
+	// Track the safe-eviction commit seq for each cached dropped index; don't need to persist.
+	droppedIndexSeqs map[int64]int64
 
 	// A counter and a channel used to signal the job routine to release the lock.
 	InterruptSignal int32    `json:"-"`
@@ -1253,6 +1255,9 @@ func (j *Job) fullSync() error {
 		j.releasePermit()
 	} else {
 		j.clearBinlogGapIfFullSynced()
+		if j.isIncrementalSync() {
+			j.pruneDroppedBinlogState(j.safeDroppedBinlogCommitSeq())
+		}
 	}
 	return err
 }
@@ -2229,6 +2234,7 @@ func (j *Job) handleUpsert(binlog *festruct.TBinlog) error {
 			j.progress.Persist()
 		}
 		j.progress.Done()
+		j.pruneDroppedBinlogState(j.safeDroppedBinlogCommitSeq())
 	}
 
 	dest := &j.Dest
@@ -4239,6 +4245,7 @@ func (j *Job) handleBinlog(binlog *festruct.TBinlog) (error, bool) {
 	if !j.progress.IsDone() {
 		j.progress.Done()
 	}
+	j.pruneDroppedBinlogState(j.safeDroppedBinlogCommitSeq())
 
 	// release the binlogs before PrevCommitSeq.
 	if err := j.lockBinlog(j.progress.PrevCommitSeq); err != nil {
@@ -5770,6 +5777,58 @@ func (j *Job) GetSpecifiedBinlog(commitSeq int64) (*festruct.TBinlog, error) {
 	}
 	j.Extra.CachedBinlogs[commitSeq] = binlog
 	return binlog, nil
+}
+
+func (j *Job) recordDroppedIndex(indexId, expireSeq int64) {
+	if j.Extra.DroppedIndexes == nil {
+		j.Extra.DroppedIndexes = make(map[int64]any)
+	}
+	j.Extra.DroppedIndexes[indexId] = struct{}{}
+	if j.Extra.droppedIndexSeqs == nil {
+		j.Extra.droppedIndexSeqs = make(map[int64]int64)
+	}
+	if prev, ok := j.Extra.droppedIndexSeqs[indexId]; !ok || expireSeq > prev {
+		j.Extra.droppedIndexSeqs[indexId] = expireSeq
+	}
+}
+
+func (j *Job) safeDroppedBinlogCommitSeq() int64 {
+	if j.progress == nil {
+		return 0
+	}
+	safeSeq := j.progress.PrevCommitSeq
+	if j.progress.SubSyncState != Done {
+		if data, ok := j.progress.InMemoryData.(*PipelineInMemoryData); ok && data != nil {
+			for _, txn := range data.RunningTxnList {
+				if txn != nil && txn.CommitSeq-1 < safeSeq {
+					safeSeq = txn.CommitSeq - 1
+				}
+			}
+		}
+	}
+	return safeSeq
+}
+
+func (j *Job) pruneDroppedBinlogState(safeCommitSeq int64) {
+	if safeCommitSeq <= 0 {
+		return
+	}
+	for commitSeq := range j.Extra.CachedBinlogs {
+		if commitSeq <= safeCommitSeq {
+			delete(j.Extra.CachedBinlogs, commitSeq)
+		}
+	}
+	for commitSeq := range j.Extra.AppliedBinlogs {
+		if commitSeq <= safeCommitSeq {
+			delete(j.Extra.AppliedBinlogs, commitSeq)
+		}
+	}
+	for indexId, expireSeq := range j.Extra.droppedIndexSeqs {
+		if expireSeq <= safeCommitSeq {
+			delete(j.Extra.droppedIndexSeqs, indexId)
+			delete(j.Extra.DroppedIndexes, indexId)
+		}
+	}
 }
 
 func (j *Job) lockBinlog(lockCommitSeq int64) error {
