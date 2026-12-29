@@ -117,17 +117,19 @@ func (c *JobCollector) updateMetrics() error {
 
 		srcSpec := &jobInfo.Src
 		commitSeq := jobProgress.CommitSeq
-		lag, interval, nextTimestampMs, err := c.getJobLag(srcSpec, commitSeq)
+		sample, err := c.getJobLag(srcSpec, commitSeq)
 		if err != nil {
 			log.Warnf("get job %s lag failed: %+v", jobName, err)
 			keepLastLag(jobName, err)
 			continue
 		}
 
-		xmetrics.UpdateJobLag(jobName, lag, interval)
+		xmetrics.UpdateJobLag(jobName, sample.lag, sample.interval)
 		lags[jobName] = ccr.JobLag{
-			Lag:                   lag,
-			NextBinlogTimestampMs: nextTimestampMs,
+			Lag:                   sample.lag,
+			NextCommitSeq:         sample.nextCommitSeq,
+			NextBinlogTimestampMs: sample.nextTimestampMs,
+			LastBinlogTimestampMs: sample.lastTimestampMs,
 			CommitSeq:             commitSeq,
 			ComputedAt:            time.Now().UnixMilli(),
 		}
@@ -171,30 +173,45 @@ func loadJobInfo(jobName string, db storage.DB) (*ccr.Job, error) {
 	return &job, nil
 }
 
+type jobLagSample struct {
+	lag             int64
+	interval        float64
+	nextCommitSeq   int64
+	nextTimestampMs int64
+	lastTimestampMs int64
+}
+
 // getJobLag returns the lag, the seconds between the next and the last binlog,
-// and the timestamp (ms) of the next binlog to sync (<= 0 when unknown).
-func (c *JobCollector) getJobLag(spec *base.Spec, commitSeq int64) (int64, float64, int64, error) {
+// the next commit seq, and the next/last binlog timestamps in ms (<= 0 when unknown).
+func (c *JobCollector) getJobLag(spec *base.Spec, commitSeq int64) (jobLagSample, error) {
 	feRpc, err := c.factory.NewFeRpc(spec)
 	if err != nil {
-		return 0, 0, 0, xerror.Wrapf(err, xerror.Normal, "new fe rpc failed")
+		return jobLagSample{}, xerror.Wrapf(err, xerror.Normal, "new fe rpc failed")
 	}
 
 	resp, err := feRpc.GetBinlogLag(spec, commitSeq)
 	if err != nil {
-		return 0, 0, 0, xerror.Wrapf(err, xerror.Normal, "rpc get bin log failed")
+		return jobLagSample{}, xerror.Wrapf(err, xerror.Normal, "rpc get bin log failed")
 	}
 
 	if status := resp.GetStatus(); status.GetStatusCode() != tstatus.TStatusCode_OK {
-		return 0, 0, 0, xerror.Errorf(xerror.Normal, "get binlog lag failed, status: %s",
+		return jobLagSample{}, xerror.Errorf(xerror.Normal, "get binlog lag failed, status: %s",
 			utils.FirstOr(status.GetErrorMsgs(), status.GetStatusCode().String()))
 	}
 
 	lag := resp.GetLag()
+	nextCommitSeq := resp.GetNextCommitSeq()
 	nextTimestampMs := resp.GetNextBinlogTimestamp()
 	lastTimestampMs := resp.GetLastBinlogTimestamp()
 	intervals := float64(lastTimestampMs-nextTimestampMs) / 1000.0
 	if intervals <= 0 || lag <= 0 {
 		intervals = 0
 	}
-	return lag, intervals, nextTimestampMs, nil
+	return jobLagSample{
+		lag:             lag,
+		interval:        intervals,
+		nextCommitSeq:   nextCommitSeq,
+		nextTimestampMs: nextTimestampMs,
+		lastTimestampMs: lastTimestampMs,
+	}, nil
 }

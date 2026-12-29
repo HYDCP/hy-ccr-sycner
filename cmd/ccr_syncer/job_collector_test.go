@@ -163,9 +163,14 @@ func TestJobCollectorUpdateMetrics(t *testing.T) {
 func jobCollectorLagResponse(lag, intervalMs int64) *frontendservice.TGetBinlogLagResult_ {
 	nextTimestamp := int64(1000)
 	lastTimestamp := nextTimestamp + intervalMs
+	var nextCommitSeq int64
+	if lag > 0 {
+		nextCommitSeq = 100 + lag
+	}
 	return &frontendservice.TGetBinlogLagResult_{
 		Status:              &tstatus.TStatus{StatusCode: tstatus.TStatusCode_OK},
 		Lag:                 &lag,
+		NextCommitSeq:       &nextCommitSeq,
 		NextBinlogTimestamp: &nextTimestamp,
 		LastBinlogTimestamp: &lastTimestamp,
 	}
@@ -270,16 +275,22 @@ func TestJobCollectorPublishesWholeLagSnapshots(t *testing.T) {
 	require.Len(t, first.Jobs, 3)
 	okLag := first.Jobs[prefix+"ok"]
 	require.Equal(t, int64(5), okLag.Lag)
+	require.Equal(t, int64(105), okLag.NextCommitSeq)
 	require.Equal(t, int64(1000), okLag.NextBinlogTimestampMs)
+	require.Equal(t, int64(3000), okLag.LastBinlogTimestampMs)
 	require.Equal(t, int64(100), okLag.CommitSeq)
 	require.GreaterOrEqual(t, okLag.ComputedAt, before)
 	require.Empty(t, okLag.Error)
 	firstFlaky := first.Jobs[prefix+"flaky"]
+	require.Equal(t, int64(106), firstFlaky.NextCommitSeq)
+	require.Equal(t, int64(4000), firstFlaky.LastBinlogTimestampMs)
 
-	// Round 2: the flaky lag RPC fails, gone is no longer on this syncer, and
-	// the info of a new job cannot be loaded.
+	// Round 2: ok is caught up (next_commit_seq=0, last_binlog_timestamp=-1),
+	// the flaky lag RPC fails (keeping previous position values with lag_error),
+	// gone is no longer on this syncer, and the info of a new job cannot be loaded.
 	fe.lags["ok"] = jobCollectorLagResponse(0, 0)
 	fe.lags["ok"].NextBinlogTimestamp = func() *int64 { v := int64(-1); return &v }()
+	fe.lags["ok"].LastBinlogTimestamp = func() *int64 { v := int64(-1); return &v }()
 	delete(fe.lags, "flaky")
 	db.jobs = []string{prefix + "ok", prefix + "flaky", prefix + "new"}
 	require.NoError(t, collector.updateMetrics())
@@ -287,13 +298,20 @@ func TestJobCollectorPublishesWholeLagSnapshots(t *testing.T) {
 	second := published[1]
 	require.Len(t, second.Jobs, 3)
 	require.Equal(t, int64(0), second.Jobs[prefix+"ok"].Lag)
+	require.Equal(t, int64(0), second.Jobs[prefix+"ok"].NextCommitSeq)
 	require.Equal(t, int64(-1), second.Jobs[prefix+"ok"].NextBinlogTimestampMs)
+	require.Equal(t, int64(-1), second.Jobs[prefix+"ok"].LastBinlogTimestampMs)
 	flaky := second.Jobs[prefix+"flaky"]
 	require.Equal(t, firstFlaky.Lag, flaky.Lag)
+	require.Equal(t, firstFlaky.NextCommitSeq, flaky.NextCommitSeq)
+	require.Equal(t, firstFlaky.NextBinlogTimestampMs, flaky.NextBinlogTimestampMs)
+	require.Equal(t, firstFlaky.LastBinlogTimestampMs, flaky.LastBinlogTimestampMs)
 	require.Equal(t, firstFlaky.ComputedAt, flaky.ComputedAt)
 	require.Contains(t, flaky.Error, "lag RPC failed")
 	newJob := second.Jobs[prefix+"new"]
 	require.Zero(t, newJob.ComputedAt)
+	require.Zero(t, newJob.NextCommitSeq)
+	require.Zero(t, newJob.LastBinlogTimestampMs)
 	require.Contains(t, newJob.Error, "job info not found")
 	require.NotContains(t, second.Jobs, prefix+"gone")
 

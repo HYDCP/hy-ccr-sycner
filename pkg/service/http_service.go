@@ -92,8 +92,9 @@ type HttpService struct {
 	hostInfo  string
 	startTime time.Time
 
-	db         storage.DB
-	jobManager *ccr.JobManager
+	db          storage.DB
+	jobManager  *ccr.JobManager
+	jobLagsJobs func() []*ccr.Job // optional override for tests; nil uses jobManager.JobsView()
 }
 
 func NewHttpServer(host string, port int, db storage.DB, jobManager *ccr.JobManager) *HttpService {
@@ -407,10 +408,14 @@ func (s *HttpService) jobLagsHandler(w http.ResponseWriter, r *http.Request) {
 		Jobs              []ccr.JobLagEntry `json:"jobs"`
 	}
 	snapshot := s.jobManager.JobLagSnapshot()
+	jobsView := s.jobManager.JobsView()
+	if s.jobLagsJobs != nil {
+		jobsView = s.jobLagsJobs()
+	}
 	res := &result{
 		defaultResult:     newSuccessResult(),
 		CollectIntervalMs: ccr.JobLagCollectInterval.Milliseconds(),
-		Jobs:              ccr.BuildJobLagEntries(s.jobManager.JobsView(), snapshot),
+		Jobs:              ccr.BuildJobLagEntries(jobsView, snapshot),
 	}
 	if snapshot != nil {
 		res.SnapshotAt = &snapshot.GeneratedAt

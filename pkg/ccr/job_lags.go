@@ -32,7 +32,9 @@ const (
 // the commit seq persisted in the job progress, as /get_lag does.
 type JobLag struct {
 	Lag                   int64
-	NextBinlogTimestampMs int64 // the oldest unsynced binlog, 0 when unknown
+	NextCommitSeq         int64 // 0 when caught up (no pending binlog)
+	NextBinlogTimestampMs int64 // the oldest unsynced binlog, <= 0 when unknown
+	LastBinlogTimestampMs int64 // the latest source binlog, <= 0 when unknown
 	CommitSeq             int64
 	ComputedAt            int64  // unix ms, 0 when never computed
 	Error                 string // why the latest round failed, the other fields are from the last success
@@ -50,7 +52,9 @@ type JobLagSnapshot struct {
 type JobLagEntry struct {
 	Name                  string `json:"name"`
 	Lag                   *int64 `json:"lag"`
+	NextCommitSeq         *int64 `json:"next_commit_seq,omitempty"`
 	NextBinlogTimestampMs *int64 `json:"next_binlog_timestamp_ms"`
+	LastBinlogTimestampMs *int64 `json:"last_binlog_timestamp_ms,omitempty"`
 	CommitSeq             *int64 `json:"commit_seq"`
 	ComputedAt            *int64 `json:"computed_at"`
 	LagError              string `json:"lag_error,omitempty"`
@@ -80,8 +84,12 @@ func BuildJobLagEntries(jobs []*Job, snapshot *JobLagSnapshot) []JobLagEntry {
 			if lag, ok := snapshot.Jobs[job.Name]; ok {
 				if lag.ComputedAt != 0 {
 					entry.Lag, entry.CommitSeq, entry.ComputedAt = &lag.Lag, &lag.CommitSeq, &lag.ComputedAt
+					entry.NextCommitSeq = &lag.NextCommitSeq
 					if lag.NextBinlogTimestampMs > 0 {
 						entry.NextBinlogTimestampMs = &lag.NextBinlogTimestampMs
+					}
+					if lag.LastBinlogTimestampMs > 0 {
+						entry.LastBinlogTimestampMs = &lag.LastBinlogTimestampMs
 					}
 				}
 				entry.LagError = truncateChars(lag.Error, jobLagsMessageMaxChars)

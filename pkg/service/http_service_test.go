@@ -223,9 +223,112 @@ func TestJobLagsHandler(t *testing.T) {
 		"success": true, "snapshot_at": nil, "collect_interval_ms": float64(10000), "jobs": []any{},
 	}, body)
 
-	jobManager.PublishJobLagSnapshot(&ccr.JobLagSnapshot{GeneratedAt: 1234, Jobs: map[string]ccr.JobLag{}})
-	_, body = get(http.MethodGet)
+	jobsList := []*ccr.Job{
+		{Name: "a_backlog"},
+		{Name: "b_caught_up_no_last_ts"},
+		{Name: "c_caught_up_with_last_ts"},
+		{Name: "d_lag_err"},
+		{Name: "e_never_compute"},
+	}
+	service.jobLagsJobs = func() []*ccr.Job { return jobsList }
+
+	// Before any snapshot is published, optional position fields are omitted.
+	code, body = get(http.MethodGet)
+	require.Equal(t, http.StatusOK, code)
+	initialJobs := body["jobs"].([]any)
+	require.Len(t, initialJobs, 5)
+	for _, item := range initialJobs {
+		entry := item.(map[string]any)
+		_, hasNext := entry["next_commit_seq"]
+		_, hasLastTs := entry["last_binlog_timestamp_ms"]
+		require.False(t, hasNext)
+		require.False(t, hasLastTs)
+	}
+
+	jobManager.PublishJobLagSnapshot(&ccr.JobLagSnapshot{
+		GeneratedAt: 1234,
+		Jobs: map[string]ccr.JobLag{
+			"a_backlog": {
+				Lag:                   4,
+				NextCommitSeq:         105,
+				NextBinlogTimestampMs: 1100,
+				LastBinlogTimestampMs: 1200,
+				CommitSeq:             101,
+				ComputedAt:            1230,
+			},
+			"b_caught_up_no_last_ts": {
+				Lag:                   0,
+				NextCommitSeq:         0,
+				NextBinlogTimestampMs: -1,
+				LastBinlogTimestampMs: -1,
+				CommitSeq:             200,
+				ComputedAt:            1231,
+			},
+			"c_caught_up_with_last_ts": {
+				Lag:                   0,
+				NextCommitSeq:         0,
+				NextBinlogTimestampMs: -1,
+				LastBinlogTimestampMs: 1220,
+				CommitSeq:             201,
+				ComputedAt:            1232,
+			},
+			"d_lag_err": {
+				Lag:                   2,
+				NextCommitSeq:         305,
+				NextBinlogTimestampMs: 900,
+				LastBinlogTimestampMs: 950,
+				CommitSeq:             303,
+				ComputedAt:            1000,
+				Error:                 "rpc get bin log failed",
+			},
+			"e_never_compute": {
+				Error: "get binlog lag failed, status: BINLOG_NOT_FOUND_DB",
+			},
+		},
+	})
+	code, body = get(http.MethodGet)
+	require.Equal(t, http.StatusOK, code)
 	require.Equal(t, float64(1234), body["snapshot_at"])
+	jobs := body["jobs"].([]any)
+	require.Len(t, jobs, 5)
+
+	backlog := jobs[0].(map[string]any)
+	require.Equal(t, "a_backlog", backlog["name"])
+	require.Equal(t, float64(4), backlog["lag"])
+	require.Equal(t, float64(105), backlog["next_commit_seq"])
+	require.Equal(t, float64(1100), backlog["next_binlog_timestamp_ms"])
+	require.Equal(t, float64(1200), backlog["last_binlog_timestamp_ms"])
+
+	caughtUpNoLast := jobs[1].(map[string]any)
+	require.Equal(t, "b_caught_up_no_last_ts", caughtUpNoLast["name"])
+	require.Equal(t, float64(0), caughtUpNoLast["lag"])
+	nextSeq, hasNext := caughtUpNoLast["next_commit_seq"]
+	require.True(t, hasNext)
+	require.Equal(t, float64(0), nextSeq)
+	require.Nil(t, caughtUpNoLast["next_binlog_timestamp_ms"])
+	_, hasLastTs := caughtUpNoLast["last_binlog_timestamp_ms"]
+	require.False(t, hasLastTs)
+
+	caughtUpWithLast := jobs[2].(map[string]any)
+	require.Equal(t, "c_caught_up_with_last_ts", caughtUpWithLast["name"])
+	nextSeq, hasNext = caughtUpWithLast["next_commit_seq"]
+	require.True(t, hasNext)
+	require.Equal(t, float64(0), nextSeq)
+	require.Equal(t, float64(1220), caughtUpWithLast["last_binlog_timestamp_ms"])
+
+	lagErr := jobs[3].(map[string]any)
+	require.Equal(t, "d_lag_err", lagErr["name"])
+	require.Equal(t, "rpc get bin log failed", lagErr["lag_error"])
+	require.Equal(t, float64(305), lagErr["next_commit_seq"])
+	require.Equal(t, float64(950), lagErr["last_binlog_timestamp_ms"])
+
+	neverComputed := jobs[4].(map[string]any)
+	require.Equal(t, "e_never_compute", neverComputed["name"])
+	require.Equal(t, "get binlog lag failed, status: BINLOG_NOT_FOUND_DB", neverComputed["lag_error"])
+	_, hasNext = neverComputed["next_commit_seq"]
+	_, hasLastTs = neverComputed["last_binlog_timestamp_ms"]
+	require.False(t, hasNext)
+	require.False(t, hasLastTs)
 
 	// Turning the feature flag off makes the platform fall back to /get_lag.
 	featureJobLags = false
