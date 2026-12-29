@@ -209,7 +209,8 @@ func (j *Job) cleanupCreateAliases() {
 	remaining := make([]PendingCreate, 0, len(pending))
 	for _, p := range pending {
 		if err := j.cleanupCreateAlias(p); err != nil {
-			log.Warnf("job %s retaining CREATE cleanup for %q (source %d, commit %d, expected id %d): %v", j.Name, p.Alias, p.SrcID, p.CommitSeq, p.DestID, err)
+			log.Warnf("job %s retaining CREATE cleanup for %q (target %q, source %d, commit %d, expected id %d): %v",
+				j.Name, p.Alias, p.Name, p.SrcID, p.CommitSeq, p.DestID, err)
 			remaining = append(remaining, p)
 		}
 	}
@@ -219,23 +220,85 @@ func (j *Job) cleanupCreateAliases() {
 	}
 }
 
+func findLiveTableByName(tables map[int64]*TableMeta, tableName string, caseInsensitive bool) (int64, *TableMeta, bool) {
+	var ciID int64
+	var ciTable *TableMeta
+	for id, tbl := range tables {
+		if tbl == nil {
+			continue
+		}
+		if tbl.Name == tableName {
+			return id, tbl, true
+		}
+		if caseInsensitive && ciTable == nil && strings.EqualFold(tbl.Name, tableName) {
+			ciID = id
+			ciTable = tbl
+		}
+	}
+	if ciTable != nil {
+		return ciID, ciTable, true
+	}
+	return 0, nil, false
+}
+
 func (j *Job) cleanupCreateAlias(p PendingCreate) error {
 	if !createAliasPattern.MatchString(p.Alias) || p.Alias == p.Name {
 		return fmt.Errorf("invalid CREATE alias")
 	}
-	id, name, found, err := j.findLiveDestTableByName(p.Alias)
-	if err != nil || !found {
+	caseInsensitive, err := j.isDestTableNameCaseInsensitive()
+	if err != nil {
 		return err
 	}
-	// A lost CREATE reply can leave only the random name. Never infer a
-	// destructive operation's authorization from a name observed after the fact.
-	if p.DestID <= 0 || id != p.DestID || name != p.Alias {
-		return fmt.Errorf("cannot verify ownership of %q (live id %d); manual review required", name, id)
+	tables, err := j.destMeta.GetTables()
+	if err != nil {
+		return err
 	}
-	if _, active := j.findManagedSrcTableByDestId(id); active {
-		return fmt.Errorf("table %d is in the active mapping", id)
+	if id, aliasTable, found := findLiveTableByName(tables, p.Alias, caseInsensitive); found {
+		// A lost CREATE reply can leave only the random name. Never infer a
+		// destructive operation's authorization from a name observed after the fact.
+		if p.DestID <= 0 || id != p.DestID || aliasTable.Id != p.DestID || aliasTable.Name != p.Alias {
+			return fmt.Errorf("cannot verify ownership of %q (live id %d); manual review required", aliasTable.Name, id)
+		}
+		if aliasTable.Type != record.TableTypeOlap {
+			return fmt.Errorf("refuse to drop CREATE alias %q (live id %d) of unexpected type %q; manual review required", aliasTable.Name, id, aliasTable.Type)
+		}
+		if _, active := j.findManagedSrcTableByDestId(id); active {
+			return fmt.Errorf("table %d is in the active mapping", id)
+		}
+		if err := j.IDest.DropTable(aliasTable.Name, false); err != nil {
+			return err
+		}
+		j.destMeta.ClearTablesCache()
+		return nil
 	}
-	if err := j.IDest.DropTable(name, false); err != nil {
+	// Alias is absent. Without a persisted DestID, CREATE never reached RENAME
+	// to publish the public name, so no published table can belong to this record.
+	if p.DestID <= 0 {
+		return nil
+	}
+	// A lost RENAME reply before snapshot takeover can leave the published table
+	// at its recorded public name with the persisted DestID.
+	actual, exists := tables[p.DestID]
+	if !exists {
+		return nil
+	}
+	if actual == nil || actual.Id != p.DestID || actual.Name == "" {
+		return fmt.Errorf("invalid metadata for published CREATE cleanup of dest id %d; manual review required", p.DestID)
+	}
+	if _, active := j.findManagedSrcTableByDestId(p.DestID); active {
+		return nil
+	}
+	if actual.Type != record.TableTypeOlap {
+		return fmt.Errorf("refuse to drop published CREATE object %q (live id %d) of unexpected type %q; manual review required", actual.Name, actual.Id, actual.Type)
+	}
+	if p.Name == "" {
+		return fmt.Errorf("cannot verify ownership of published CREATE object %q (live id %d): missing recorded name; manual review required", actual.Name, actual.Id)
+	}
+	nameMatches := actual.Name == p.Name || (caseInsensitive && strings.EqualFold(actual.Name, p.Name))
+	if !nameMatches {
+		return fmt.Errorf("cannot verify ownership of published CREATE object %q (live id %d, expected name %q); manual review required", actual.Name, actual.Id, p.Name)
+	}
+	if err := j.IDest.DropTable(actual.Name, false); err != nil {
 		return err
 	}
 	j.destMeta.ClearTablesCache()
