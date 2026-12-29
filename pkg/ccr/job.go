@@ -5626,34 +5626,34 @@ func (j *Job) Status() *JobStatus {
 	}
 }
 
+func applyHostMappingUpdate(current, delta map[string]string) map[string]string {
+	if current == nil && len(delta) == 0 {
+		return nil
+	}
+	next := make(map[string]string, len(current)+len(delta))
+	for k, v := range current {
+		next[k] = v
+	}
+	for private, public := range delta {
+		if public == "" {
+			delete(next, private)
+		} else {
+			next[private] = public
+		}
+	}
+	return next
+}
+
 func (j *Job) UpdateHostMapping(srcHostMaps, destHostMaps map[string]string) error {
 	defer j.raiseInterruptSignal()()
 	j.lock.Lock()
 	defer j.lock.Unlock()
 
 	oldSrcHostMapping := j.Src.HostMapping
-	if j.Src.HostMapping == nil {
-		j.Src.HostMapping = make(map[string]string)
-	}
-	for private, public := range srcHostMaps {
-		if public == "" {
-			delete(j.Src.HostMapping, private)
-		} else {
-			j.Src.HostMapping[private] = public
-		}
-	}
-
 	oldDestHostMapping := j.Dest.HostMapping
-	if j.Dest.HostMapping == nil {
-		j.Dest.HostMapping = make(map[string]string)
-	}
-	for private, public := range destHostMaps {
-		if public == "" {
-			delete(j.Dest.HostMapping, private)
-		} else {
-			j.Dest.HostMapping[private] = public
-		}
-	}
+
+	j.Src.HostMapping = applyHostMappingUpdate(oldSrcHostMapping, srcHostMaps)
+	j.Dest.HostMapping = applyHostMappingUpdate(oldDestHostMapping, destHostMaps)
 
 	if err := j.persistJob(); err != nil {
 		j.Src.HostMapping = oldSrcHostMapping

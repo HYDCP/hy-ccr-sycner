@@ -49,6 +49,15 @@ var (
 
 var ErrFeNotMasterCompatible = xerror.NewWithoutStack(xerror.FE, "not master compatible")
 
+const (
+	maxFeMasterRedirects = 10
+)
+
+var (
+	feRetryBaseDelay = 100 * time.Millisecond
+	feRetryMaxDelay  = 1 * time.Second
+)
+
 func init() {
 	flag.StringVar(&localRepoName, "local_repo_name", "", "local_repo_name")
 	flag.DurationVar(&commitTxnTimeout, "commit_txn_timeout", 33*time.Second, "commmit_txn_timeout")
@@ -123,6 +132,7 @@ type IFeRpc interface {
 
 type FeRpc struct {
 	spec          *base.Spec
+	hostMapping   map[string]string
 	masterClient  IFeRpc
 	clients       map[string]IFeRpc
 	cachedFeAddrs map[string]bool
@@ -155,8 +165,14 @@ func NewFeRpc(spec *base.Spec) (*FeRpc, error) {
 		cachedFeAddrs[addr] = true
 	}
 
+	var hostMapping map[string]string
+	if len(spec.HostMapping) > 0 {
+		hostMapping = utils.CopyMap(spec.HostMapping)
+	}
+
 	return &FeRpc{
 		spec:          spec,
+		hostMapping:   hostMapping,
 		masterClient:  client,
 		clients:       clients,
 		cachedFeAddrs: cachedFeAddrs,
@@ -230,10 +246,28 @@ func (rpc *FeRpc) getCacheFeAddrs() map[string]bool {
 	return utils.CopyMap(rpc.cachedFeAddrs)
 }
 
+func (rpc *FeRpc) resolveHostMapping(callSpec *base.Spec) map[string]string {
+	if callSpec != nil && len(callSpec.HostMapping) > 0 {
+		return callSpec.HostMapping
+	}
+	if len(rpc.hostMapping) > 0 {
+		return rpc.hostMapping
+	}
+	if rpc.spec != nil && len(rpc.spec.HostMapping) > 0 {
+		return rpc.spec.HostMapping
+	}
+	return nil
+}
+
 type retryWithMasterRedirectAndCachedClientsRpc struct {
 	rpc            *FeRpc
+	spec           *base.Spec
 	caller         callerType
 	notriedClients map[string]IFeRpc
+	redirectCount  int
+	attemptCount   int
+	maxAttempts    int
+	delayCount     int
 }
 
 type call0Result struct {
@@ -273,12 +307,13 @@ func (r *retryWithMasterRedirectAndCachedClientsRpc) call0(masterClient IFeRpc) 
 		}
 	}
 
-	// NOT_MASTER without master address. The FE omits the address when it does not know
-	// the master yet, eg: a follower which is not ready (master election in progress, meta
-	// out of date), or a new master which has not finished the transfer. It is a transient
-	// state, so the error must be recoverable: a panic error would stop the job forever,
-	// even after the FE is ready again.
-	if !resp.IsSetMasterAddress() {
+	// NOT_MASTER without a valid master address. The FE omits the address (or returns an
+	// empty host/port) when it does not know the master yet, eg: a follower which is not
+	// ready (master election in progress, meta out of date), or a new master which has not
+	// finished the transfer. It is a transient state, so the error must be recoverable:
+	// a panic error would stop the job forever, even after the FE is ready again.
+	masterAddr := resp.GetMasterAddress()
+	if !resp.IsSetMasterAddress() || masterAddr == nil || strings.TrimSpace(masterAddr.Hostname) == "" || masterAddr.Port <= 0 {
 		err = xerror.XWrapf(ErrFeNotMasterCompatible, "fe addr [%s]", masterClient.Address())
 		return &call0Result{
 			canUseNextAddr: true,
@@ -287,13 +322,13 @@ func (r *retryWithMasterRedirectAndCachedClientsRpc) call0(masterClient IFeRpc) 
 	}
 
 	// switch to master
-	masterAddr := resp.GetMasterAddress()
 	err = xerror.Errorf(xerror.FE, "addr [%s] is not master", masterAddr)
 
 	// convert private ip to public ip, if need
 	hostname := masterAddr.Hostname
-	if r.rpc.spec.HostMapping != nil {
-		if host, ok := r.rpc.spec.HostMapping[hostname]; ok {
+	hostMapping := r.rpc.resolveHostMapping(r.spec)
+	if len(hostMapping) > 0 {
+		if host, ok := hostMapping[hostname]; ok {
 			hostname = host
 		} else {
 			return &call0Result{
@@ -322,7 +357,8 @@ const (
 
 func (r *retryWithMasterRedirectAndCachedClientsRpc) call() (RetryCall, resultType, error) {
 	rpc := r.rpc
-	masterClient := rpc.masterClient
+	masterClient := rpc.getMasterClient()
+	r.attemptCount++
 
 	// Step 1: try master
 	result := r.call0(masterClient)
@@ -339,24 +375,39 @@ func (r *retryWithMasterRedirectAndCachedClientsRpc) call() (RetryCall, resultTy
 	// Step 3: if set master addr, redirect to master
 	// redirect to master
 	if result.masterAddr != "" {
-		masterAddr := result.masterAddr
-		log.Infof("switch to master %s", masterAddr)
+		r.redirectCount++
+		if r.redirectCount > maxFeMasterRedirects || (r.maxAttempts > 0 && r.attemptCount >= r.maxAttempts) {
+			return RetryCallNone, nil, xerror.Wrapf(result.err, xerror.FE,
+				"master redirect exceeded max attempts (%d), last target [%s]", maxFeMasterRedirects, result.masterAddr)
+		}
 
-		var err error
+		masterAddr := result.masterAddr
+		log.Infof("switch to master %s (redirect %d/%d)", masterAddr, r.redirectCount, maxFeMasterRedirects)
+
+		var (
+			nextClient IFeRpc
+			err        error
+		)
 		client, ok := rpc.getClient(masterAddr)
 		if ok {
-			masterClient = client
+			nextClient = client
 		} else {
-			masterClient, err = newSingleFeClient(masterAddr)
+			nextClient, err = newSingleFeClient(masterAddr)
 			if err != nil {
 				return RetryCallNone, nil, xerror.Wrapf(err, xerror.RPC, "NewFeClient [%s] error: %v", masterAddr, err)
 			}
 		}
-		rpc.updateMasterClient(masterClient)
-		return RetryCallImmediate, nil, nil
+		rpc.updateMasterClient(nextClient)
+		if r.redirectCount == 1 && masterAddr != masterClient.Address() {
+			return RetryCallImmediate, nil, nil
+		}
+		return RetryCallDelayed, nil, nil
 	}
 
 	// Step 4: try all cached fe clients
+	if r.maxAttempts > 0 && r.attemptCount >= r.maxAttempts {
+		return RetryCallNone, nil, result.err
+	}
 	if r.notriedClients == nil {
 		r.notriedClients = rpc.getClients()
 	}
@@ -374,10 +425,16 @@ func (r *retryWithMasterRedirectAndCachedClientsRpc) call() (RetryCall, resultTy
 	return RetryCallDelayed, nil, nil
 }
 
-func (rpc *FeRpc) callWithMasterRedirect(caller callerType) (resultType, error) {
+func (rpc *FeRpc) callWithMasterRedirect(spec *base.Spec, caller callerType) (resultType, error) {
+	clientsCount := len(rpc.getClients())
+	if clientsCount < 1 {
+		clientsCount = 1
+	}
 	r := &retryWithMasterRedirectAndCachedClientsRpc{
-		rpc:    rpc,
-		caller: caller,
+		rpc:         rpc,
+		spec:        spec,
+		caller:      caller,
+		maxAttempts: clientsCount + maxFeMasterRedirects + 1,
 	}
 	for {
 		retryCall, resultType, err := r.call()
@@ -390,7 +447,16 @@ func (rpc *FeRpc) callWithMasterRedirect(caller callerType) (resultType, error) 
 		case RetryCallImmediate:
 			continue
 		case RetryCallDelayed:
-			time.Sleep(100 * time.Millisecond) // TODO: support exponential backoff
+			shift := r.delayCount
+			if shift > 6 {
+				shift = 6
+			}
+			delay := feRetryBaseDelay << shift
+			if delay <= 0 || delay > feRetryMaxDelay {
+				delay = feRetryMaxDelay
+			}
+			r.delayCount++
+			time.Sleep(delay)
 			continue
 		default:
 			panic("unknown retry call")
@@ -411,7 +477,7 @@ func (rpc *FeRpc) BeginTransaction(spec *base.Spec, label string, tableIds []int
 	caller := func(client IFeRpc) (resultType, error) {
 		return client.BeginTransaction(spec, label, tableIds)
 	}
-	result, err := rpc.callWithMasterRedirect(caller)
+	result, err := rpc.callWithMasterRedirect(spec, caller)
 	return convertResult[festruct.TBeginTxnResult_](result, err)
 }
 
@@ -420,7 +486,7 @@ func (rpc *FeRpc) BeginTransactionForTxnInsert(spec *base.Spec, label string, ta
 	caller := func(client IFeRpc) (resultType, error) {
 		return client.BeginTransactionForTxnInsert(spec, label, tableIds, stidNum)
 	}
-	result, err := rpc.callWithMasterRedirect(caller)
+	result, err := rpc.callWithMasterRedirect(spec, caller)
 	return convertResult[festruct.TBeginTxnResult_](result, err)
 }
 
@@ -429,7 +495,7 @@ func (rpc *FeRpc) CommitTransaction(spec *base.Spec, txnId int64, commitInfos []
 	caller := func(client IFeRpc) (resultType, error) {
 		return client.CommitTransaction(spec, txnId, commitInfos, onlyCommit, sources...)
 	}
-	result, err := rpc.callWithMasterRedirect(caller)
+	result, err := rpc.callWithMasterRedirect(spec, caller)
 	return convertResult[festruct.TCommitTxnResult_](result, err)
 }
 
@@ -438,7 +504,7 @@ func (rpc *FeRpc) CommitTransactionForTxnInsert(spec *base.Spec, txnId int64, is
 	caller := func(client IFeRpc) (resultType, error) {
 		return client.CommitTransactionForTxnInsert(spec, txnId, isTxnInsert, subTxnInfos)
 	}
-	result, err := rpc.callWithMasterRedirect(caller)
+	result, err := rpc.callWithMasterRedirect(spec, caller)
 	return convertResult[festruct.TCommitTxnResult_](result, err)
 }
 
@@ -447,7 +513,7 @@ func (rpc *FeRpc) RollbackTransaction(spec *base.Spec, txnId int64) (*festruct.T
 	caller := func(client IFeRpc) (resultType, error) {
 		return client.RollbackTransaction(spec, txnId)
 	}
-	result, err := rpc.callWithMasterRedirect(caller)
+	result, err := rpc.callWithMasterRedirect(spec, caller)
 	return convertResult[festruct.TRollbackTxnResult_](result, err)
 }
 
@@ -456,7 +522,7 @@ func (rpc *FeRpc) GetBinlog(spec *base.Spec, commitSeq, numAcquired int64) (*fes
 	caller := func(client IFeRpc) (resultType, error) {
 		return client.GetBinlog(spec, commitSeq, numAcquired)
 	}
-	result, err := rpc.callWithMasterRedirect(caller)
+	result, err := rpc.callWithMasterRedirect(spec, caller)
 	return convertResult[festruct.TGetBinlogResult_](result, err)
 }
 
@@ -465,7 +531,7 @@ func (rpc *FeRpc) GetBinlogLag(spec *base.Spec, commitSeq int64) (*festruct.TGet
 	caller := func(client IFeRpc) (resultType, error) {
 		return client.GetBinlogLag(spec, commitSeq)
 	}
-	result, err := rpc.callWithMasterRedirect(caller)
+	result, err := rpc.callWithMasterRedirect(spec, caller)
 	return convertResult[festruct.TGetBinlogLagResult_](result, err)
 }
 
@@ -474,7 +540,7 @@ func (rpc *FeRpc) GetSnapshot(spec *base.Spec, labelName string, compress bool) 
 	caller := func(client IFeRpc) (resultType, error) {
 		return client.GetSnapshot(spec, labelName, compress)
 	}
-	result, err := rpc.callWithMasterRedirect(caller)
+	result, err := rpc.callWithMasterRedirect(spec, caller)
 	return convertResult[festruct.TGetSnapshotResult_](result, err)
 }
 
@@ -482,7 +548,7 @@ func (rpc *FeRpc) RestoreSnapshot(spec *base.Spec, req *RestoreSnapshotRequest) 
 	caller := func(client IFeRpc) (resultType, error) {
 		return client.RestoreSnapshot(spec, req)
 	}
-	result, err := rpc.callWithMasterRedirect(caller)
+	result, err := rpc.callWithMasterRedirect(spec, caller)
 	return convertResult[festruct.TRestoreSnapshotResult_](result, err)
 }
 
@@ -491,7 +557,7 @@ func (rpc *FeRpc) GetMasterToken(spec *base.Spec) (*festruct.TGetMasterTokenResu
 	caller := func(client IFeRpc) (resultType, error) {
 		return client.GetMasterToken(spec)
 	}
-	result, err := rpc.callWithMasterRedirect(caller)
+	result, err := rpc.callWithMasterRedirect(spec, caller)
 	return convertResult[festruct.TGetMasterTokenResult_](result, err)
 }
 
@@ -499,7 +565,7 @@ func (rpc *FeRpc) GetDbMeta(spec *base.Spec) (*festruct.TGetMetaResult_, error) 
 	caller := func(client IFeRpc) (resultType, error) {
 		return client.GetDbMeta(spec)
 	}
-	result, err := rpc.callWithMasterRedirect(caller)
+	result, err := rpc.callWithMasterRedirect(spec, caller)
 	return convertResult[festruct.TGetMetaResult_](result, err)
 }
 
@@ -507,7 +573,7 @@ func (rpc *FeRpc) GetTableMeta(spec *base.Spec, tableIds []int64) (*festruct.TGe
 	caller := func(client IFeRpc) (resultType, error) {
 		return client.GetTableMeta(spec, tableIds)
 	}
-	result, err := rpc.callWithMasterRedirect(caller)
+	result, err := rpc.callWithMasterRedirect(spec, caller)
 	return convertResult[festruct.TGetMetaResult_](result, err)
 }
 
@@ -515,7 +581,7 @@ func (rpc *FeRpc) GetBackends(spec *base.Spec) (*festruct.TGetBackendMetaResult_
 	caller := func(client IFeRpc) (resultType, error) {
 		return client.GetBackends(spec)
 	}
-	result, err := rpc.callWithMasterRedirect(caller)
+	result, err := rpc.callWithMasterRedirect(spec, caller)
 	return convertResult[festruct.TGetBackendMetaResult_](result, err)
 }
 
@@ -523,7 +589,7 @@ func (rpc *FeRpc) LockBinlog(spec *base.Spec, jobUniqueId string, tableId int64,
 	caller := func(client IFeRpc) (resultType, error) {
 		return client.LockBinlog(spec, jobUniqueId, tableId, commitSeq)
 	}
-	result, err := rpc.callWithMasterRedirect(caller)
+	result, err := rpc.callWithMasterRedirect(spec, caller)
 	return convertResult[festruct.TLockBinlogResult_](result, err)
 }
 

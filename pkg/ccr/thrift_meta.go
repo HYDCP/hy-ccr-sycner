@@ -275,19 +275,22 @@ func (tm *ThriftMeta) GetIndexNameMap(tableId, partitionId int64) (map[string]*I
 }
 
 func (tm *ThriftMeta) GetBackendMap() (map[int64]*base.Backend, error) {
-	if tm.meta.HostMapping == nil {
-		return tm.meta.Backends, nil
-	}
-
-	backends := make(map[int64]*base.Backend)
+	hasHostMapping := len(tm.meta.HostMapping) > 0
+	backends := make(map[int64]*base.Backend, len(tm.meta.Backends))
 	for id, backend := range tm.meta.Backends {
-		if host, ok := tm.meta.HostMapping[backend.Host]; ok {
-			backend.Host = host
-		} else {
-			return nil, xerror.Errorf(xerror.Normal,
-				"the public ip of host %s is not found, consider adding it via HTTP API /update_host_mapping", backend.Host)
+		if backend == nil {
+			continue
 		}
-		backends[id] = backend
+		backendCopy := *backend
+		if hasHostMapping {
+			if host, ok := tm.meta.HostMapping[backendCopy.Host]; ok {
+				backendCopy.Host = host
+			} else {
+				return nil, xerror.Errorf(xerror.Normal,
+					"the public ip of host %s is not found, consider adding it via HTTP API /update_host_mapping", backendCopy.Host)
+			}
+		}
+		backends[id] = &backendCopy
 	}
 	return backends, nil
 }

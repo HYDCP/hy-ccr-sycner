@@ -18,6 +18,9 @@ package rpc
 
 import (
 	"fmt"
+	"sort"
+	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/selectdb/ccr_syncer/pkg/ccr/base"
@@ -34,11 +37,14 @@ type IRpcFactory interface {
 }
 
 type RpcFactory struct {
-	feRpcs     map[string]IFeRpc // key: connection string (cluster+host+port)
+	feRpcs     map[string]IFeRpc // key: connection string (cluster+host+port+host_mapping)
 	feRpcsLock sync.Mutex
 
 	beRpcs     map[base.Backend]IBeRpc
 	beRpcsLock sync.Mutex
+
+	// newFeRpcFn allows tests to inject a fake FeRpc constructor without real network clients.
+	newFeRpcFn func(spec *base.Spec) (IFeRpc, error)
 }
 
 func NewRpcFactory() IRpcFactory {
@@ -48,10 +54,33 @@ func NewRpcFactory() IRpcFactory {
 	}
 }
 
-// getFeKey generates a cache key for FE RPC based on connection info
-// Key format: "cluster@host:port:thrift_port"
+// getFeKey generates a cache key for FE RPC based on connection info and HostMapping.
+// Key format: "cluster@host:port:thrift_port" or "cluster@host:port:thrift_port|<sorted host_mapping>"
+// Empty and nil HostMapping produce the same key so jobs with different HostMapping never share a FeRpc.
 func getFeKey(spec *base.Spec) string {
-	return fmt.Sprintf("%s@%s:%s:%s", spec.Cluster, spec.Host, spec.Port, spec.ThriftPort)
+	baseKey := fmt.Sprintf("%s@%s:%s:%s", spec.Cluster, spec.Host, spec.Port, spec.ThriftPort)
+	if len(spec.HostMapping) == 0 {
+		return baseKey
+	}
+
+	keys := make([]string, 0, len(spec.HostMapping))
+	for k := range spec.HostMapping {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	var sb strings.Builder
+	sb.WriteString(baseKey)
+	sb.WriteByte('|')
+	for i, k := range keys {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		sb.WriteString(strconv.Quote(k))
+		sb.WriteByte('=')
+		sb.WriteString(strconv.Quote(spec.HostMapping[k]))
+	}
+	return sb.String()
 }
 
 func (rf *RpcFactory) NewFeRpc(spec *base.Spec) (IFeRpc, error) {
@@ -60,7 +89,7 @@ func (rf *RpcFactory) NewFeRpc(spec *base.Spec) (IFeRpc, error) {
 		return nil, err
 	}
 
-	// Generate cache key based on connection info (cluster + FE address)
+	// Generate cache key based on connection info (cluster + FE address + host mapping)
 	key := getFeKey(spec)
 
 	rf.feRpcsLock.Lock()
@@ -72,13 +101,24 @@ func (rf *RpcFactory) NewFeRpc(spec *base.Spec) (IFeRpc, error) {
 	rf.feRpcsLock.Unlock()
 
 	log.Tracef("RpcFactory: creating new FeRpc for %s (cache miss)", key)
-	feRpc, err := NewFeRpc(spec)
+	var (
+		feRpc IFeRpc
+		err   error
+	)
+	if rf.newFeRpcFn != nil {
+		feRpc, err = rf.newFeRpcFn(spec)
+	} else {
+		feRpc, err = NewFeRpc(spec)
+	}
 	if err != nil {
 		return nil, err
 	}
 
 	rf.feRpcsLock.Lock()
 	defer rf.feRpcsLock.Unlock()
+	if existing, ok := rf.feRpcs[key]; ok {
+		return existing, nil
+	}
 	rf.feRpcs[key] = feRpc
 	return feRpc, nil
 }

@@ -114,6 +114,12 @@ type Meta struct {
 	// fetchBackendsFn replaces the FE query in UpdateBackends; tests only, nil in production.
 	fetchBackendsFn func() ([]*base.Backend, string, error)
 
+	// httpClient replaces the default HTTP client in checkBEsBinlogFeature; tests only, nil in production.
+	httpClient *http.Client
+
+	// connectFn replaces m.Connect() in GetDbId; tests only, nil in production.
+	connectFn func() (*sql.DB, error)
+
 	// Cached FE lower_case_table_names setting (immutable after cluster initialization).
 	lowerCaseLock              sync.Mutex
 	lowerCaseTableNamesLoaded  bool
@@ -150,7 +156,15 @@ func (m *Meta) GetDbId() (int64, error) {
 	// | 10002 | __internal_schema  | 4        | 0.000    | 1024.000 TB | NULL                     | 28           | 1073741824   | 100              |
 	// | 10116 | ccr                | 2        | 2.738 KB | 1024.000 TB | NULL                     | 27           | 1073741824   | 100              |
 	// +-------+------------------------------------+----------+----------+-------------+--------------------------+--------------+--------------+------------------+
-	db, err := m.Connect()
+	var (
+		db  *sql.DB
+		err error
+	)
+	if m.connectFn != nil {
+		db, err = m.connectFn()
+	} else {
+		db, err = m.Connect()
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -180,7 +194,7 @@ func (m *Meta) GetDbId() (int64, error) {
 		// the default_cluster prefix of db name will be removed in Doris v2.1.
 		// here we compare both db name and db full name to make it compatible.
 		if parsedDbName == dbName || parsedDbName == dbFullName {
-			m.DatabaseName2IdMap[dbFullName] = dbId
+			m.DatabaseName2IdMap[dbName] = dbId
 			m.DatabaseMeta.Id = dbId
 			return dbId, nil
 		}
@@ -1438,7 +1452,15 @@ func (m *Meta) GetLowerCaseTableNames() (int, error) {
 }
 
 func (m *Meta) queryLowerCaseTableNames() (int, error) {
-	db, err := m.Connect()
+	var (
+		db  *sql.DB
+		err error
+	)
+	if m.connectFn != nil {
+		db, err = m.connectFn()
+	} else {
+		db, err = m.Connect()
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -1499,32 +1521,28 @@ func parseLowerCaseTableNames(val string) (int, error) {
 	return mode, nil
 }
 
+var defaultCheckBEHttpClient = &http.Client{
+	Timeout: 30 * time.Second,
+}
+
 func (m *Meta) checkBEsBinlogFeature() error {
 	backends, err := m.GetBackends()
 	if err != nil {
 		return err
 	}
 
+	httpClient := m.httpClient
+	if httpClient == nil {
+		httpClient = defaultCheckBEHttpClient
+	}
+
 	var disabledBinlogBEs []string
 	for _, backend := range backends {
-		url := fmt.Sprintf("http://%v:%v/api/show_config?conf_item=enable_feature_binlog",
-			backend.Host, backend.HttpPort)
-		resp, err := http.Get(url)
+		enabled, err := checkSingleBEBinlogFeature(httpClient, backend)
 		if err != nil {
-			return xerror.Wrapf(err, xerror.Normal, "get url: %s failed", url)
+			return err
 		}
-
-		var configs [][]string
-		if err := json.NewDecoder(resp.Body).Decode(&configs); err != nil {
-			return xerror.Wrapf(err, xerror.Normal, "decode json failed, url: %s", url)
-		}
-
-		if len(configs) != 1 {
-			return xerror.Errorf(xerror.Normal, "Be %v:%v len(configs) is invalid, configs: %v",
-				backend.Host, backend.HttpPort, configs)
-		}
-
-		if configs[0][2] != "true" && configs[0][2] != "1" {
+		if !enabled {
 			disabledBinlogBEs = append(disabledBinlogBEs, fmt.Sprintf("%v:%v", backend.Host, backend.HttpPort))
 		}
 	}
@@ -1535,6 +1553,28 @@ func (m *Meta) checkBEsBinlogFeature() error {
 	}
 
 	return nil
+}
+
+func checkSingleBEBinlogFeature(httpClient *http.Client, backend *base.Backend) (bool, error) {
+	url := fmt.Sprintf("http://%v:%v/api/show_config?conf_item=enable_feature_binlog",
+		backend.Host, backend.HttpPort)
+	resp, err := httpClient.Get(url)
+	if err != nil {
+		return false, xerror.Wrapf(err, xerror.Normal, "get url: %s failed", url)
+	}
+	defer resp.Body.Close()
+
+	var configs [][]string
+	if err := json.NewDecoder(resp.Body).Decode(&configs); err != nil {
+		return false, xerror.Wrapf(err, xerror.Normal, "decode json failed, url: %s", url)
+	}
+
+	if len(configs) != 1 || len(configs[0]) < 3 {
+		return false, xerror.Errorf(xerror.Normal, "Be %v:%v len(configs) is invalid, configs: %v",
+			backend.Host, backend.HttpPort, configs)
+	}
+
+	return configs[0][2] == "true" || configs[0][2] == "1", nil
 }
 
 func (m *Meta) DirtyGetTables() map[int64]*TableMeta {
@@ -1566,16 +1606,22 @@ func (m *Meta) ClearTable(dbName string, tableName string) {
 		return
 	}
 
-	tableId, ok := m.TableName2IdMap[tableName]
+	fullTableName := m.GetFullTableName(tableName)
+	key := fullTableName
+	tableId, ok := m.TableName2IdMap[key]
 	if !ok {
-		log.Infof("table %s not found, skip clear", tableName)
+		key = tableName
+		tableId, ok = m.TableName2IdMap[key]
+	}
+	if !ok {
+		log.Infof("table %s not found, skip clear", fullTableName)
 		return
 	}
 
 	// remove TableMeta in DatabaseMeta
 	delete(m.Tables, tableId)
 
-	delete(m.TableName2IdMap, tableName)
+	delete(m.TableName2IdMap, key)
 }
 
 func (m *Meta) IsPartitionDropped(partitionId int64) bool {
