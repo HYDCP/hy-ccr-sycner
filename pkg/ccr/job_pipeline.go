@@ -321,6 +321,7 @@ func (j *Job) pipelineSync() error {
 				log.Tracef("pipeline sync step done, skip binlog: %t, pipeline close: %t, has running txn: %t, has non upsert binlog: %t",
 					j.Extra.SkipBinlog, j.pipelineCtx.Close, hasRunningTxn, j.pipelineCtx.hasNonUpsertBinlog())
 				j.progress.NextSubCheckpoint(Done, nil)
+				j.pruneDroppedBinlogState(j.safeDroppedBinlogCommitSeq())
 			} else if !j.pipelineCtx.Close && hasMoreBinlogs && data.hasAvailableSlot() {
 				// There is a chance that to launch more upsert binlogs
 				j.progress.NextSubVolatile(LaunchTransaction, data)
@@ -328,6 +329,7 @@ func (j *Job) pipelineSync() error {
 				// No more binlogs, no running txns, yield the pipeline.
 				// update the progress, event if the binlog is skipped by the launchTxn.
 				j.progress.DoneSubCheckpoint(CommitPipeline, data)
+				j.pruneDroppedBinlogState(j.safeDroppedBinlogCommitSeq())
 				// An idle pipeline can stay in CommitPipeline indefinitely without reaching Done.
 				j.retryCreateCleanup()
 				return nil
@@ -358,6 +360,7 @@ func (j *Job) pipelineSync() error {
 				nextState = RollbackPipeline
 			}
 			j.progress.DoneSubCheckpoint(nextState, data)
+			j.pruneDroppedBinlogState(j.safeDroppedBinlogCommitSeq())
 
 			// release the binlogs before PrevCommitSeq.
 			if err := j.lockBinlog(j.progress.PrevCommitSeq); err != nil {
@@ -394,6 +397,7 @@ func (j *Job) pipelineSync() error {
 				}
 			}
 			j.progress.NextSubCheckpoint(Done, nil)
+			j.pruneDroppedBinlogState(j.safeDroppedBinlogCommitSeq())
 
 		default:
 			return xerror.Errorf(xerror.Normal, "unknown pipeline sync state: %v", j.progress.SubSyncState)

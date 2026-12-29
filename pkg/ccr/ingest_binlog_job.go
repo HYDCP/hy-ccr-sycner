@@ -848,20 +848,60 @@ func (j *IngestBinlogJob) prepareMeta() {
 // Apply the dropped binlogs to the dest cluster, to avoid blocking the ingest binlog.
 func (j *IngestBinlogJob) applyDroppedBinlogs() {
 	droppedIndexMap := j.srcMeta.GetDroppedIndexMap()
-	for indexId, commitSeq := range droppedIndexMap {
-		if j.ccrJob.Extra.DroppedIndexes == nil {
-			j.ccrJob.Extra.DroppedIndexes = make(map[int64]any)
-		}
-		j.ccrJob.Extra.DroppedIndexes[indexId] = struct{}{}
-		if commitSeq < j.commitSeq {
-			// ignore the binlog that has been committed
+	if len(droppedIndexMap) == 0 {
+		return
+	}
+
+	// Only inspect dropped indexes referenced by the tables/indexes in this ingest job.
+	// droppedIndexMap is DB-scoped, so scanning it directly would cause TableSync jobs
+	// to query other tables' DROP ROLLUP commitSeq via their own table Spec and would
+	// rescan the whole DB-level map on every Prepare.
+	var pendingCommitSeqs []int64
+	var seenCommitSeqs map[int64]struct{}
+	for _, tableRecord := range j.tableRecords {
+		if j.srcMeta.IsTableDropped(tableRecord.Id) {
 			continue
 		}
+		for _, indexId := range tableRecord.IndexIds {
+			commitSeq, ok := droppedIndexMap[indexId]
+			if !ok {
+				continue
+			}
 
-		if _, ok := j.ccrJob.Extra.AppliedBinlogs[commitSeq]; ok {
-			continue
+			expireSeq := commitSeq
+			if j.commitSeq > expireSeq {
+				expireSeq = j.commitSeq
+			}
+			j.ccrJob.recordDroppedIndex(indexId, expireSeq)
+
+			if commitSeq < j.commitSeq {
+				// ignore the binlog that has been committed
+				continue
+			}
+			if _, ok := j.ccrJob.Extra.AppliedBinlogs[commitSeq]; ok {
+				continue
+			}
+			if seenCommitSeqs == nil {
+				seenCommitSeqs = make(map[int64]struct{})
+			}
+			if _, seen := seenCommitSeqs[commitSeq]; seen {
+				continue
+			}
+			seenCommitSeqs[commitSeq] = struct{}{}
+			pendingCommitSeqs = append(pendingCommitSeqs, commitSeq)
 		}
+	}
 
+	if len(pendingCommitSeqs) == 0 {
+		return
+	}
+	if len(pendingCommitSeqs) > 1 {
+		sort.Slice(pendingCommitSeqs, func(i, k int) bool {
+			return pendingCommitSeqs[i] < pendingCommitSeqs[k]
+		})
+	}
+
+	for _, commitSeq := range pendingCommitSeqs {
 		binlog, err := j.ccrJob.GetSpecifiedBinlog(commitSeq)
 		if err != nil {
 			j.setError(err)
@@ -916,16 +956,16 @@ func (j *IngestBinlogJob) applyDroppedBinlogs() {
 		if binlog.GetType() != festruct.TBinlogType_DROP_ROLLUP {
 			log.Tracef("txn %d ingest binlog: skip drop binlog %s data %s", j.txnId, binlog.GetType(), binlog.GetData())
 			continue
-		} else {
-			dropRollupRecord, err := record.NewDropRollupFromJson(binlog.GetData())
-			if err != nil {
-				j.setError(err)
-				return
-			}
-			if !isMatchTableId(j.tableRecords, dropRollupRecord.TableId) {
-				log.Tracef("txn %d ingest binlog: skip drop rollup binlog, table id %d not in table records", j.txnId, dropRollupRecord.TableId)
-				continue
-			}
+		}
+
+		dropRollupRecord, err := record.NewDropRollupFromJson(binlog.GetData())
+		if err != nil {
+			j.setError(err)
+			return
+		}
+		if !isMatchTableId(j.tableRecords, dropRollupRecord.TableId) {
+			log.Tracef("txn %d ingest binlog: skip drop rollup binlog, table id %d not in table records", j.txnId, dropRollupRecord.TableId)
+			continue
 		}
 
 		// Apply the drop rollup binlog to the dest cluster
