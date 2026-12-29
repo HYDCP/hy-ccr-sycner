@@ -56,9 +56,11 @@ func filterHighLoadSyncer(sumLoad int, loadList LoadSlice) (LoadSlice, int, erro
 	if len(loadList) == 0 || sumLoad == 0 {
 		return make(LoadSlice, 0), 0, nil
 	}
-	averageLoad := float64(sumLoad) / float64(len(loadList))
 	for i := len(loadList) - 1; i >= 0; i-- {
-		if float64(loadList[i].GetLoad()) < averageLoad {
+		// Recompute the mean over the remaining prefix loadList[:i+1] on every step.
+		// Using integer comparison (load * count < sumLoad) avoids float precision drift
+		// and guarantees loadList[i].GetLoad() <= sumLoad / (i+1).
+		if loadList[i].GetLoad()*(i+1) < sumLoad {
 			return loadList[:i+1], sumLoad, nil
 		}
 		sumLoad -= loadList[i].GetLoad()
@@ -67,6 +69,13 @@ func filterHighLoadSyncer(sumLoad int, loadList LoadSlice) (LoadSlice, int, erro
 }
 
 func RebalanceLoad(additionalLoad int, currentLoad int, loadList LoadSlice) (LoadSlice, error) {
+	if additionalLoad <= 0 {
+		return make(LoadSlice, 0), nil
+	}
+	if len(loadList) == 0 {
+		return nil, xerror.Errorf(xerror.Normal, "There is no available syncer!")
+	}
+
 	load, sumLoad, err := filterHighLoadSyncer(additionalLoad+currentLoad, loadList)
 	if err != nil {
 		return nil, err
@@ -79,11 +88,13 @@ func RebalanceLoad(additionalLoad int, currentLoad int, loadList LoadSlice) (Loa
 	averageLoad := sumLoad / len(load)
 	for i := range load {
 		difference := averageLoad - load[i].GetLoad()
-		load[i].AddedLoad += difference
-		additionalLoad -= difference
+		if difference > 0 {
+			load[i].AddedLoad += difference
+			additionalLoad -= difference
+		}
 	}
 
-	for i := 0; additionalLoad > 0; i++ {
+	for i := 0; additionalLoad > 0; i = (i + 1) % len(load) {
 		load[i].AddedLoad++
 		additionalLoad--
 	}

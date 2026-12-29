@@ -18,7 +18,9 @@ package ccr
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -201,10 +203,21 @@ type PendingDropDestTable struct {
 	DestTableName string `json:"dest_table_name"`
 }
 
+type jobProgressFencing struct {
+	mu                 sync.RWMutex
+	ownerHost          string
+	ownerEpoch         int64
+	localOwnershipLost atomic.Bool
+	ownershipLost      *atomic.Bool
+	onOwnershipLost    func()
+	stopCh             <-chan struct{}
+}
+
 type JobProgress struct {
-	JobName   string       `json:"job_name"`
-	db        storage.DB   `json:"-"`
-	isDeleted *atomic.Bool `json:"-"` // Reference to Job's isDeleted flag, used to prevent persist after deletion
+	JobName   string              `json:"job_name"`
+	db        storage.DB          `json:"-"`
+	isDeleted *atomic.Bool        `json:"-"` // Reference to Job's isDeleted flag, used to prevent persist after deletion
+	fencing   *jobProgressFencing `json:"-"`
 
 	// Table/DB big sync state machine states
 	SyncState SyncState `json:"sync_state"`
@@ -290,9 +303,10 @@ func NewJobProgress(jobName string, syncType SyncType, db storage.DB) *JobProgre
 	} else {
 		syncState = TableFullSync
 	}
-	return &JobProgress{
+	p := &JobProgress{
 		JobName: jobName,
 		db:      db,
+		fencing: &jobProgressFencing{},
 
 		SyncId:           time.Now().Unix(),
 		SyncState:        syncState,
@@ -318,6 +332,8 @@ func NewJobProgress(jobName string, syncType SyncType, db storage.DB) *JobProgre
 		IngestBinlogAt:         0,
 		PrevTxnId:              -1,
 	}
+	p.loadOwnershipFromDB()
+	return p
 }
 
 // create JobProgress from json data
@@ -343,7 +359,115 @@ func NewJobProgressFromJson(jobName string, db storage.DB) (*JobProgress, error)
 	} else {
 		jobProgress.InMemoryData = nil
 		jobProgress.db = db
+		jobProgress.fencing = &jobProgressFencing{}
+		jobProgress.loadOwnershipFromDB()
 		return &jobProgress, nil
+	}
+}
+
+func (j *JobProgress) ensureFencing() *jobProgressFencing {
+	if j.fencing == nil {
+		j.fencing = &jobProgressFencing{}
+	}
+	return j.fencing
+}
+
+func (j *JobProgress) SetOwnership(ownerHost string, ownerEpoch int64) {
+	f := j.ensureFencing()
+	f.mu.Lock()
+	f.ownerHost = ownerHost
+	f.ownerEpoch = ownerEpoch
+	f.mu.Unlock()
+}
+
+func (j *JobProgress) Ownership() (string, int64) {
+	f := j.fencing
+	if f == nil {
+		return "", 0
+	}
+	f.mu.RLock()
+	host, epoch := f.ownerHost, f.ownerEpoch
+	f.mu.RUnlock()
+	return host, epoch
+}
+
+func (j *JobProgress) SetOwnershipLostHandler(flag *atomic.Bool, stopCh <-chan struct{}, onLost func()) {
+	f := j.ensureFencing()
+	f.mu.Lock()
+	f.ownershipLost = flag
+	f.stopCh = stopCh
+	f.onOwnershipLost = onLost
+	f.mu.Unlock()
+}
+
+func (j *JobProgress) IsOwnershipLost() bool {
+	f := j.fencing
+	if f == nil {
+		return false
+	}
+	if f.localOwnershipLost.Load() {
+		return true
+	}
+	f.mu.RLock()
+	flag := f.ownershipLost
+	f.mu.RUnlock()
+	return flag != nil && flag.Load()
+}
+
+func (j *JobProgress) loadOwnershipFromDB() {
+	if j.db == nil {
+		return
+	}
+	fdb, ok := j.db.(storage.FencingDB)
+	if !ok {
+		return
+	}
+	own, err := fdb.GetJobOwnership(j.JobName)
+	if err != nil {
+		if !errors.Is(err, storage.ErrJobNotExists) {
+			log.Warnf("load job %s ownership failed: %+v", j.JobName, err)
+		}
+		return
+	}
+	j.SetOwnership(own.BelongTo, own.OwnerEpoch)
+}
+
+func (j *JobProgress) markOwnershipLost(ownerHost string, ownerEpoch int64, err error) {
+	f := j.ensureFencing()
+	f.localOwnershipLost.Store(true)
+	f.mu.RLock()
+	flag := f.ownershipLost
+	cb := f.onOwnershipLost
+	f.mu.RUnlock()
+	if flag != nil {
+		flag.Store(true)
+	}
+	log.Warnf("job %s lost ownership (owner=%s, epoch=%d), abort persist and step down: %+v",
+		j.JobName, ownerHost, ownerEpoch, err)
+	if cb != nil {
+		cb()
+	}
+}
+
+func (j *JobProgress) waitRetry() bool {
+	var stopCh <-chan struct{}
+	if f := j.fencing; f != nil {
+		f.mu.RLock()
+		stopCh = f.stopCh
+		f.mu.RUnlock()
+	}
+	if stopCh == nil {
+		time.Sleep(UPDATE_JOB_PROGRESS_DURATION)
+		return true
+	}
+	timer := time.NewTimer(UPDATE_JOB_PROGRESS_DURATION)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-stopCh:
+		log.Infof("job %s stopped during persist retry, abort", j.JobName)
+		return false
 	}
 }
 
@@ -487,14 +611,15 @@ func (j *JobProgress) Rollback() {
 	j.Persist()
 }
 
-// write progress to db, busy loop until success
-// TODO: add timeout check
+// write progress to db, retry on transient DB errors, abort immediately on deletion or ownership loss
 func (j *JobProgress) Persist() {
-	// Check if job is deleted before persisting.
-	// This prevents a deleted job's goroutine from overwriting a new job's progress
-	// when they have the same name (the database uses job_name as the primary key).
+	// Check if job is deleted or already fenced before persisting.
 	if j.isDeleted != nil && j.isDeleted.Load() {
 		log.Infof("job %s is deleted, skip persist progress", j.JobName)
+		return
+	}
+	if j.IsOwnershipLost() {
+		log.Warnf("job %s already lost ownership, skip persist progress", j.JobName)
 		return
 	}
 
@@ -504,9 +629,13 @@ func (j *JobProgress) Persist() {
 	defer xmetrics.RecordJobProgressPersist(j.JobName)()
 
 	for {
-		// Check again in the loop in case job is deleted during retry
+		// Check again in the loop in case job is deleted or fenced during retry
 		if j.isDeleted != nil && j.isDeleted.Load() {
 			log.Infof("job %s is deleted during persist retry, abort", j.JobName)
+			return
+		}
+		if j.IsOwnershipLost() {
+			log.Warnf("job %s lost ownership during persist retry, abort", j.JobName)
 			return
 		}
 
@@ -515,15 +644,28 @@ func (j *JobProgress) Persist() {
 		jsonBytes, err := json.Marshal(j)
 		if err != nil {
 			log.Errorf("parse job progress failed, error: %+v", err)
-			time.Sleep(UPDATE_JOB_PROGRESS_DURATION)
+			if !j.waitRetry() {
+				return
+			}
 			continue
 		}
 
-		// Step 2: write to db
-		err = j.db.UpdateProgress(j.JobName, string(jsonBytes))
+		// Step 2: write to db (with ownership fencing when supported and bound)
+		ownerHost, ownerEpoch := j.Ownership()
+		if fdb, ok := j.db.(storage.FencingDB); ok && ownerHost != "" && ownerEpoch > 0 {
+			err = fdb.UpdateProgressWithOwner(j.JobName, string(jsonBytes), ownerHost, ownerEpoch)
+		} else {
+			err = j.db.UpdateProgress(j.JobName, string(jsonBytes))
+		}
 		if err != nil {
+			if errors.Is(err, storage.ErrOwnershipLost) {
+				j.markOwnershipLost(ownerHost, ownerEpoch, err)
+				return
+			}
 			log.Errorf("update job progress failed, error: %+v", err)
-			time.Sleep(UPDATE_JOB_PROGRESS_DURATION)
+			if !j.waitRetry() {
+				return
+			}
 			continue
 		}
 

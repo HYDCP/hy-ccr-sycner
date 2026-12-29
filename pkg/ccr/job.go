@@ -239,7 +239,13 @@ type Job struct {
 	rawStatus  RawJobStatus `json:"-"`
 
 	stop      chan struct{} `json:"-"`
+	stopOnce  sync.Once     `json:"-"`
 	isDeleted atomic.Bool   `json:"-"`
+
+	ownerMu       sync.RWMutex `json:"-"`
+	ownerHost     string       `json:"-"`
+	ownerEpoch    int64        `json:"-"`
+	ownershipLost atomic.Bool  `json:"-"`
 
 	asyncMvTableCache  map[int64]struct{}      `json:"-"`
 	concurrencyManager *rpc.ConcurrencyManager `json:"-"`
@@ -252,9 +258,11 @@ type Job struct {
 	currentRestoreName string `json:"-"`
 	syncPermitKey      string `json:"-"`
 
-	// Context for cancellation on deletion
-	ctx    context.Context    `json:"-"`
-	cancel context.CancelFunc `json:"-"`
+	// Context for cancellation on deletion or ownership loss
+	lifecycleMu    sync.Mutex         `json:"-"`
+	ctx            context.Context    `json:"-"`
+	cancel         context.CancelFunc `json:"-"`
+	pipelineCancel context.CancelFunc `json:"-"`
 
 	// Replication number policy: -1 means inherit from upstream (default), >0 means fixed replica num, 0 is invalid
 	ReplicationNum int `json:"replication_num,omitempty"`
@@ -1890,12 +1898,24 @@ func (j *Job) fullSyncWithPermit() error {
 }
 
 func (j *Job) persistJob() error {
+	if j.IsOwnershipLost() {
+		return xerror.Wrapf(storage.ErrOwnershipLost, xerror.DB, "job %s already lost ownership", j.Name)
+	}
 	data, err := json.Marshal(j)
 	if err != nil {
 		return xerror.Errorf(xerror.Normal, "marshal job failed, job: %v", j)
 	}
 
-	if err := j.db.UpdateJob(j.Name, string(data)); err != nil {
+	ownerHost, ownerEpoch := j.Ownership()
+	if fdb, ok := j.db.(storage.FencingDB); ok && ownerHost != "" && ownerEpoch > 0 {
+		err = fdb.UpdateJobWithOwner(j.Name, string(data), ownerHost, ownerEpoch)
+	} else {
+		err = j.db.UpdateJob(j.Name, string(data))
+	}
+	if err != nil {
+		if errors.Is(err, storage.ErrOwnershipLost) {
+			j.StepDown()
+		}
 		return err
 	}
 
@@ -4920,7 +4940,7 @@ func (j *Job) recoverJobProgress() error {
 		return err
 	} else {
 		j.progress = progress
-		j.progress.isDeleted = &j.isDeleted // Set reference to job's isDeleted flag
+		j.attachProgressOwnership()
 		return nil
 	}
 }
@@ -4977,6 +4997,10 @@ func (j *Job) sync() error {
 	j.lock.Lock()
 	defer j.lock.Unlock()
 
+	if j.IsDeleted() || j.IsOwnershipLost() {
+		return context.Canceled
+	}
+
 	// Update the skip state
 	if j.Extra.SkipBinlog {
 		committed := false
@@ -5020,9 +5044,9 @@ func (j *Job) sync() error {
 
 // if err is Panic, return it
 func (j *Job) handleError(jobName string, err error) error {
-	// context.Canceled is normal when job is deleted, don't log as error
-	if errors.Is(err, context.Canceled) {
-		log.Debugf("job %s sync cancelled due to deletion", jobName)
+	// context.Canceled or ownership loss is normal when job is deleted or stepped down
+	if errors.Is(err, context.Canceled) || errors.Is(err, storage.ErrOwnershipLost) || j.IsOwnershipLost() {
+		log.Debugf("job %s sync stopped due to deletion or ownership loss", jobName)
 		return nil
 	}
 
@@ -5053,8 +5077,12 @@ func (j *Job) run() {
 	var panicError error
 
 	for {
-		// do maybeDeleted first to avoid mark job deleted after job stopped & before job run & close stop chan gap in Delete, so job will not run
+		// do maybeDeleted / IsOwnershipLost first so stopped/evicted job exits before next tick
 		if j.maybeDeleted() {
+			return
+		}
+		if j.IsOwnershipLost() {
+			log.Infof("job lost ownership, job: %s, exiting gracefully", j.Name)
 			return
 		}
 
@@ -5088,10 +5116,12 @@ func (j *Job) run() {
 func (j *Job) runSyncRound() error {
 	err := j.sync()
 	j.lock.Lock()
-	syncedSeq := j.progress.PrevCommitSeq
-	var pendingSeq int64
-	if j.isIncrementalSync() && j.progress.CommitSeq > syncedSeq {
-		pendingSeq = j.progress.CommitSeq
+	var syncedSeq, pendingSeq int64
+	if j.progress != nil {
+		syncedSeq = j.progress.PrevCommitSeq
+		if j.isIncrementalSync() && j.progress.CommitSeq > syncedSeq {
+			pendingSeq = j.progress.CommitSeq
+		}
 	}
 	j.lock.Unlock()
 
@@ -5100,14 +5130,15 @@ func (j *Job) runSyncRound() error {
 		return nil
 	}
 
-	// Use debug level for context.Canceled (normal deletion flow)
-	if errors.Is(err, context.Canceled) {
-		log.Debugf("job sync cancelled, job: %s", j.Name)
+	// Use debug level for context.Canceled or ownership loss (normal deletion / step-down flow)
+	stoppedNormally := errors.Is(err, context.Canceled) || errors.Is(err, storage.ErrOwnershipLost) || j.IsOwnershipLost()
+	if stoppedNormally {
+		log.Debugf("job sync stopped, job: %s, err: %v", j.Name, err)
 	} else {
 		log.Warnf("job sync failed, job: %s, err: %+v", j.Name, err)
 	}
 	panicError := j.handleError(j.Name, err)
-	if !errors.Is(err, context.Canceled) {
+	if !stoppedNormally {
 		j.errStats.recordFailureAt(err, panicError != nil, time.Now(), pendingSeq)
 	}
 	return panicError
@@ -5246,12 +5277,20 @@ func (j *Job) Run() error {
 	defer j.releasePermit()
 
 	// Initialize context for cancellation
-	j.ctx, j.cancel = context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(context.Background())
+	j.setCancel(ctx, cancel)
+	if j.IsDeleted() || j.IsOwnershipLost() {
+		j.cancelLifecycle()
+		return nil
+	}
 
 	// retry 3 times to check IsProgressExist
 	var isProgressExist bool
 	var err error
 	for i := 0; i < 3; i++ {
+		if j.IsDeleted() || j.IsOwnershipLost() {
+			return nil
+		}
 		isProgressExist, err = j.db.IsProgressExist(j.Name)
 		if err == nil {
 			break
@@ -5269,7 +5308,7 @@ func (j *Job) Run() error {
 		}
 	} else {
 		j.progress = NewJobProgress(j.Name, j.SyncType, j.db)
-		j.progress.isDeleted = &j.isDeleted // Set reference to job's isDeleted flag
+		j.attachProgressOwnership()
 		info := fmt.Sprintf("new job, job: %s, sync type: %v", j.Name, j.SyncType)
 		if err := j.NewSnapshot(0, info); err != nil {
 			return err
@@ -5373,9 +5412,111 @@ func (j *Job) CheckCreateTable(tableName, expectedStr string) (bool, error) {
 	return strings.Contains(createSql, expectedStr), nil
 }
 
+func (j *Job) SetOwnership(hostInfo string, ownerEpoch int64) {
+	j.ownerMu.Lock()
+	j.ownerHost = hostInfo
+	j.ownerEpoch = ownerEpoch
+	j.ownerMu.Unlock()
+	if j.progress != nil {
+		j.progress.SetOwnership(hostInfo, ownerEpoch)
+	}
+}
+
+func (j *Job) Ownership() (string, int64) {
+	j.ownerMu.RLock()
+	host, epoch := j.ownerHost, j.ownerEpoch
+	j.ownerMu.RUnlock()
+	return host, epoch
+}
+
+func (j *Job) OwnerHost() string {
+	host, _ := j.Ownership()
+	return host
+}
+
+func (j *Job) OwnerEpoch() int64 {
+	_, epoch := j.Ownership()
+	return epoch
+}
+
+func (j *Job) IsOwnershipLost() bool {
+	return j.ownershipLost.Load()
+}
+
+func (j *Job) attachProgressOwnership() {
+	if j.progress == nil {
+		return
+	}
+	j.progress.isDeleted = &j.isDeleted
+	ownerHost, ownerEpoch := j.Ownership()
+	if ownerHost != "" && ownerEpoch > 0 {
+		// Enforce the Job's assigned fencing token rather than re-reading DB,
+		// so a takeover between Recover and recoverJobProgress cannot be adopted.
+		j.progress.SetOwnership(ownerHost, ownerEpoch)
+	}
+	j.progress.SetOwnershipLostHandler(&j.ownershipLost, j.stop, j.StepDown)
+}
+
+func (j *Job) setCancel(ctx context.Context, cancel context.CancelFunc) {
+	j.lifecycleMu.Lock()
+	j.ctx = ctx
+	j.cancel = cancel
+	j.lifecycleMu.Unlock()
+}
+
+func (j *Job) setPipelineCancel(cancel context.CancelFunc) {
+	j.lifecycleMu.Lock()
+	j.pipelineCancel = cancel
+	j.lifecycleMu.Unlock()
+}
+
+func (j *Job) cancelLifecycle() {
+	j.lifecycleMu.Lock()
+	cancel := j.cancel
+	pCancel := j.pipelineCancel
+	j.lifecycleMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if pCancel != nil {
+		pCancel()
+	}
+}
+
+func (j *Job) closeStop() {
+	j.stopOnce.Do(func() {
+		if j.stop != nil {
+			close(j.stop)
+		}
+	})
+}
+
+// StepDown stops local execution after losing ownership in metadata DB.
+// Unlike Delete, it does not cancel remote backup/restore jobs or delete DB state,
+// because another syncer instance may now own the job.
+func (j *Job) StepDown() {
+	if j.ownershipLost.CompareAndSwap(false, true) {
+		ownerHost, ownerEpoch := j.Ownership()
+		log.Warnf("job %s stepping down due to ownership loss (owner=%s, epoch=%d)",
+			j.Name, ownerHost, ownerEpoch)
+	}
+
+	atomic.AddInt32(&j.Extra.InterruptSignal, 1)
+	if j.Extra.InterruptCh != nil {
+		select {
+		case j.Extra.InterruptCh <- struct{}{}:
+		default:
+		}
+	}
+
+	j.cancelLifecycle()
+	j.closeStop()
+}
+
 // stop job
 func (j *Job) Stop() {
-	close(j.stop)
+	j.cancelLifecycle()
+	j.closeStop()
 }
 
 // delete job
@@ -5384,21 +5525,16 @@ func (j *Job) Delete() {
 
 	// 1. Set interrupt signal to let pipeline loop detect deletion
 	atomic.AddInt32(&j.Extra.InterruptSignal, 1)
-	select {
-	case j.Extra.InterruptCh <- struct{}{}:
-	default:
-		// Channel may be full, ignore
+	if j.Extra.InterruptCh != nil {
+		select {
+		case j.Extra.InterruptCh <- struct{}{}:
+		default:
+			// Channel may be full, ignore
+		}
 	}
 
-	// 2. Cancel job context to interrupt WaitTransactionDone etc.
-	if j.cancel != nil {
-		j.cancel()
-	}
-
-	// 3. Cancel pipeline context to interrupt async ingest goroutines
-	if j.pipelineCtx != nil {
-		j.pipelineCtx.Cancel()
-	}
+	// 2 & 3. Cancel job context and pipeline context
+	j.cancelLifecycle()
 
 	// 4. Cancel any running backup/restore jobs
 	if j.currentBackupName != "" {
@@ -5418,7 +5554,7 @@ func (j *Job) Delete() {
 	j.currentRestoreName = ""
 
 	// 5. Close stop channel
-	close(j.stop)
+	j.closeStop()
 }
 
 func (j *Job) maybeDeleted() bool {
@@ -5773,6 +5909,9 @@ func (j *Job) GetSpecifiedBinlog(commitSeq int64) (*festruct.TBinlog, error) {
 }
 
 func (j *Job) lockBinlog(lockCommitSeq int64) error {
+	if j.IsDeleted() || j.IsOwnershipLost() {
+		return nil
+	}
 	if lockCommitSeq != LockLastBinlogCommitSeq && j.progress.LockedCommitSeq+256 > lockCommitSeq {
 		// Avoid frequent lock binlog
 		return nil
@@ -5856,7 +5995,14 @@ func (j *Job) GetDestMeta() Metaer {
 func (j *Job) raiseInterruptSignal() func() {
 	atomic.AddInt32(&j.Extra.InterruptSignal, 1)
 	return func() {
-		j.Extra.InterruptCh <- struct{}{}
+		if j.stop == nil {
+			j.Extra.InterruptCh <- struct{}{}
+			return
+		}
+		select {
+		case j.Extra.InterruptCh <- struct{}{}:
+		case <-j.stop:
+		}
 	}
 }
 
@@ -5866,8 +6012,17 @@ func (j *Job) hasInterruptSignal() bool {
 
 func (j *Job) consumeInterruptSignals() {
 	for j.hasInterruptSignal() {
-		<-j.Extra.InterruptCh
-		atomic.AddInt32(&j.Extra.InterruptSignal, -1)
+		if j.stop == nil {
+			<-j.Extra.InterruptCh
+			atomic.AddInt32(&j.Extra.InterruptSignal, -1)
+			continue
+		}
+		select {
+		case <-j.Extra.InterruptCh:
+			atomic.AddInt32(&j.Extra.InterruptSignal, -1)
+		case <-j.stop:
+			return
+		}
 	}
 }
 
