@@ -810,6 +810,9 @@ func (j *Job) partialSync() error {
 
 		partitionCommitSeqMap := make(map[int64]int64)
 		tableCommitSeqMap := backupJobInfo.TableCommitSeqMap
+		if tableCommitSeqMap == nil {
+			tableCommitSeqMap = make(map[int64]int64)
+		}
 		tableNameMapping := backupJobInfo.TableNameMapping()
 		log.Debugf("table commit seq map: %v, table name mapping: %v", tableCommitSeqMap, tableNameMapping)
 		if j.progress.PartialSyncData.IsView {
@@ -907,7 +910,7 @@ func (j *Job) partialSync() error {
 		if featureReuseRunningBackupRestoreJob {
 			name, err := j.IDest.GetValidRestoreJob(snapshotName)
 			if err != nil {
-				return nil
+				return err
 			}
 			if name != "" {
 				log.Infof("partial sync status: there has a exist restore job %s", name)
@@ -1403,6 +1406,9 @@ func (j *Job) fullSyncWithPermit() error {
 		}
 
 		tableCommitSeqMap := backupJobInfo.TableCommitSeqMap
+		if tableCommitSeqMap == nil {
+			tableCommitSeqMap = make(map[int64]int64)
+		}
 		tableNameMapping := backupJobInfo.TableNameMapping()
 		views := backupJobInfo.Views()
 
@@ -1418,7 +1424,7 @@ func (j *Job) fullSyncWithPermit() error {
 			} else if _, ok := tableCommitSeqMap[j.Src.TableId]; !ok {
 				return xerror.Errorf(xerror.Normal, "table id %d, commit seq not found", j.Src.TableId)
 			}
-		} else {
+		} else if backupJobInfo.NewBackupObjects != nil {
 			// save the view ids in the table commit seq map, to build the view mapping latter.
 			for _, view := range backupJobInfo.NewBackupObjects.Views {
 				tableNameMapping[view.Id] = view.Name
@@ -1475,7 +1481,7 @@ func (j *Job) fullSyncWithPermit() error {
 		if featureReuseRunningBackupRestoreJob {
 			restoreSnapshotName, err := j.IDest.GetValidRestoreJob(snapshotName)
 			if err != nil {
-				return nil
+				return err
 			}
 			if restoreSnapshotName != "" {
 				log.Infof("fullsync status: there has a existing restore job %s", restoreSnapshotName)
@@ -1616,10 +1622,17 @@ func (j *Job) fullSyncWithPermit() error {
 		}
 
 		for {
-			// Check if job is deleted, exit and let Delete() handle the cancel
+			// Check if job is deleted or cancelled, exit and let Delete() handle the cancel
 			if j.isDeleted.Load() {
 				log.Infof("job %s deleted during restore check loop, exiting", j.Name)
 				return nil
+			}
+			if j.ctx != nil {
+				select {
+				case <-j.ctx.Done():
+					return j.ctx.Err()
+				default:
+				}
 			}
 
 			restoreFinished, err := j.IDest.CheckRestoreFinished(restoreSnapshotName)
@@ -1631,8 +1644,11 @@ func (j *Job) fullSyncWithPermit() error {
 					tableName = j.Dest.Table
 				} else {
 					tableName, tableOrView, err = j.IDest.GetRestoreSignatureNotMatchedTableOrView(restoreSnapshotName)
-					if err != nil || len(tableName) == 0 {
-						continue
+					if err != nil {
+						return err
+					}
+					if len(tableName) == 0 {
+						return xerror.Errorf(xerror.Normal, "restore snapshot %s signature not matched, but table or view name is empty", restoreSnapshotName)
 					}
 				}
 
@@ -1651,16 +1667,14 @@ func (j *Job) fullSyncWithPermit() error {
 					j.progress.NextSubVolatile(RestoreSnapshot, inMemoryData)
 					break
 				}
-				for {
-					if tableOrView {
-						if err := j.IDest.DropTable(tableName, false); err == nil {
-							break
-						}
-					} else {
-						if err := j.IDest.DropView(tableName); err == nil {
-							break
-						}
-					}
+				var dropErr error
+				if tableOrView {
+					dropErr = j.IDest.DropTable(tableName, false)
+				} else {
+					dropErr = j.IDest.DropView(tableName)
+				}
+				if dropErr != nil {
+					return xerror.Wrapf(dropErr, xerror.Normal, "drop unmatched %s %s failed", resource, tableName)
 				}
 				log.Infof("the restore is cancelled, the unmatched %s %s is dropped, restore snapshot again", resource, tableName)
 				j.currentRestoreName = ""
@@ -1699,11 +1713,39 @@ func (j *Job) fullSyncWithPermit() error {
 				if snapshotResp.GetCommitSeq() > 0 {
 					commitSeq = utils.Min(commitSeq, snapshotResp.GetCommitSeq())
 				}
+				if commitSeq == math.MaxInt64 {
+					// Fallback for view-only (or empty) snapshots when FE did not return a positive CommitSeq.
+					// Never persist math.MaxInt64 as the incremental cursor, which would skip all future binlogs.
+					fallbackSeq := int64(0)
+					if j.progress.LockedCommitSeq > fallbackSeq && j.progress.LockedCommitSeq < math.MaxInt64 {
+						fallbackSeq = j.progress.LockedCommitSeq
+					}
+					if j.progress.PrevCommitSeq > fallbackSeq && j.progress.PrevCommitSeq < math.MaxInt64 {
+						fallbackSeq = j.progress.PrevCommitSeq
+					}
+					if fallbackSeq == 0 && j.progress.CommitSeq > 0 && j.progress.CommitSeq < math.MaxInt64 {
+						fallbackSeq = j.progress.CommitSeq
+					}
+					commitSeq = fallbackSeq
+					log.Warnf("fullsync snapshot %s has no positive table or snapshot commit seq, fallback commit seq to %d (locked: %d, prev: %d, curr: %d)",
+						inMemoryData.SnapshotName, commitSeq, j.progress.LockedCommitSeq, j.progress.PrevCommitSeq, j.progress.CommitSeq)
+				}
 				j.snapshotManagedDestTablesForFullSync()
 				j.progress.TableCommitSeqMap = tableCommitSeqMap // persist in CommitNext
 				j.progress.TableNameMapping = tableNameMapping
 			case TableSync:
-				commitSeq = tableCommitSeqMap[j.Src.TableId]
+				var ok bool
+				commitSeq, ok = tableCommitSeqMap[j.Src.TableId]
+				if !ok {
+					return xerror.Errorf(xerror.Normal, "table id %d, commit seq not found in fullsync restore", j.Src.TableId)
+				}
+				// Ensure the current Src.TableId is persisted before checkpointing PersistRestoreInfo,
+				// in case an earlier ResetSrcTableIdAndNewSnapshot failed transiently to persist job info.
+				if !j.isDeleted.Load() && j.db != nil {
+					if err := j.persistJob(); err != nil {
+						return err
+					}
+				}
 			}
 
 			j.currentRestoreName = "" // Restore done, clear the name
@@ -3801,9 +3843,32 @@ func (j *Job) HandleReplaceTableRecord(commitSeq int64, r *record.ReplaceTableRe
 				r.OriginTableName, r.OriginTableId, r.NewTableName, r.NewTableId, commitSeq)
 			return nil
 		} else if originTableSynced && !r.SwapTable {
-			log.Infof("filter replace table binlog, the origin table %s id %d already synced, commit seq: %d, swap = false",
-				r.OriginTableName, r.OriginTableId, commitSeq)
-			return j.cleanupReplacedOriginDestTable(r)
+			// Origin table is marked synced while new table is NOT synced past commitSeq.
+			// Do not skip replacing/renaming the unsynced new table to OriginTableName:
+			// - If the mapped origin dest table still exists on target, fall through to
+			//   PrepareDestReplaceTables and ReplaceTable(swap=false) so origin is replaced
+			//   by new table and mappings are updated atomically.
+			// - Otherwise, clean stale origin mappings and partial-sync the unsynced new table
+			//   under OriginTableName with ownership checks.
+			originDestId := j.progress.TableMapping[r.OriginTableId]
+			originExists := false
+			if originDestId > 0 {
+				actualOriginName, err := j.destMeta.GetTableNameById(originDestId)
+				if err != nil {
+					return err
+				}
+				originExists = actualOriginName != ""
+			}
+			if !originExists {
+				log.Infof("origin table %s id %d already synced and absent on dest for non-swap replace, cleaning origin mapping and partial syncing new table %d as %s, commit seq: %d",
+					r.OriginTableName, r.OriginTableId, r.NewTableId, r.OriginTableName, commitSeq)
+				if err := j.cleanupReplacedOriginDestTable(r); err != nil {
+					return err
+				}
+				return j.startSwapReplacePartialSync(commitSeq, r.NewTableId, r.OriginTableId, r.OriginTableName)
+			}
+			log.Infof("origin table %s id %d marked synced while new table %s id %d is not synced at commit seq %d (swap=false); executing dest replace",
+				r.OriginTableName, r.OriginTableId, r.NewTableName, r.NewTableId, commitSeq)
 		} else if originTableSynced && r.SwapTable {
 			return j.startSwapReplacePartialSync(commitSeq, r.NewTableId, r.OriginTableId, r.OriginTableName)
 		} else if newTableSynced && !r.SwapTable {

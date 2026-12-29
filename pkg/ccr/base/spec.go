@@ -55,6 +55,7 @@ const (
 	BackupStatePending   BackupState = iota
 	BackupStateFinished  BackupState = iota
 	BackupStateCancelled BackupState = iota
+	BackupStateRunning   BackupState = iota
 )
 
 func (s BackupState) String() string {
@@ -63,6 +64,8 @@ func (s BackupState) String() string {
 		return "unknown"
 	case BackupStatePending:
 		return "pending"
+	case BackupStateRunning:
+		return "running"
 	case BackupStateFinished:
 		return "finished"
 	case BackupStateCancelled:
@@ -73,9 +76,11 @@ func (s BackupState) String() string {
 }
 
 func ParseBackupState(state string) BackupState {
-	switch state {
+	switch strings.ToUpper(strings.TrimSpace(state)) {
 	case "PENDING":
 		return BackupStatePending
+	case "SNAPSHOTING", "UPLOAD_SNAPSHOT", "UPLOADING", "SAVE_META", "UPLOAD_INFO":
+		return BackupStateRunning
 	case "FINISHED":
 		return BackupStateFinished
 	case "CANCELLED":
@@ -92,6 +97,7 @@ const (
 	RestoreStatePending   RestoreState = iota
 	RestoreStateFinished  RestoreState = iota
 	RestoreStateCancelled RestoreState = iota
+	RestoreStateRunning   RestoreState = iota
 )
 
 func (s RestoreState) String() string {
@@ -100,6 +106,8 @@ func (s RestoreState) String() string {
 		return "unknown"
 	case RestoreStatePending:
 		return "pending"
+	case RestoreStateRunning:
+		return "running"
 	case RestoreStateFinished:
 		return "finished"
 	case RestoreStateCancelled:
@@ -110,9 +118,11 @@ func (s RestoreState) String() string {
 }
 
 func _parseRestoreState(state string) RestoreState {
-	switch state {
+	switch strings.ToUpper(strings.TrimSpace(state)) {
 	case "PENDING":
 		return RestoreStatePending
+	case "SNAPSHOTING", "DOWNLOAD", "DOWNLOADING", "COMMIT", "COMMITING":
+		return RestoreStateRunning
 	case "FINISHED":
 		return RestoreStateFinished
 	case "CANCELLED":
@@ -762,8 +772,10 @@ func (s *Spec) CancelBackupIfExists(snapshotName string) error {
 	}
 	defer rows.Close()
 
+	found := false
 	var backupState BackupState = BackupStateUnknown
 	if rows.Next() {
+		found = true
 		rowParser := utils.NewRowParser()
 		if err := rowParser.Parse(rows); err != nil {
 			return xerror.Wrap(err, xerror.Normal, "parse backup info failed")
@@ -776,7 +788,11 @@ func (s *Spec) CancelBackupIfExists(snapshotName string) error {
 		backupState = info.State
 	}
 
-	if backupState == BackupStateCancelled || backupState == BackupStateFinished || backupState == BackupStateUnknown {
+	if err := rows.Err(); err != nil {
+		return xerror.Wrapf(err, xerror.Normal, "show backup failed, sql: %s", sql)
+	}
+
+	if !found || backupState == BackupStateCancelled || backupState == BackupStateFinished {
 		log.Debugf("skip cancel backup %s: not found or already completed/cancelled", snapshotName)
 		return nil
 	}
