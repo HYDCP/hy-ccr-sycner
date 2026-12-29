@@ -498,13 +498,13 @@ func (j *IngestBinlogJob) prepareIndex(arg *prepareIndexArg) {
 		return
 	}
 
-	srcIter := srcTablets.IterMut()
+	srcIter := srcTablets.Iter()
 	if !srcIter.First() {
 		j.setError(xerror.Errorf(xerror.Meta, "src tablets First() failed"))
 		return
 	}
 
-	destIter := destTablets.IterMut()
+	destIter := destTablets.Iter()
 	if !destIter.First() {
 		j.setError(xerror.Errorf(xerror.Meta, "dest tablets First() failed"))
 		return
@@ -790,44 +790,208 @@ func (j *IngestBinlogJob) runTabletIngestJobs(ctx context.Context) {
 	j.wg.Wait()
 }
 
+// isCachedSrcMetaUsable validates that a cached src ThriftMeta still covers all
+// hot tables/partitions/indexes in j.tableRecords and that every source tablet
+// has at least one replica whose version >= partitionRecord.Version.
+//
+// structuralMismatch is true when a table/partition/index is missing from the
+// cached snapshot (indicating topology drift rather than just a newer binlog
+// version on the same hot partition).
+func (j *IngestBinlogJob) isCachedSrcMetaUsable(srcMeta *ThriftMeta) (usable bool, structuralMismatch bool) {
+	if srcMeta == nil {
+		return false, false
+	}
+
+	job := j.ccrJob
+	for _, tableRecord := range j.tableRecords {
+		if srcMeta.IsTableDropped(tableRecord.Id) {
+			continue
+		}
+		if len(tableRecord.PartitionRecords) == 0 || len(tableRecord.IndexIds) == 0 {
+			return false, true
+		}
+
+		var srcTableId int64
+		switch job.SyncType {
+		case TableSync:
+			srcTableId = job.Src.TableId
+		case DBSync:
+			srcTableId = tableRecord.Id
+		default:
+			return false, true
+		}
+
+		srcPartitionMap, err := srcMeta.GetPartitionRangeMap(srcTableId)
+		if err != nil {
+			return false, true
+		}
+
+		for _, partitionRecord := range tableRecord.PartitionRecords {
+			if partitionRecord.IsTemp || srcMeta.IsPartitionDropped(partitionRecord.Id) {
+				continue
+			}
+			if _, ok := srcPartitionMap[partitionRecord.Range]; !ok {
+				return false, true
+			}
+
+			srcIndexIdMap, err := srcMeta.GetIndexIdMap(srcTableId, partitionRecord.Id)
+			if err != nil {
+				return false, true
+			}
+
+			for _, indexId := range tableRecord.IndexIds {
+				if _, ok := job.Extra.DroppedIndexes[indexId]; ok || srcMeta.IsIndexDropped(indexId) {
+					continue
+				}
+				if featureFilterShadowIndexesUpsert && job.progress != nil {
+					if _, ok := job.progress.ShadowIndexes[indexId]; ok {
+						continue
+					}
+				}
+				if _, ok := srcIndexIdMap[indexId]; !ok {
+					return false, true
+				}
+
+				srcTablets, err := srcMeta.GetTablets(srcTableId, partitionRecord.Id, indexId)
+				if err != nil {
+					return false, true
+				}
+				iter := srcTablets.Iter()
+				for ok := iter.First(); ok; ok = iter.Next() {
+					srcTablet := iter.Value()
+					hasFreshReplica := false
+					srcTablet.ReplicaMetas.Scan(func(_ int64, srcReplica *ReplicaMeta) bool {
+						if srcReplica.Version >= partitionRecord.Version {
+							hasFreshReplica = true
+							return false
+						}
+						return true
+					})
+					if !hasFreshReplica {
+						return false, false
+					}
+				}
+			}
+		}
+	}
+
+	return true, false
+}
+
+// isCachedDestMetaUsable validates that a cached dest ThriftMeta still covers
+// all hot partitions (and, when srcMeta is available, matching indexes/tablets)
+// required by j.tableRecords.
+func (j *IngestBinlogJob) isCachedDestMetaUsable(srcMeta, destMeta *ThriftMeta) bool {
+	if destMeta == nil {
+		return false
+	}
+
+	job := j.ccrJob
+	for _, tableRecord := range j.tableRecords {
+		if srcMeta != nil && srcMeta.IsTableDropped(tableRecord.Id) {
+			continue
+		}
+
+		var srcTableId, destTableId int64
+		switch job.SyncType {
+		case TableSync:
+			srcTableId = job.Src.TableId
+			destTableId = job.Dest.TableId
+		case DBSync:
+			srcTableId = tableRecord.Id
+			var ok bool
+			destTableId, ok = j.tableMapping[tableRecord.Id]
+			if !ok {
+				return false
+			}
+		default:
+			return false
+		}
+
+		destPartitionMap, err := destMeta.GetPartitionRangeMap(destTableId)
+		if err != nil {
+			return false
+		}
+
+		for _, partitionRecord := range tableRecord.PartitionRecords {
+			if partitionRecord.IsTemp {
+				continue
+			}
+			if srcMeta != nil && srcMeta.IsPartitionDropped(partitionRecord.Id) {
+				continue
+			}
+
+			destPart, ok := destPartitionMap[partitionRecord.Range]
+			if !ok {
+				return false
+			}
+			destIndexNameMap, destBaseIndex, err := destMeta.GetIndexNameMap(destTableId, destPart.Id)
+			if err != nil {
+				return false
+			}
+
+			if srcMeta != nil {
+				srcIndexIdMap, err := srcMeta.GetIndexIdMap(srcTableId, partitionRecord.Id)
+				if err != nil {
+					return false
+				}
+				for _, indexId := range tableRecord.IndexIds {
+					if _, ok := job.Extra.DroppedIndexes[indexId]; ok || srcMeta.IsIndexDropped(indexId) {
+						continue
+					}
+					if featureFilterShadowIndexesUpsert && job.progress != nil {
+						if _, ok := job.progress.ShadowIndexes[indexId]; ok {
+							continue
+						}
+					}
+					srcIndexMeta, ok := srcIndexIdMap[indexId]
+					if !ok {
+						return false
+					}
+					destIndexName := srcIndexMeta.Name
+					if job.SyncType == TableSync && destIndexName == job.Src.Table {
+						destIndexName = job.Dest.Table
+					} else if srcIndexMeta.IsBaseIndex {
+						destIndexName = destBaseIndex.Name
+					}
+					destIndexMeta, ok := destIndexNameMap[destIndexName]
+					if !ok {
+						return false
+					}
+					if srcIndexMeta.TabletMetas.Len() != destIndexMeta.TabletMetas.Len() {
+						return false
+					}
+				}
+			}
+		}
+	}
+
+	return true
+}
+
 func (j *IngestBinlogJob) prepareMeta() {
 	log.Tracef("txn %d ingest binlog: prepare meta with %d table records", j.txnId, len(j.tableRecords))
-	srcTableIds := make([]int64, 0, len(j.tableRecords))
 	job := j.ccrJob
 	factory := j.factory
+
+	srcTableIds := make([]int64, 0, len(j.tableRecords))
+	destTableIds := make([]int64, 0, len(j.tableRecords))
 
 	switch job.SyncType {
 	case DBSync:
 		for _, tableRecord := range j.tableRecords {
-			srcTableIds = append(srcTableIds, tableRecord.Id)
-		}
-	case TableSync:
-		srcTableIds = append(srcTableIds, job.Src.TableId)
-	default:
-		err := xerror.Panicf(xerror.Normal, "invalid sync type: %s", job.SyncType)
-		j.setError(err)
-		return
-	}
-
-	srcMeta, err := factory.NewThriftMeta(&job.Src, j.ccrJob.factory, srcTableIds)
-	if err != nil {
-		j.setError(err)
-		return
-	}
-
-	destTableIds := make([]int64, 0, len(j.tableRecords))
-	switch job.SyncType {
-	case DBSync:
-		for _, srcTableId := range srcTableIds {
-			if destTableId, ok := j.tableMapping[srcTableId]; ok {
-				destTableIds = append(destTableIds, destTableId)
-			} else {
+			srcTableId := tableRecord.Id
+			destTableId, ok := j.tableMapping[srcTableId]
+			if !ok {
 				err := xerror.XWrapf(errNotFoundDestMappingTableId, "src table id: %d", srcTableId)
 				j.setError(err)
 				return
 			}
+			srcTableIds = append(srcTableIds, srcTableId)
+			destTableIds = append(destTableIds, destTableId)
 		}
 	case TableSync:
+		srcTableIds = append(srcTableIds, job.Src.TableId)
 		destTableIds = append(destTableIds, job.Dest.TableId)
 	default:
 		err := xerror.Panicf(xerror.Normal, "invalid sync type: %s", job.SyncType)
@@ -835,10 +999,78 @@ func (j *IngestBinlogJob) prepareMeta() {
 		return
 	}
 
-	destMeta, err := factory.NewThriftMeta(&job.Dest, j.ccrJob.factory, destTableIds)
-	if err != nil {
-		j.setError(err)
-		return
+	srcTableIds = normalizeTableIds(srcTableIds)
+	destTableIds = normalizeTableIds(destTableIds)
+
+	srcKey := thriftMetaCacheKey(job.Src.DbId, srcTableIds)
+	destKey := thriftMetaCacheKey(job.Dest.DbId, destTableIds)
+
+	srcMeta, srcGen, srcHit := job.thriftMetaCache.get(true, srcKey)
+	destMeta, destGen, destHit := job.thriftMetaCache.get(false, destKey)
+
+	if srcHit {
+		usable, structuralMismatch := j.isCachedSrcMetaUsable(srcMeta)
+		if !usable {
+			srcMeta = nil
+			srcHit = false
+			if structuralMismatch {
+				job.invalidateThriftMetaCache()
+				destMeta = nil
+				destHit = false
+				srcGen = job.thriftMetaCache.currentGeneration()
+				destGen = srcGen
+			}
+		}
+	}
+
+	if destHit && !j.isCachedDestMetaUsable(srcMeta, destMeta) {
+		destMeta = nil
+		destHit = false
+	}
+
+	if !srcHit && !destHit {
+		var (
+			srcErr  error
+			destErr error
+			wg      sync.WaitGroup
+		)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			srcMeta, srcErr = factory.NewThriftMeta(&job.Src, job.factory, srcTableIds)
+		}()
+		go func() {
+			defer wg.Done()
+			destMeta, destErr = factory.NewThriftMeta(&job.Dest, job.factory, destTableIds)
+		}()
+		wg.Wait()
+
+		if srcErr != nil {
+			j.setError(srcErr)
+			return
+		}
+		if destErr != nil {
+			j.setError(destErr)
+			return
+		}
+		job.thriftMetaCache.put(true, srcKey, srcMeta, srcGen)
+		job.thriftMetaCache.put(false, destKey, destMeta, destGen)
+	} else if !srcHit {
+		var err error
+		srcMeta, err = factory.NewThriftMeta(&job.Src, job.factory, srcTableIds)
+		if err != nil {
+			j.setError(err)
+			return
+		}
+		job.thriftMetaCache.put(true, srcKey, srcMeta, srcGen)
+	} else if !destHit {
+		var err error
+		destMeta, err = factory.NewThriftMeta(&job.Dest, job.factory, destTableIds)
+		if err != nil {
+			j.setError(err)
+			return
+		}
+		job.thriftMetaCache.put(false, destKey, destMeta, destGen)
 	}
 
 	j.srcMeta = srcMeta
@@ -902,6 +1134,7 @@ func (j *IngestBinlogJob) applyDroppedBinlogs() {
 				continue
 			}
 
+			j.ccrJob.invalidateThriftMetaCache()
 			j.ccrJob.Extra.PartialSnapshotParams = &PartialSnapshotParams{
 				TableId:    alterJobRecord.TableId,
 				TableName:  alterJobRecord.TableName,
@@ -930,6 +1163,7 @@ func (j *IngestBinlogJob) applyDroppedBinlogs() {
 
 		// Apply the drop rollup binlog to the dest cluster
 		log.Infof("txn %d ingest binlog: apply drop rollup binlog, commitSeq: %d", j.txnId, commitSeq)
+		j.ccrJob.invalidateThriftMetaCache()
 		allowNotExists := true
 		err = j.ccrJob.handleDropRollup(binlog, allowNotExists)
 		if err != nil {
@@ -962,6 +1196,7 @@ func (j *IngestBinlogJob) Prepare() {
 	for _, step := range steps {
 		step()
 		if err := j.Error(); err != nil {
+			j.ccrJob.invalidateThriftMetaCache()
 			return
 		}
 	}
@@ -978,4 +1213,7 @@ func isMatchTableId(tableRecords []*record.TableRecord, tableId int64) bool {
 
 func (j *IngestBinlogJob) Ingest(ctx context.Context) {
 	j.runTabletIngestJobs(ctx)
+	if j.Error() != nil {
+		j.ccrJob.invalidateThriftMetaCache()
+	}
 }

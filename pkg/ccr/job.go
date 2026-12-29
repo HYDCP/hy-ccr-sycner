@@ -242,6 +242,7 @@ type Job struct {
 	isDeleted atomic.Bool   `json:"-"`
 
 	asyncMvTableCache  map[int64]struct{}      `json:"-"`
+	thriftMetaCache    thriftMetaCache         `json:"-"`
 	concurrencyManager *rpc.ConcurrencyManager `json:"-"`
 	pipelineCtx        *JobPipelineContext     `json:"-"`
 
@@ -679,8 +680,16 @@ func (j *Job) handlePartialSyncTableNotFound() error {
 	}
 }
 
+func (j *Job) invalidateThriftMetaCache() {
+	if j == nil {
+		return
+	}
+	j.thriftMetaCache.invalidate()
+}
+
 // Like fullSync, but only backup and restore partial of the partitions of a table.
 func (j *Job) partialSync() error {
+	j.invalidateThriftMetaCache()
 	type inMemoryData struct {
 		SnapshotName          string                        `json:"snapshot_name"`
 		SnapshotResp          *festruct.TGetSnapshotResult_ `json:"snapshot_resp"`
@@ -1227,6 +1236,7 @@ func (j *Job) partialSync() error {
 }
 
 func (j *Job) fullSync() error {
+	j.invalidateThriftMetaCache()
 	switch j.progress.SubSyncState {
 	case BeginCreateSnapshot:
 		backupResourceKey := buildBackupRestoreLimitKey(backupLimitResource, j.Src)
@@ -2157,6 +2167,9 @@ func (j *Job) ingestBinlog(commitSeq, txnId int64, tableRecords []*record.TableR
 
 func (j *Job) handleUpsertWithRetry(binlog *festruct.TBinlog) error {
 	err := j.handleUpsert(binlog)
+	if err != nil {
+		j.invalidateThriftMetaCache()
+	}
 	if !xerror.IsCategory(err, xerror.Meta) {
 		return err
 	}
@@ -2346,6 +2359,7 @@ func (j *Job) handleUpsert(binlog *festruct.TBinlog) error {
 				for _, tableRecord := range inMemoryData.TableRecords {
 					delete(j.progress.TableMapping, tableRecord.Id)
 				}
+				j.invalidateThriftMetaCache()
 			}
 			return xerror.Errorf(xerror.Normal, "begin txn failed, status: %v", beginTxnResp.GetStatus())
 		}
@@ -4683,6 +4697,10 @@ func (j *Job) handleNonBarrierBinlog(binlog *festruct.TBinlog) error {
 		return j.handleUpsertWithRetry(binlog)
 	}
 
+	// Any non-UPSERT binlog (DDL/partition/table/rollup change) may mutate table topology.
+	j.invalidateThriftMetaCache()
+	defer j.invalidateThriftMetaCache()
+
 	if prevTxnId := j.progress.PrevTxnId; prevTxnId != -1 {
 		dest := &j.Dest
 		log.Infof("wait prev txn id: %d published", prevTxnId)
@@ -5020,6 +5038,7 @@ func (j *Job) sync() error {
 
 // if err is Panic, return it
 func (j *Job) handleError(jobName string, err error) error {
+	j.invalidateThriftMetaCache()
 	// context.Canceled is normal when job is deleted, don't log as error
 	if errors.Is(err, context.Canceled) {
 		log.Debugf("job %s sync cancelled due to deletion", jobName)
@@ -5114,6 +5133,7 @@ func (j *Job) runSyncRound() error {
 }
 
 func (j *Job) NewSnapshot(commitSeq int64, fullSyncInfo string) error {
+	j.invalidateThriftMetaCache()
 	log.Infof("new snapshot, commitSeq: %d, prevCommitSeq: %d, prevSyncState: %s, prevSubSyncState: %s",
 		commitSeq, j.progress.PrevCommitSeq, j.progress.SyncState, j.progress.SubSyncState)
 
@@ -5181,6 +5201,7 @@ func (j *Job) NewPartialSnapshot(tableId int64, table string, partitions []strin
 
 func (j *Job) newPartialSnapshotWithMeta(tableId int64, table string, partitions []string, replace, isView bool,
 	renamed bool, oldDestTableId int64, oldDestTableName string, expectedPartitionIds map[string]int64) error {
+	j.invalidateThriftMetaCache()
 	if !isView && j.SyncType == TableSync && table != j.Src.Table {
 		return xerror.Errorf(xerror.Normal,
 			"partial sync table name is not equals to the source name %s, table: %s, sync type: table", j.Src.Table, table)
@@ -5375,12 +5396,14 @@ func (j *Job) CheckCreateTable(tableName, expectedStr string) (bool, error) {
 
 // stop job
 func (j *Job) Stop() {
+	j.invalidateThriftMetaCache()
 	close(j.stop)
 }
 
 // delete job
 func (j *Job) Delete() {
 	j.isDeleted.Store(true)
+	j.invalidateThriftMetaCache()
 
 	// 1. Set interrupt signal to let pipeline loop detect deletion
 	atomic.AddInt32(&j.Extra.InterruptSignal, 1)
@@ -5568,6 +5591,7 @@ func (j *Job) changeJobState(state JobState) error {
 		return err
 	}
 
+	j.invalidateThriftMetaCache()
 	j.updateJobStatus()
 
 	log.Debugf("change job %s state from %s to %s", j.Name, originState, state)
@@ -5658,9 +5682,11 @@ func (j *Job) UpdateHostMapping(srcHostMaps, destHostMaps map[string]string) err
 	if err := j.persistJob(); err != nil {
 		j.Src.HostMapping = oldSrcHostMapping
 		j.Dest.HostMapping = oldDestHostMapping
+		j.invalidateThriftMetaCache()
 		return err
 	}
 
+	j.invalidateThriftMetaCache()
 	log.Debugf("update job %s src host mapping %+v, dest host mapping: %+v", j.Name, srcHostMaps, destHostMaps)
 	return nil
 }
@@ -5706,8 +5732,13 @@ func (j *Job) SkipBinlog(params SkipBinlogParams) error {
 
 // InvalidateBackendsCache invalidates the backends cache for both src and dest clusters.
 func (j *Job) InvalidateBackendsCache() {
-	j.srcMeta.InvalidateBackendsCache()
-	j.destMeta.InvalidateBackendsCache()
+	j.invalidateThriftMetaCache()
+	if j.srcMeta != nil {
+		j.srcMeta.InvalidateBackendsCache()
+	}
+	if j.destMeta != nil {
+		j.destMeta.InvalidateBackendsCache()
+	}
 }
 
 func (j *Job) GetSpecifiedBinlog(commitSeq int64) (*festruct.TBinlog, error) {
