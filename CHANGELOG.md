@@ -21,7 +21,7 @@
 
 - **目标库须由 CCR 独占**：不建议外部并发对目标库执行同名 DDL（非独占目标库下外部并发改名/同名替换存在回退全量误删风险，见 HYDCP/hy-ccr-sycner#84）。
 - **新开关默认关闭且向后兼容线上 Doris FE**：未升级配套 Doris FE 前严禁开启 `-resync_not_continuous_partitions`（需 `hy-doris` #160/#161 且两端先全量对齐）与 `-backup_logical_digest`（需双端 FE 含 `hy-doris` #151，否则备份直接报错）。
-- **与 `ccr-platform` 数据校验联用**：`ccr-platform` 已在 `main`（HYDCP/hy-ccr-platform#484，预计随 `v1.4.0-rc.4` 发布）适配 `rc10` `/job_lags` 同步位置；若生产平台仍为 `v1.4.0-rc.1`～`v1.4.0-rc.3`，升级 Syncer 至 `rc10` 前须先升级平台或临时关闭数据校验。
+- **与 `ccr-platform` 数据校验联用**：`ccr-platform` 已在 `main`（HYDCP/hy-ccr-platform#484，`v1.4.0-rc.4` 及之后版本包含）适配 `rc10` `/job_lags` 同步位置；若生产平台仍为 `v1.4.0-rc.1`～`v1.4.0-rc.3`，升级 Syncer 至 `rc10` 前须先升级平台或临时关闭数据校验。
 - 完整变更、升级与回退步骤见 [发布说明](doc/releases/hy-ccr-3.0.6-rc10.md)。
 
 # hy-ccr-3.0.6-rc08.3

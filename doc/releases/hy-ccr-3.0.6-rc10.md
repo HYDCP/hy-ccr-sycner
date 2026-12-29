@@ -36,7 +36,7 @@ HYDCP 3.0.6 发布线的下一个功能版本，发布分支为 `release/3.0.6-r
 完整纳入监控诊断方案 S1–S3，并补齐面向数据校验的同步位置字段：
 
 - **`BINLOG_TOO_OLD_COMMIT_SEQ` 显式上报（S1）**：收到该状态码时记 ERROR 日志并在任务内存标记 `binlog_gap_suspected`（附带 `binlog_gap_first_seen_at`、`binlog_gap_commit_seq`），不再静默吞掉数据缺口信号；随后续全量同步完成或进程重启清除。
-- **`POST /job_status` 暴露同步错误详情（S2）**：在任务内存独立小锁中维护 `last_error`（按 UTF-8 截断至 1KB）、`last_error_category`、`last_error_at`、`first_failure_at`、`consecutive_failures`、`last_success_at`、`panicked` 及最近 10 条合并去重后的 `recent_errors`，不访问元库、不持有 `JobManager` 锁。
+- **`POST /job_status` 暴露同步错误详情（S2）**：新增错误统计在任务内存独立小锁中维护与读取，暴露 `last_error`（按 UTF-8 截断至 1KB）、`last_error_category`、`last_error_at`、`first_failure_at`、`consecutive_failures`、`last_success_at`、`panicked` 及最近 10 条合并去重后的 `recent_errors`，不额外访问元库、不增加 `JobManager` 锁争用（`/job_status` 请求路由与任务查找沿用原有逻辑）。
 - **`GET /job_lags` 批量延迟与同步位置接口（S3、#86）**：
   - JobCollector 每轮构建完整快照并通过原子指针整体替换发布；`/job_lags` 仅读快照与任务内存错误摘要，无元库和 FE 访问、不持有 `JobManager` 锁，按任务名排序返回本节点全部未删除任务（不做 303 转发）。
   - 由启动参数 `-feature_job_lags`（默认 `true`）控制，并在 `GET /features` 中声明；设为 `false` 时返回 `success:false`，平台自动回退至逐任务 `/get_lag`。
@@ -70,7 +70,7 @@ HYDCP 3.0.6 发布线的下一个功能版本，发布分支为 `release/3.0.6-r
    - 开启 `-resync_not_continuous_partitions` 需目标 FE 包含 `hy-doris` #160/#161 且两端先完成一次全量同步对齐，并且带令牌提交会等待事务可见（忽略 `-feature_skip_waiting_txn_publish`），同步吞吐会下降。
    - 开启 `-backup_logical_digest` 强依赖**源端与目标端 FE 均升级到包含 `hy-doris` #151 的版本**，否则旧 FE 会直接报 `Unknown backup job properties` 导致备份失败。
 3. **与 `ccr-platform` 联用数据校验的兼容要求**：
-   - `ccr-platform` 已在 `main` 分支（[HYDCP/hy-ccr-platform#484](https://github.com/HYDCP/hy-ccr-platform/pull/484)，预计随 `v1.4.0-rc.4` 发布）完成对 Syncer `rc10` `GET /job_lags` 同步位置字段（`next_commit_seq`、`last_binlog_timestamp_ms`）的适配。
+   - `ccr-platform` 已在 `main` 分支（[HYDCP/hy-ccr-platform#484](https://github.com/HYDCP/hy-ccr-platform/pull/484)，`v1.4.0-rc.4` 及之后版本包含）完成对 Syncer `rc10` `GET /job_lags` 同步位置字段（`next_commit_seq`、`last_binlog_timestamp_ms`）的适配。
    - **若生产 `ccr-platform` 仍停留在 `v1.4.0-rc.1`～`v1.4.0-rc.3`**：这些版本遇到 `/job_lags` 给出的同步位置会按「拿不到」处理，库级任务有积压时数据校验不再等待追平，可能把尚未同步到的新表/新分区提前报成严重异常。升级 Syncer 至 `rc10` 前，**须先升级平台至包含 #484 的版本，或临时关闭平台数据校验**（`monitoring.features.data_verification: false`）。
    - 未启用数据校验时，Syncer 升级到 `rc10` 后平台无需重启，约 10 分钟内自动从 `/get_lag` 切换至 `/job_lags`，并解锁「持续报错」「疑似数据缺口」与诊断面板「最近错误」。
 4. **日志格式变化（#14、#36、#51）**：
@@ -94,7 +94,7 @@ HYDCP 3.0.6 发布线的下一个功能版本，发布分支为 `release/3.0.6-r
 ```sh
 export GOTOOLCHAIN=local
 go build ./pkg/... ./cmd/ccr_syncer
-go vet ./pkg/ccr ./pkg/service ./cmd/ccr_syncer
+go vet ./pkg/ccr ./pkg/rpc ./pkg/service ./pkg/storage ./cmd/ccr_syncer
 go test -count=1 $(go list ./... | grep -v /cmd | grep -v kitex_gen) ./cmd/ccr_syncer
 go test -race -count=1 ./pkg/ccr ./pkg/service ./cmd/ccr_syncer
 ```
@@ -115,7 +115,7 @@ make tarball
 2. 确认目标库由 CCR 独占，并记录当前启动参数（含 `-backends_cache_ttl`）、元库备份与运行任务清单。
 3. 保持 `-resync_not_continuous_partitions` 与 `-backup_logical_digest` 为默认关闭（不额外传入），逐台替换二进制并重启滚动升级。
 4. 升级后检查：
-   - `GET /version` 输出 `hy-ccr-3.0.6-rc10:<commit-sha>`；
+   - `GET /version` 返回的 `version` 字段为 `hy-ccr-3.0.6-rc10:<commit-sha>`；
    - `GET /features` 包含 `feature_job_lags`（`true`）；
    - `GET /job_lags` 返回本节点任务列表，已计算任务带 `next_commit_seq`（无积压为 `0`），有最新源端时间时带 `last_binlog_timestamp_ms`；
    - `POST /job_status` 返回错误摘要字段，既有增量/全量任务推进正常。
@@ -125,4 +125,4 @@ make tarball
 
 - 没有元库表结构变更，原有启动参数与 `start_syncer.sh` 兼容。
 - 停止新进程，若曾传入本版新增参数（`-feature_job_lags`、`-resync_not_continuous_partitions`、`-backup_logical_digest`），先从启动脚本或 `config_file` 中移除，换回 `rc08.3` 二进制并启动。
-- 不要用旧备份覆盖仍在使用的共享元库；`rc08.3` 反序列化 progress 时会忽略本版新增的可选字段。回退后 `/job_lags` 返回 404，平台在约 10 分钟内自动回退到 `/get_lag` 采集。
+- 不要用旧备份覆盖仍在使用的共享元库；`rc08.3` 反序列化 progress 时会忽略本版新增的可选字段。回退后 `/job_lags` 返回 404，平台在下一轮采集即自动回退到 `/get_lag`（后续按约 10 分钟周期重新探测 `/job_lags`）。
