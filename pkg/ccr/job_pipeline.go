@@ -11,6 +11,7 @@ import (
 	festruct "github.com/selectdb/ccr_syncer/pkg/rpc/kitex_gen/frontendservice"
 	tstatus "github.com/selectdb/ccr_syncer/pkg/rpc/kitex_gen/status"
 	ttypes "github.com/selectdb/ccr_syncer/pkg/rpc/kitex_gen/types"
+	"github.com/selectdb/ccr_syncer/pkg/storage"
 	utils "github.com/selectdb/ccr_syncer/pkg/utils"
 	"github.com/selectdb/ccr_syncer/pkg/xerror"
 	"github.com/selectdb/ccr_syncer/pkg/xmetrics"
@@ -194,18 +195,27 @@ func (ctx *JobPipelineContext) takeNextCommitableTxn(wait bool) (*TxnContext, er
 // |    ROLLBACK_PIPELINE <----+----------------+---------------+
 func (j *Job) pipelineSync() error {
 	log.Trace("start pipeline sync")
+	if j.IsOwnershipLost() {
+		if j.pipelineCtx != nil {
+			j.resetPipeline()
+		}
+		return storage.ErrOwnershipLost
+	}
 
 	// May rollback the pipeline
 	if j.isNeedRollbackPipeline() {
 		if err := j.rollbackPipeline(); err != nil {
 			return err
 		}
+		if j.IsOwnershipLost() {
+			return storage.ErrOwnershipLost
+		}
 	}
 
 	j.drainStaledBinlogs()
 
 	hasMoreBinlogs := true
-	for !j.hasInterruptSignal() {
+	for !j.hasInterruptSignal() && !j.IsOwnershipLost() {
 		switch j.progress.SubSyncState {
 		case Done:
 			log.Tracef("pipeline sync: done")
@@ -358,6 +368,12 @@ func (j *Job) pipelineSync() error {
 				nextState = RollbackPipeline
 			}
 			j.progress.DoneSubCheckpoint(nextState, data)
+			if j.IsOwnershipLost() {
+				if j.pipelineCtx != nil {
+					j.resetPipeline()
+				}
+				return storage.ErrOwnershipLost
+			}
 
 			// release the binlogs before PrevCommitSeq.
 			if err := j.lockBinlog(j.progress.PrevCommitSeq); err != nil {
@@ -398,6 +414,13 @@ func (j *Job) pipelineSync() error {
 		default:
 			return xerror.Errorf(xerror.Normal, "unknown pipeline sync state: %v", j.progress.SubSyncState)
 		}
+	}
+
+	if j.IsOwnershipLost() {
+		if j.pipelineCtx != nil {
+			j.resetPipeline()
+		}
+		return storage.ErrOwnershipLost
 	}
 
 	return nil
@@ -443,6 +466,7 @@ func (j *Job) initializePipelineContext() {
 	txnLink := make(chan any, 1)
 	txnLink <- struct{}{} // Send a signal to the channel, to indicate that the previous txn is ready.
 	ctx, cancel := context.WithCancel(context.Background())
+	j.setPipelineCancel(cancel)
 	j.pipelineCtx = &JobPipelineContext{
 		NextCommitSeq: j.progress.CommitSeq,
 		CommitCh:      make(chan TxnIngestResult, 100),
@@ -459,6 +483,7 @@ func (j *Job) resetPipeline() {
 	}
 
 	j.pipelineCtx.Cancel()
+	j.setPipelineCancel(nil)
 	j.pipelineCtx = nil
 }
 

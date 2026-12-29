@@ -17,7 +17,9 @@
 package ccr
 
 import (
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -40,6 +42,7 @@ type JobManager struct {
 	factory  *Factory
 	hostInfo string
 	stop     chan struct{}
+	stopOnce sync.Once
 	wg       sync.WaitGroup
 
 	// Lock-free copies for the monitoring endpoints, see job_lags.go.
@@ -95,6 +98,9 @@ func (jm *JobManager) AddJob(job *Job) error {
 	if err := jm.db.AddJob(job.Name, string(data), jm.hostInfo); err != nil {
 		return err
 	}
+	if jm.hostInfo != "" {
+		job.SetOwnership(jm.hostInfo, 1)
+	}
 
 	// Step 4: run job
 	jm.jobs[job.Name] = job
@@ -110,6 +116,7 @@ func (jm *JobManager) Recover(jobNames []string) error {
 	jm.lock.Lock()
 	defer jm.lock.Unlock()
 
+	fdb, hasFencing := jm.db.(storage.FencingDB)
 	jobs := make([]*Job, 0)
 	for _, jobName := range jobNames {
 		if _, ok := jm.jobs[jobName]; ok {
@@ -123,6 +130,11 @@ func (jm *JobManager) Recover(jobNames []string) error {
 		} else if job, err := NewJobFromJson(jobInfo, jm.db, jm.factory); err != nil {
 			return xerror.Wrapf(err, xerror.Normal, "recover job failed, job_name=%q", jobName)
 		} else {
+			if hasFencing {
+				if own, err := fdb.GetJobOwnership(jobName); err == nil {
+					job.SetOwnership(own.BelongTo, own.OwnerEpoch)
+				}
+			}
 			jobs = append(jobs, job)
 		}
 	}
@@ -135,6 +147,158 @@ func (jm *JobManager) Recover(jobNames []string) error {
 		jm.refreshJobsViewLocked()
 	}
 	return nil
+}
+
+// ReconcileJobs aligns locally running jobs with the authoritative set of jobs
+// (jobName -> ownerEpoch) owned by this syncer in metadata DB.
+// Any local job that is no longer owned by this host or whose owner_epoch changed
+// is verified against DB and immediately stepped down and unloaded; any missing
+// job in expectedJobs is recovered with its exact owner_epoch.
+func (jm *JobManager) ReconcileJobs(expectedJobs map[string]int64) error {
+	type candidate struct {
+		name string
+		job  *Job
+	}
+
+	jm.lock.RLock()
+	candidates := make([]candidate, 0)
+	for name, job := range jm.jobs {
+		if job.IsDeleted() {
+			continue
+		}
+		expectedEpoch, ok := expectedJobs[name]
+		if !ok {
+			candidates = append(candidates, candidate{name: name, job: job})
+			continue
+		}
+		localEpoch := job.OwnerEpoch()
+		if expectedEpoch > 0 && localEpoch > 0 && expectedEpoch != localEpoch {
+			candidates = append(candidates, candidate{name: name, job: job})
+		}
+	}
+	jm.lock.RUnlock()
+
+	// Double-check candidate evictions against current DB state outside jm.lock
+	// so a concurrent AddJob committed after the snapshot started is never falsely evicted.
+	if len(candidates) > 0 {
+		confirmed := make([]candidate, 0, len(candidates))
+		fdb, hasFencing := jm.db.(storage.FencingDB)
+		for _, c := range candidates {
+			if hasFencing {
+				own, err := fdb.GetJobOwnership(c.name)
+				if errors.Is(err, storage.ErrJobNotExists) {
+					confirmed = append(confirmed, c)
+					continue
+				}
+				if err != nil {
+					log.Warnf("reconcile verify ownership for job %s failed, skip eviction this round: %+v", c.name, err)
+					continue
+				}
+				localEpoch := c.job.OwnerEpoch()
+				if own.BelongTo != jm.hostInfo || (localEpoch > 0 && own.OwnerEpoch != localEpoch) {
+					confirmed = append(confirmed, c)
+				}
+			} else {
+				belong, err := jm.db.GetJobBelong(c.name)
+				if errors.Is(err, sql.ErrNoRows) {
+					confirmed = append(confirmed, c)
+					continue
+				}
+				if err != nil {
+					log.Warnf("reconcile verify belong for job %s failed, skip eviction this round: %+v", c.name, err)
+					continue
+				}
+				if belong != jm.hostInfo {
+					confirmed = append(confirmed, c)
+				}
+			}
+		}
+
+		if len(confirmed) > 0 {
+			evicted := make([]*Job, 0, len(confirmed))
+			jm.lock.Lock()
+			for _, c := range confirmed {
+				if cur, ok := jm.jobs[c.name]; ok && cur == c.job && !cur.IsDeleted() {
+					delete(jm.jobs, c.name)
+					evicted = append(evicted, cur)
+				}
+			}
+			if len(evicted) > 0 {
+				jm.refreshJobsViewLocked()
+			}
+			jm.lock.Unlock()
+
+			for _, job := range evicted {
+				log.Warnf("evicting stale job %s from host %s (local epoch=%d)", job.Name, jm.hostInfo, job.OwnerEpoch())
+				job.StepDown()
+			}
+		}
+	}
+
+	if len(expectedJobs) == 0 {
+		return nil
+	}
+
+	jm.lock.Lock()
+	defer jm.lock.Unlock()
+
+	jobs := make([]*Job, 0)
+	for jobName, expectedEpoch := range expectedJobs {
+		if _, ok := jm.jobs[jobName]; ok {
+			continue
+		}
+
+		log.Infof("recover job: %s (owner_epoch=%d)", jobName, expectedEpoch)
+
+		jobInfo, err := jm.db.GetJobInfo(jobName)
+		if err != nil {
+			return err
+		}
+		job, err := NewJobFromJson(jobInfo, jm.db, jm.factory)
+		if err != nil {
+			return xerror.Wrapf(err, xerror.Normal, "recover job failed, job_name=%q", jobName)
+		}
+		if jm.hostInfo != "" && expectedEpoch > 0 {
+			job.SetOwnership(jm.hostInfo, expectedEpoch)
+		}
+		jobs = append(jobs, job)
+	}
+
+	for _, job := range jobs {
+		jm.jobs[job.Name] = job
+		jm.runJob(job)
+	}
+	if len(jobs) > 0 {
+		jm.refreshJobsViewLocked()
+	}
+	return nil
+}
+
+// EvictAllJobs unloads and steps down every locally managed job (e.g. when this
+// syncer loses its lease, is removed from syncers, or is replaced by a new instance).
+func (jm *JobManager) EvictAllJobs(reason string) {
+	jm.lock.Lock()
+	if len(jm.jobs) == 0 {
+		jm.lock.Unlock()
+		return
+	}
+	evicted := make([]*Job, 0, len(jm.jobs))
+	for name, job := range jm.jobs {
+		if job.IsDeleted() {
+			continue
+		}
+		evicted = append(evicted, job)
+		delete(jm.jobs, name)
+	}
+	if len(evicted) > 0 {
+		jm.refreshJobsViewLocked()
+	}
+	jm.lock.Unlock()
+
+	for _, job := range evicted {
+		log.Warnf("evicting job %s from host %s: %s", job.Name, jm.hostInfo, reason)
+		job.StepDown()
+	}
 }
 
 // remove job
@@ -189,7 +353,9 @@ func (jm *JobManager) Stop() error {
 	jm.lock.RUnlock()
 
 	// stop job manager
-	close(jm.stop)
+	jm.stopOnce.Do(func() {
+		close(jm.stop)
+	})
 	jm.wg.Wait()
 	return nil
 }
@@ -206,13 +372,16 @@ func (jm *JobManager) runJob(job *Job) {
 				job.errStats.recordFailure(fmt.Errorf("panic: %v", r), true, time.Now())
 			}
 
-			// 2. If job was deleted, remove from map after goroutine exits
-			if job.IsDeleted() {
+			// 2. If job was deleted or stepped down due to ownership loss, remove from map after goroutine exits
+			if job.IsDeleted() || job.IsOwnershipLost() {
 				jm.lock.Lock()
-				delete(jm.jobs, job.Name)
-				jm.refreshJobsViewLocked()
+				if jm.jobs[job.Name] == job {
+					delete(jm.jobs, job.Name)
+					jm.refreshJobsViewLocked()
+				}
 				jm.lock.Unlock()
-				log.Infof("job [%s] goroutine exited, removed from map", job.Name)
+				log.Infof("job [%s] goroutine exited (deleted=%v, ownershipLost=%v), removed from map",
+					job.Name, job.IsDeleted(), job.IsOwnershipLost())
 			}
 
 			// 3. Always call wg.Done()

@@ -17,7 +17,13 @@
 package ccr
 
 import (
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"errors"
 	"fmt"
+	"os"
+	"sync"
 	"time"
 
 	"github.com/selectdb/ccr_syncer/pkg/storage"
@@ -29,6 +35,14 @@ const (
 	CHECK_DURATION = time.Second * 5
 	CHECK_TIMEOUT  = CHECK_DURATION*2 + time.Second*2
 )
+
+func newSyncerInstanceID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return hex.EncodeToString(b[:])
+	}
+	return fmt.Sprintf("inst-%d-%d", os.Getpid(), time.Now().UnixNano())
+}
 
 type CheckerState int
 
@@ -62,20 +76,27 @@ func (cs CheckerState) String() string {
 }
 
 type Checker struct {
-	lastStamp   int64
-	hostInfo    string
-	db          storage.DB
-	jobManager  *JobManager
-	state       CheckerState
-	firstCheck  bool
-	deadSyncers []string
-	err         error
-	stop        chan struct{}
+	lastStamp        int64
+	lastRefreshAt    time.Time
+	instanceID       string
+	registered       bool
+	hostInfo         string
+	db               storage.DB
+	jobManager       *JobManager
+	state            CheckerState
+	firstCheck       bool
+	updatedThisRound bool
+	deadSyncers      []string
+	checkExpiredTime int64
+	err              error
+	stop             chan struct{}
+	stopOnce         sync.Once
 }
 
 func NewChecker(hostInfo string, db storage.DB, jm *JobManager) *Checker {
 	return &Checker{
-		lastStamp:  -1,
+		lastStamp:  storage.InvalidCheckTimestamp,
+		instanceID: newSyncerInstanceID(),
 		hostInfo:   hostInfo,
 		db:         db,
 		jobManager: jm,
@@ -83,10 +104,48 @@ func NewChecker(hostInfo string, db storage.DB, jm *JobManager) *Checker {
 	}
 }
 
+func (c *Checker) InstanceID() string {
+	return c.instanceID
+}
+
+func (c *Checker) activeInstanceID() string {
+	if c.registered {
+		return c.instanceID
+	}
+	return ""
+}
+
+func (c *Checker) RegisterSyncer() error {
+	var err error
+	if fdb, ok := c.db.(storage.FencingDB); ok {
+		err = fdb.AddSyncerWithInstance(c.hostInfo, c.instanceID)
+		if err == nil {
+			c.registered = true
+		}
+	} else {
+		err = c.db.AddSyncer(c.hostInfo)
+	}
+	if err != nil {
+		return err
+	}
+	c.lastRefreshAt = time.Now()
+	return nil
+}
+
+func (c *Checker) evictOnLeaseExpiry() {
+	if !c.lastRefreshAt.IsZero() && time.Since(c.lastRefreshAt) >= CHECK_TIMEOUT {
+		log.Warnf("syncer %s (instance=%s) lease expired without heartbeat refresh for %v, evicting local jobs",
+			c.hostInfo, c.activeInstanceID(), time.Since(c.lastRefreshAt))
+		c.jobManager.EvictAllJobs("syncer heartbeat lease expired")
+	}
+}
+
 func (s *Checker) reset() {
 	s.state = checkerStateRefresh
 	s.firstCheck = true
+	s.updatedThisRound = false
 	s.deadSyncers = nil
+	s.checkExpiredTime = 0
 	s.err = nil
 }
 
@@ -123,24 +182,112 @@ func (c *Checker) next() {
 }
 
 func (c *Checker) handleRefresh() {
-	c.lastStamp, c.err = c.db.RefreshSyncer(c.hostInfo, c.lastStamp)
+	var stamp int64
+	var err error
+	if fdb, ok := c.db.(storage.FencingDB); ok {
+		stamp, err = fdb.RefreshSyncerWithInstance(c.hostInfo, c.activeInstanceID(), c.lastStamp)
+	} else {
+		stamp, err = c.db.RefreshSyncer(c.hostInfo, c.lastStamp)
+	}
+	if err != nil {
+		c.err = err
+		c.evictOnLeaseExpiry()
+		return
+	}
+	c.lastStamp = stamp
+	if stamp != storage.InvalidCheckTimestamp {
+		c.lastRefreshAt = time.Now()
+	}
 }
 
 func (c *Checker) handleUpdate() {
-	var jobs []string
-	c.lastStamp, jobs, c.err = c.db.GetStampAndJobs(c.hostInfo)
-	if len(jobs) != 0 {
-		c.err = c.jobManager.Recover(jobs)
+	c.updatedThisRound = true
+
+	if fdb, ok := c.db.(storage.FencingDB); ok {
+		stamp, jobsWithEpoch, err := fdb.GetStampAndJobsWithInstance(c.hostInfo, c.activeInstanceID())
+		if err != nil {
+			if errors.Is(err, storage.ErrSyncerNotFound) {
+				c.lastStamp = storage.InvalidCheckTimestamp
+				c.jobManager.EvictAllJobs("syncer removed from metadata db")
+			} else if errors.Is(err, storage.ErrSyncerReplaced) {
+				c.lastStamp = storage.InvalidCheckTimestamp
+				c.jobManager.EvictAllJobs("syncer instance replaced by newer process")
+			} else {
+				c.evictOnLeaseExpiry()
+			}
+			c.err = err
+			return
+		}
+		if err := c.jobManager.ReconcileJobs(jobsWithEpoch); err != nil {
+			c.err = err
+			return
+		}
+		c.lastStamp = stamp
+		c.lastRefreshAt = time.Now()
+		log.Infof("update jobs %v", jobsWithEpoch)
+		return
 	}
+
+	stamp, jobs, err := c.db.GetStampAndJobs(c.hostInfo)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			c.lastStamp = storage.InvalidCheckTimestamp
+			c.jobManager.EvictAllJobs("syncer removed from metadata db")
+		} else {
+			c.evictOnLeaseExpiry()
+		}
+		c.err = err
+		return
+	}
+	expected := make(map[string]int64, len(jobs))
+	for _, jobName := range jobs {
+		expected[jobName] = 0
+	}
+	if err := c.jobManager.ReconcileJobs(expected); err != nil {
+		c.err = err
+		return
+	}
+	c.lastStamp = stamp
+	c.lastRefreshAt = time.Now()
 	log.Infof("update jobs %v", jobs)
 }
 
 func (c *Checker) handleCheck() {
-	c.deadSyncers, c.err = c.db.GetDeadSyncers(c.lastStamp - int64(CHECK_TIMEOUT.Nanoseconds()))
+	// Even when our syncers heartbeat row was untouched, reconcile locally running
+	// jobs against metadata DB so any job moved, deleted, or epoch-bumped is evicted promptly.
+	if !c.updatedThisRound {
+		if fdb, ok := c.db.(storage.FencingDB); ok {
+			_, jobsWithEpoch, err := fdb.GetStampAndJobsWithInstance(c.hostInfo, c.activeInstanceID())
+			if err != nil {
+				if errors.Is(err, storage.ErrSyncerNotFound) {
+					c.lastStamp = storage.InvalidCheckTimestamp
+					c.jobManager.EvictAllJobs("syncer removed from metadata db")
+				} else if errors.Is(err, storage.ErrSyncerReplaced) {
+					c.lastStamp = storage.InvalidCheckTimestamp
+					c.jobManager.EvictAllJobs("syncer instance replaced by newer process")
+				} else {
+					c.evictOnLeaseExpiry()
+				}
+				c.err = err
+				return
+			}
+			if err := c.jobManager.ReconcileJobs(jobsWithEpoch); err != nil {
+				c.err = err
+				return
+			}
+		}
+	}
+
+	c.checkExpiredTime = c.lastStamp - int64(CHECK_TIMEOUT.Nanoseconds())
+	c.deadSyncers, c.err = c.db.GetDeadSyncers(c.checkExpiredTime)
 }
 
 func (c *Checker) handleRebalance() {
 	log.Infof("rebalance dead syncers: %v", c.deadSyncers)
+	if fdb, ok := c.db.(storage.FencingDB); ok {
+		c.err = fdb.RebalanceLoadFromDeadSyncersBefore(c.deadSyncers, c.checkExpiredTime)
+		return
+	}
 	c.err = c.db.RebalanceLoadFromDeadSyncers(c.deadSyncers)
 }
 
@@ -159,13 +306,6 @@ func (c *Checker) check() error {
 		case checkerStateRebalance:
 			c.handleRebalance()
 		case checkerStateFinish:
-			// if log.GetLevel() >= log.DebugLevel {
-			// 	if ans, err := c.db.GetAllData(); err != nil {
-			// 		log.Error(err)
-			// 	} else {
-			// 		log.Debugf("table data: %v", ans)
-			// 	}
-			// }
 			return nil
 		case checkerStateError:
 			return c.err
@@ -177,7 +317,7 @@ func (c *Checker) check() error {
 }
 
 func (c *Checker) Start() error {
-	if err := c.db.AddSyncer(c.hostInfo); err != nil {
+	if err := c.RegisterSyncer(); err != nil {
 		log.Errorf("add failed, host info: %s, err: %+v", c.hostInfo, err)
 		return err
 	}
@@ -190,7 +330,9 @@ func (c *Checker) Start() error {
 
 func (c *Checker) Stop() {
 	log.Info("checker stopping")
-	close(c.stop)
+	c.stopOnce.Do(func() {
+		close(c.stop)
+	})
 }
 
 func (c *Checker) run() error {
