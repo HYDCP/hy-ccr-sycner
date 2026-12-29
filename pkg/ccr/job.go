@@ -5030,6 +5030,8 @@ func (j *Job) sync() error {
 		}
 	}
 
+	j.retryPendingRollbackTxns()
+
 	j.updateJobStatus()
 	switch j.SyncType {
 	case TableSync:
@@ -5062,6 +5064,8 @@ func (j *Job) handleError(jobName string, err error) error {
 	}
 
 	if xerr.Category() == xerror.Meta {
+		j.lock.Lock()
+		defer j.lock.Unlock()
 		info := fmt.Sprintf("receive meta category error, make new snapshot, job: %s, err: %v", j.Name, err)
 		log.Warnf("%s", info)
 		_ = j.NewSnapshot(j.progress.CommitSeq, info)
@@ -5143,6 +5147,8 @@ func (j *Job) NewSnapshot(commitSeq int64, fullSyncInfo string) error {
 	if fullSyncInfo != "" {
 		j.progress.SetFullSyncInfo(fullSyncInfo)
 	}
+
+	j.cleanupPipelineBeforeSwitch("new snapshot")
 
 	j.progress.PartialSyncData = nil
 	j.progress.TableAliases = nil
@@ -5259,6 +5265,7 @@ func (j *Job) newPartialSnapshotWithMeta(tableId int64, table string, partitions
 			commitSeq, tableId, table, partitions, isView)
 	}
 
+	j.cleanupPipelineBeforeSwitch("new partial snapshot")
 	j.Extra.PartialSnapshotParams = nil
 	switch j.SyncType {
 	case TableSync:
