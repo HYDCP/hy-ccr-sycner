@@ -250,8 +250,11 @@ type JobProgress struct {
 
 	// Managed destination tables that may become orphaned after a fallback DBFullSync when
 	// CleanTables is false. Re-verified against the rebuilt TableMapping and live dest table
-	// ID/name before dropping in fullSync PersistRestoreInfo.
+	// ID/name/type before dropping in fullSync PersistRestoreInfo.
 	PendingDropDestTables []PendingDropDestTable `json:"pending_drop_dest_tables,omitempty"`
+	// Recorded object types (OLAP/VIEW) for PendingDropDestTables keyed by dest table ID.
+	// Stored separately to preserve PendingDropDestTable JSON/struct compatibility.
+	PendingDropDestTableTypes map[int64]string `json:"pending_drop_dest_table_types,omitempty"`
 
 	// Formerly managed destination tables still present on target after a DBSync full sync
 	// (when CleanTables is false). Used by subsequent DBPartialSync PersistRestoreInfo to
