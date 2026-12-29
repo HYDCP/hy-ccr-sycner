@@ -1,5 +1,29 @@
 # 更新日志
 
+# hy-ccr-3.0.6-rc10
+
+基于 `hy-ccr-3.0.6-rc08.3` 的下一个 3.0.6 功能版本，合入监控观测底座（原 rc09 线 S1–S3 与密码脱敏）、多项数据一致性与恢复修复、面向 Doris 3.1 的分区状态令牌与逻辑摘要开关，以及 `/job_lags` 同步位置字段。不移动历史 tag。
+
+### Feature
+
+- 从已冻结的 rc09 线迁入平台监控首批能力 S1–S3（HYDCP/hy-ccr-sycner#34）：显式上报 `BINLOG_TOO_OLD_COMMIT_SEQ`（`binlog_gap_suspected`）；`POST /job_status` 暴露最近同步错误与连续失败统计；新增 `GET /job_lags` 批量延迟与错误摘要接口及 `-feature_job_lags` 开关（默认 `true`）。
+- `GET /job_lags` 零额外 RPC 补充 `next_commit_seq`（已计算时必出，无积压显式输出 `0`）与 `last_binlog_timestamp_ms`（`> 0` 时输出毫秒时间戳，未知省略），打通 `ccr-platform` 数据校验同步位置判定（HYDCP/hy-ccr-sycner#86）。
+- 增量提交传递分区状态令牌并新增 `-resync_not_continuous_partitions` 开关（默认 `false`），支持等待最终连续性结果并重做不连续分区；同步补齐表级 `LockBinlog` 表名参数与目标表归属/DDL 冲突清理保护（HYDCP/hy-ccr-sycner#26）。
+- 新增 `-backup_logical_digest` 启动参数（默认 `false`），按需在全量与部分同步备份属性中携带 `logical_digest`（HYDCP/hy-ccr-sycner#39）。
+
+### Fix
+
+- TxnInsert 子事务按源端语句顺序提交，修复同一事务多条语句写同一主键导致目标端数据不一致（HYDCP/hy-ccr-sycner#31）。
+- 表级任务切换源表 ID 时立即按「先进度、后任务定义」持久化；推进 `PersistRestoreInfo` 前强制确保新源表 ID 落盘，重试仅补写元数据不重复备份/恢复，关闭 #69（HYDCP/hy-ccr-sycner#38、HYDCP/hy-ccr-sycner#99）。
+- 数据源与元数据库密码不再写入日志与错误；Job JSON 反序列化失败时不再输出含明文密码的整份 JSON，改为输出任务名、原因、字节长度、字节偏移与字段路径（HYDCP/hy-ccr-sycner#34、HYDCP/hy-ccr-sycner#36、HYDCP/hy-ccr-sycner#51）。
+
+### Compatibility / Known limitations
+
+- **目标库须由 CCR 独占**：不建议外部并发对目标库执行同名 DDL（非独占目标库下外部并发改名/同名替换存在回退全量误删风险，见 HYDCP/hy-ccr-sycner#84）。
+- **新开关默认关闭且向后兼容线上 Doris FE**：未升级配套 Doris FE 前严禁开启 `-resync_not_continuous_partitions`（需 `hy-doris` #160/#161 且两端先全量对齐）与 `-backup_logical_digest`（需双端 FE 含 `hy-doris` #151，否则备份直接报错）。
+- **与 `ccr-platform` 数据校验联用**：`ccr-platform` 已在 `main`（HYDCP/hy-ccr-platform#484，`v1.4.0-rc.4` 及之后版本包含）适配 `rc10` `/job_lags` 同步位置；若生产平台仍为 `v1.4.0-rc.1`～`v1.4.0-rc.3`，升级 Syncer 至 `rc10` 前须先升级平台或临时关闭数据校验。
+- 完整变更、升级与回退步骤见 [发布说明](doc/releases/hy-ccr-3.0.6-rc10.md)。
+
 # hy-ccr-3.0.6-rc08.3
 
 `hy-ccr-3.0.6-rc08.2` 的补丁版本，仅包含 HYDCP/hy-ccr-sycner#24。不移动 `hy-ccr-3.0.6-rc08.2` tag。
