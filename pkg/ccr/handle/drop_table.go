@@ -31,6 +31,8 @@ func (h *DropTableHandle) Handle(j *ccr.Job, commitSeq int64, dropTable *record.
 			// So that the sync state would convert to DBIncrementalSync,
 			// see handlePartialSyncTableNotFound for details.
 			delete(j.GetJobProgress().TableCommitSeqMap, dropTable.TableId)
+			delete(j.GetJobProgress().DroppedPartialSyncTables, dropTable.TableId)
+			delete(j.GetJobProgress().TablePartitionCommitSeqMap, dropTable.TableId)
 			return nil
 		}
 	}
@@ -73,5 +75,7 @@ func (h *DropTableHandle) Handle(j *ccr.Job, commitSeq int64, dropTable *record.
 	delete(j.GetJobProgress().TableNameMapping, dropTable.TableId)
 	delete(j.GetJobProgress().TableMapping, dropTable.TableId)
 	delete(j.GetJobProgress().TableCommitSeqMap, dropTable.TableId)
+	delete(j.GetJobProgress().DroppedPartialSyncTables, dropTable.TableId)
+	delete(j.GetJobProgress().TablePartitionCommitSeqMap, dropTable.TableId)
 	return nil
 }

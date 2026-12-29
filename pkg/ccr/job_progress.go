@@ -223,12 +223,14 @@ type JobProgress struct {
 	TableMapping     map[int64]int64 `json:"table_mapping,omitempty"`
 	// the upstream table id to name mapping, build during the fullsync,
 	// keep snapshot to avoid rename. it might be staled.
-	TableNameMapping      map[int64]string    `json:"table_name_mapping,omitempty"`
-	TableCommitSeqMap     map[int64]int64     `json:"table_commit_seq_map,omitempty"`     // only for DBTablesIncrementalSync
-	PartitionCommitSeqMap map[int64]int64     `json:"partition_commit_seq_map,omitempty"` // only for DBTablesIncrementalSync, partial sync with partitions
-	InMemoryData          any                 `json:"-"`
-	PersistData           string              `json:"data"` // this often for binlog or snapshot info
-	PartialSyncData       *JobPartialSyncData `json:"partial_sync_data,omitempty"`
+	TableNameMapping           map[int64]string           `json:"table_name_mapping,omitempty"`
+	TableCommitSeqMap          map[int64]int64            `json:"table_commit_seq_map,omitempty"`           // only for DBTablesIncrementalSync
+	PartitionCommitSeqMap      map[int64]int64            `json:"partition_commit_seq_map,omitempty"`       // partial sync with partitions (srcPartitionId -> commitSeq)
+	TablePartitionCommitSeqMap map[int64]map[string]int64 `json:"table_partition_commit_seq_map,omitempty"` // srcTableId -> partitionName -> commitSeq for partition-level partial sync DDL filtering
+	DroppedPartialSyncTables   map[int64]int64            `json:"dropped_partial_sync_tables,omitempty"`    // srcTableId -> observedCommitSeq when legacy FE reports a dropped table without drop commit seq
+	InMemoryData               any                        `json:"-"`
+	PersistData                string                     `json:"data"` // this often for binlog or snapshot info
+	PartialSyncData            *JobPartialSyncData        `json:"partial_sync_data,omitempty"`
 
 	// The tables need to be replaced rather than dropped during sync.
 	TableAliases map[string]string `json:"table_aliases,omitempty"`
