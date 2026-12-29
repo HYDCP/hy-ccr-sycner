@@ -153,6 +153,51 @@ func retryWithAttempts(fn func() error, attempts uint, delay time.Duration) erro
 	)
 }
 
+type coreServices struct {
+	startJobManager func() error
+	initChecker     func() error
+	runChecker      func() error
+	startHTTP       func() error
+}
+
+// startCoreServices starts core services in deterministic order:
+// 1) jobManager loop ready,
+// 2) checker registers this syncer and finishes initial job recovery (synchronously with retries),
+// 3) checker periodic heartbeat loop and HTTP server start serving.
+// Starting HTTP after initial recovery avoids handling create/control requests before
+// the syncer is registered and its existing jobs are recovered.
+func startCoreServices(wg *sync.WaitGroup, services coreServices, attempts uint, delay time.Duration, onAsyncErr func(name string, err error)) error {
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if err := retryWithAttempts(services.startJobManager, attempts, delay); err != nil {
+			onAsyncErr("job manager", err)
+		}
+	}()
+
+	if err := retryWithAttempts(services.initChecker, attempts, delay); err != nil {
+		return fmt.Errorf("checker init error: %w", err)
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if err := services.runChecker(); err != nil {
+			onAsyncErr("checker", err)
+		}
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if err := retryWithAttempts(services.startHTTP, attempts, delay); err != nil {
+			onAsyncErr("http service", err)
+		}
+	}()
+
+	return nil
+}
+
 func main() {
 	flag.Parse()
 	if printVersion {
@@ -204,51 +249,33 @@ func main() {
 	// Step 2: init factory
 	factory := ccr.NewFactory(rpc.NewRpcFactory(), ccr.NewMetaFactory(), base.NewSpecerFactory(), ccr.DefaultThriftMetaFactory)
 
-	// Step 3: create job manager && http service && checker
-	hostInfo := fmt.Sprintf("%s:%d", syncer.Host, syncer.Port)
-	jobManager := ccr.NewJobManager(db, factory, hostInfo)
-	httpService := service.NewHttpServer(syncer.Host, syncer.Port, db, jobManager)
-	checker := ccr.NewChecker(hostInfo, db, jobManager)
-
-	// Step 4: http service start
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		if err := retryWithAttempts(httpService.Start, maxRetries, time.Second); err != nil {
-			log.Fatalf("http service start error: %+v, try %v times", err, maxRetries)
-		}
-	}()
-	time.Sleep(1 * time.Second) // only for check http service start, if not, will log.Fatal
-
-	// Step 5: start job manager
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-
-		if err := retryWithAttempts(jobManager.Start, maxRetries, time.Second); err != nil {
-			log.Fatalf("job manager start error: %+v, try %v times", err, maxRetries)
-		}
-	}()
-
-	// Step 6: start checker
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-
-		if err := retryWithAttempts(checker.Start, maxRetries, time.Second); err != nil {
-			log.Fatalf("checker start error: %+v, try %v times", err, maxRetries)
-		}
-	}()
-
-	// Step 7: init metrics
+	// Step 3: init metrics before starting services
 	sink, err := prometheus.NewPrometheusSink()
 	if err != nil {
 		log.Fatalf("new prometheus sink failed: %+v", err)
 	}
 	metrics.NewGlobal(metrics.DefaultConfig("ccr-metrics"), sink)
 
-	// Step 8: start monitor
+	// Step 4: create job manager && http service && checker
+	hostInfo := fmt.Sprintf("%s:%d", syncer.Host, syncer.Port)
+	jobManager := ccr.NewJobManager(db, factory, hostInfo)
+	httpService := service.NewHttpServer(syncer.Host, syncer.Port, db, jobManager)
+	checker := ccr.NewChecker(hostInfo, db, jobManager)
+
+	// Step 5: start core services (jobManager -> checker init/run -> httpService)
+	var wg sync.WaitGroup
+	if err := startCoreServices(&wg, coreServices{
+		startJobManager: jobManager.Start,
+		initChecker:     checker.Init,
+		runChecker:      checker.Run,
+		startHTTP:       httpService.Start,
+	}, maxRetries, time.Second, func(name string, err error) {
+		log.Fatalf("%s start error: %+v, try %v times", name, err, maxRetries)
+	}); err != nil {
+		log.Fatalf("%+v, try %v times", err, maxRetries)
+	}
+
+	// Step 6: start monitor
 	monitor := NewMonitor(jobManager)
 	wg.Add(1)
 	go func() {
@@ -256,7 +283,7 @@ func main() {
 		monitor.Start()
 	}()
 
-	// Step 9: start job collector
+	// Step 7: start job collector
 	jobCollector := NewJobCollector(db, hostInfo, factory, jobManager.PublishJobLagSnapshot)
 	wg.Add(1)
 	go func() {
@@ -264,7 +291,7 @@ func main() {
 		jobCollector.Collect()
 	}()
 
-	// Step 10: start signal mux
+	// Step 8: start signal mux
 	// use closure to capture httpService, checker, jobManager
 	signalHandler := func(signal os.Signal) bool {
 		switch signal {

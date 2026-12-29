@@ -45,6 +45,10 @@ type JobManager struct {
 	// Lock-free copies for the monitoring endpoints, see job_lags.go.
 	jobsView    atomic.Pointer[[]*Job]
 	lagSnapshot atomic.Pointer[JobLagSnapshot]
+
+	// Optional override for tests (e.g. under -race where gls.GoID's checkptr aborts);
+	// nil uses (*Job).runWithLifecycle.
+	runJobFunc func(*Job) error
 }
 
 func NewJobManager(db storage.DB, factory *Factory, hostInfo string) *JobManager {
@@ -165,14 +169,10 @@ func (jm *JobManager) RemoveJob(name string) error {
 	return nil
 }
 
-// go run all jobs and wait for stop chan
+// Start waits until Stop is called.
+// Jobs registered via AddJob and Recover are started immediately when added,
+// so Start does not launch them a second time.
 func (jm *JobManager) Start() error {
-	jm.lock.RLock()
-	for _, job := range jm.jobs {
-		jm.runJob(job)
-	}
-	jm.lock.RUnlock()
-
 	<-jm.stop
 	return nil
 }
@@ -196,6 +196,11 @@ func (jm *JobManager) Stop() error {
 
 // run job loop in job manager
 func (jm *JobManager) runJob(job *Job) {
+	if !job.running.CompareAndSwap(false, true) {
+		log.Warnf("job [%s] is already running, skip duplicate run", job.Name)
+		return
+	}
+
 	jm.wg.Add(1)
 
 	go func() {
@@ -215,11 +220,19 @@ func (jm *JobManager) runJob(job *Job) {
 				log.Infof("job [%s] goroutine exited, removed from map", job.Name)
 			}
 
-			// 3. Always call wg.Done()
+			// 3. Release running guard before wg.Done() so waiters observe the cleared state.
+			job.running.Store(false)
+
+			// 4. Always call wg.Done()
 			jm.wg.Done()
 		}()
 
-		err := job.Run()
+		var err error
+		if jm.runJobFunc != nil {
+			err = jm.runJobFunc(job)
+		} else {
+			err = job.runWithLifecycle()
+		}
 		if err != nil {
 			log.Errorf("job run failed, job name: %s, error: %+v", job.Name, err)
 			// The job routine exits and never syncs again, like after a panic.

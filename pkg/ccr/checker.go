@@ -176,7 +176,8 @@ func (c *Checker) check() error {
 	}
 }
 
-func (c *Checker) Start() error {
+// Init registers this syncer in meta DB and runs the initial check (including Recover).
+func (c *Checker) Init() error {
 	if err := c.db.AddSyncer(c.hostInfo); err != nil {
 		log.Errorf("add failed, host info: %s, err: %+v", c.hostInfo, err)
 		return err
@@ -185,7 +186,19 @@ func (c *Checker) Start() error {
 		log.Errorf("checker first failed, host info: %s, err: %+v", c.hostInfo, err)
 		return err
 	}
+	return nil
+}
+
+// Run executes the periodic heartbeat and check loop until Stop is called.
+func (c *Checker) Run() error {
 	return c.run()
+}
+
+func (c *Checker) Start() error {
+	if err := c.Init(); err != nil {
+		return err
+	}
+	return c.Run()
 }
 
 func (c *Checker) Stop() {
