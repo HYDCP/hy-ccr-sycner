@@ -689,6 +689,7 @@ func (j *Job) partialSync() error {
 	type inMemoryData struct {
 		SnapshotName          string                        `json:"snapshot_name"`
 		SnapshotResp          *festruct.TGetSnapshotResult_ `json:"snapshot_resp"`
+		SnapshotPayload       *rpc.SnapshotPayload          `json:"-"`
 		TableCommitSeqMap     map[int64]int64               `json:"table_commit_seq_map"`
 		PartitionCommitSeqMap map[int64]int64               `json:"partition_commit_seq_map"`
 		TableNameMapping      map[int64]string              `json:"table_name_mapping"`
@@ -806,9 +807,27 @@ func (j *Job) partialSync() error {
 			return xerror.New(xerror.Normal, "jobInfo is not set")
 		}
 
-		log.Tracef("partial sync snapshot job: %.128s", snapshotResp.GetJobInfo())
+		srcCompressed := snapshotResp.GetCompressed()
+		if srcCompressed {
+			if err := rpc.ValidateCompressedSnapshotData(snapshotResp.GetMeta(), "meta"); err != nil {
+				return err
+			}
+		}
+		snapshotPayload := rpc.NewSnapshotPayload(
+			snapshotResp.GetMeta(), srcCompressed,
+			snapshotResp.GetJobInfo(), srcCompressed,
+		)
+		snapshotResp.Meta = nil
+		snapshotResp.JobInfo = nil
 
-		backupJobInfo, err := NewBackupJobInfoFromJson(snapshotResp.GetJobInfo())
+		jobInfoBytes, err := snapshotPayload.UncompressedJobInfo()
+		if err != nil {
+			return xerror.Wrap(err, xerror.Normal, "decompress snapshot job info failed")
+		}
+
+		log.Tracef("partial sync snapshot job: %.128s", jobInfoBytes)
+
+		backupJobInfo, err := NewBackupJobInfoFromJson(jobInfoBytes)
 		if err != nil {
 			return err
 		}
@@ -866,6 +885,7 @@ func (j *Job) partialSync() error {
 		inMemoryData := &inMemoryData{
 			SnapshotName:          snapshotName,
 			SnapshotResp:          snapshotResp,
+			SnapshotPayload:       snapshotPayload,
 			TableCommitSeqMap:     tableCommitSeqMap,
 			TableNameMapping:      tableNameMapping,
 			PartitionCommitSeqMap: partitionCommitSeqMap,
@@ -878,10 +898,14 @@ func (j *Job) partialSync() error {
 
 		inMemoryData := j.progress.InMemoryData.(*inMemoryData)
 		snapshotResp := inMemoryData.SnapshotResp
-		jobInfo := snapshotResp.GetJobInfo()
+		jobInfo, err := inMemoryData.SnapshotPayload.UncompressedJobInfo()
+		if err != nil {
+			return err
+		}
 
-		log.Infof("partial snapshot %s response meta size: %d, job info size: %d, expired at: %d",
-			inMemoryData.SnapshotName, len(snapshotResp.Meta), len(snapshotResp.JobInfo), snapshotResp.GetExpiredAt())
+		metaSize, metaCompressed := inMemoryData.SnapshotPayload.MetaInfo()
+		log.Infof("partial snapshot %s response meta size: %d (compressed: %t), job info size: %d, expired at: %d",
+			inMemoryData.SnapshotName, metaSize, metaCompressed, len(jobInfo), snapshotResp.GetExpiredAt())
 
 		jobInfoBytes, err := j.addExtraInfo(jobInfo)
 		if err != nil {
@@ -889,7 +913,7 @@ func (j *Job) partialSync() error {
 		}
 
 		log.Debugf("partial sync job info size: %d, bytes: %.128s", len(jobInfoBytes), string(jobInfoBytes))
-		snapshotResp.SetJobInfo(jobInfoBytes)
+		inMemoryData.SnapshotPayload.SetJobInfo(jobInfoBytes, false)
 
 		j.progress.NextSubVolatile(RestoreSnapshot, inMemoryData)
 
@@ -908,6 +932,14 @@ func (j *Job) partialSync() error {
 
 		// Step 5.1: try reuse the exists restore job.
 		inMemoryData := j.progress.InMemoryData.(*inMemoryData)
+		if inMemoryData.SnapshotPayload == nil && inMemoryData.SnapshotResp != nil {
+			inMemoryData.SnapshotPayload = rpc.NewSnapshotPayload(
+				inMemoryData.SnapshotResp.GetMeta(), false,
+				inMemoryData.SnapshotResp.GetJobInfo(), false,
+			)
+			inMemoryData.SnapshotResp.Meta = nil
+			inMemoryData.SnapshotResp.JobInfo = nil
+		}
 		snapshotName := inMemoryData.SnapshotName
 		if featureReuseRunningBackupRestoreJob {
 			name, err := j.IDest.GetValidRestoreJob(snapshotName)
@@ -966,6 +998,7 @@ func (j *Job) partialSync() error {
 			TableRefs:      tableRefs,
 			SnapshotName:   restoreSnapshotName,
 			SnapshotResult: snapshotResp,
+			Payload:        inMemoryData.SnapshotPayload,
 
 			// DO NOT drop exists tables and partitions
 			CleanPartitions: false,
@@ -1008,6 +1041,7 @@ func (j *Job) partialSync() error {
 				return err
 			}
 			j.currentRestoreName = ""
+			inMemoryData.SnapshotPayload.Reset()
 			log.Infof("force partial sync, because the snapshot %s is expired", restoreSnapshotName)
 			replace := len(j.progress.TableAliases) > 0
 			isView := j.progress.PartialSyncData.IsView
@@ -1018,6 +1052,7 @@ func (j *Job) partialSync() error {
 		restoreFinished, err := j.IDest.CheckRestoreFinished(restoreSnapshotName)
 		if errors.Is(err, base.ErrRestoreSignatureNotMatched) {
 			j.currentRestoreName = ""
+			inMemoryData.SnapshotPayload.Reset()
 			log.Warnf("force partial sync with replace, because the snapshot %s signature is not matched", restoreSnapshotName)
 			return j.newPartialSnapshotWithMeta(tableId, table, nil, true, false, renamed, oldDestTableId, oldDestTableName, nil) // only in partition sync.
 		} else if err != nil {
@@ -1041,6 +1076,8 @@ func (j *Job) partialSync() error {
 		j.progress.TableNameMapping = utils.MergeMap(
 			j.progress.TableNameMapping, inMemoryData.TableNameMapping)
 		j.currentRestoreName = "" // Restore done, clear the name
+		inMemoryData.SnapshotPayload.Reset()
+		j.progress.InMemoryData = nil
 		j.progress.NextSubCheckpoint(PersistRestoreInfo, restoreSnapshotName)
 
 	case PersistRestoreInfo:
@@ -1266,6 +1303,7 @@ func (j *Job) fullSyncWithPermit() error {
 	type inMemoryData struct {
 		SnapshotName      string                        `json:"snapshot_name"`
 		SnapshotResp      *festruct.TGetSnapshotResult_ `json:"snapshot_resp"`
+		SnapshotPayload   *rpc.SnapshotPayload          `json:"-"`
 		TableCommitSeqMap map[int64]int64               `json:"table_commit_seq_map"`
 		TableNameMapping  map[int64]string              `json:"table_name_mapping"`
 		Views             []string                      `json:"views"`
@@ -1389,21 +1427,28 @@ func (j *Job) fullSyncWithPermit() error {
 			return xerror.New(xerror.Normal, "jobInfo of the snapshot resp is not set")
 		}
 
-		if snapshotResp.GetCompressed() {
-			if bytes, err := utils.GZIPDecompress(snapshotResp.GetJobInfo()); err != nil {
-				return xerror.Wrap(err, xerror.Normal, "decompress snapshot job info failed")
-			} else {
-				snapshotResp.SetJobInfo(bytes)
-			}
-			if bytes, err := utils.GZIPDecompress(snapshotResp.GetMeta()); err != nil {
-				return xerror.Wrap(err, xerror.Normal, "decompress snapshot meta failed")
-			} else {
-				snapshotResp.SetMeta(bytes)
+		srcCompressed := snapshotResp.GetCompressed()
+		if srcCompressed {
+			if err := rpc.ValidateCompressedSnapshotData(snapshotResp.GetMeta(), "meta"); err != nil {
+				return err
 			}
 		}
+		snapshotPayload := rpc.NewSnapshotPayload(
+			snapshotResp.GetMeta(), srcCompressed,
+			snapshotResp.GetJobInfo(), srcCompressed,
+		)
+		// Drop duplicate byte-slice references on SnapshotResp so conversions in
+		// SnapshotPayload do not keep old buffers pinned in memory.
+		snapshotResp.Meta = nil
+		snapshotResp.JobInfo = nil
 
-		log.Tracef("fullsync snapshot job info: %.128s", snapshotResp.GetJobInfo())
-		backupJobInfo, err := NewBackupJobInfoFromJson(snapshotResp.GetJobInfo())
+		jobInfoBytes, err := snapshotPayload.UncompressedJobInfo()
+		if err != nil {
+			return xerror.Wrap(err, xerror.Normal, "decompress snapshot job info failed")
+		}
+
+		log.Tracef("fullsync snapshot job info: %.128s", jobInfoBytes)
+		backupJobInfo, err := NewBackupJobInfoFromJson(jobInfoBytes)
 		if err != nil {
 			return err
 		}
@@ -1436,6 +1481,7 @@ func (j *Job) fullSyncWithPermit() error {
 		inMemoryData := &inMemoryData{
 			SnapshotName:      snapshotName,
 			SnapshotResp:      snapshotResp,
+			SnapshotPayload:   snapshotPayload,
 			TableCommitSeqMap: tableCommitSeqMap,
 			TableNameMapping:  tableNameMapping,
 			Views:             views,
@@ -1448,10 +1494,14 @@ func (j *Job) fullSyncWithPermit() error {
 
 		inMemoryData := j.progress.InMemoryData.(*inMemoryData)
 		snapshotResp := inMemoryData.SnapshotResp
-		jobInfo := snapshotResp.GetJobInfo()
+		jobInfo, err := inMemoryData.SnapshotPayload.UncompressedJobInfo()
+		if err != nil {
+			return err
+		}
 
-		log.Infof("snapshot %s response meta size: %d, job info size: %d, expired at: %d, commit seq: %d",
-			inMemoryData.SnapshotName, len(snapshotResp.Meta), len(snapshotResp.JobInfo),
+		metaSize, metaCompressed := inMemoryData.SnapshotPayload.MetaInfo()
+		log.Infof("snapshot %s response meta size: %d (compressed: %t), job info size: %d, expired at: %d, commit seq: %d",
+			inMemoryData.SnapshotName, metaSize, metaCompressed, len(jobInfo),
 			snapshotResp.GetExpiredAt(), snapshotResp.GetCommitSeq())
 
 		jobInfoBytes, err := j.addExtraInfo(jobInfo)
@@ -1459,7 +1509,7 @@ func (j *Job) fullSyncWithPermit() error {
 			return err
 		}
 		log.Debugf("fullsync job info size: %d, bytes: %.128s", len(jobInfoBytes), string(jobInfoBytes))
-		snapshotResp.SetJobInfo(jobInfoBytes)
+		inMemoryData.SnapshotPayload.SetJobInfo(jobInfoBytes, false)
 
 		j.progress.NextSubVolatile(RestoreSnapshot, inMemoryData)
 
@@ -1478,6 +1528,14 @@ func (j *Job) fullSyncWithPermit() error {
 
 		// Step 5.1: cancel the running restore job which by the former process, if exists
 		inMemoryData := j.progress.InMemoryData.(*inMemoryData)
+		if inMemoryData.SnapshotPayload == nil && inMemoryData.SnapshotResp != nil {
+			inMemoryData.SnapshotPayload = rpc.NewSnapshotPayload(
+				inMemoryData.SnapshotResp.GetMeta(), false,
+				inMemoryData.SnapshotResp.GetJobInfo(), false,
+			)
+			inMemoryData.SnapshotResp.Meta = nil
+			inMemoryData.SnapshotResp.JobInfo = nil
+		}
 		snapshotName := inMemoryData.SnapshotName
 		if featureReuseRunningBackupRestoreJob {
 			restoreSnapshotName, err := j.IDest.GetValidRestoreJob(snapshotName)
@@ -1561,6 +1619,7 @@ func (j *Job) fullSyncWithPermit() error {
 			TableRefs:       tableRefs,
 			SnapshotName:    restoreSnapshotName,
 			SnapshotResult:  snapshotResp,
+			Payload:         inMemoryData.SnapshotPayload,
 			CleanPartitions: false,
 			CleanTables:     false,
 			AtomicRestore:   false,
@@ -1617,6 +1676,7 @@ func (j *Job) fullSyncWithPermit() error {
 				return err
 			}
 			j.currentRestoreName = ""
+			inMemoryData.SnapshotPayload.Reset()
 			info := fmt.Sprintf("the snapshot %s is expired", restoreSnapshotName)
 			log.Infof("force full sync, because %s", info)
 			return j.NewSnapshot(j.progress.CommitSeq, info)
@@ -1626,6 +1686,8 @@ func (j *Job) fullSyncWithPermit() error {
 			// Check if job is deleted, exit and let Delete() handle the cancel
 			if j.isDeleted.Load() {
 				log.Infof("job %s deleted during restore check loop, exiting", j.Name)
+				inMemoryData.SnapshotPayload.Reset()
+				j.progress.InMemoryData = nil
 				return nil
 			}
 
@@ -1691,6 +1753,7 @@ func (j *Job) fullSyncWithPermit() error {
 				log.Infof("hit failpoint fullsync_restore_snapshot_rebooting, step to RestoreSnapshot")
 				utils.RemoveJobFailpoint(j.Name, "fullsync_restore_snapshot_rebooting")
 				j.currentRestoreName = ""
+				inMemoryData.SnapshotPayload.Reset()
 				j.recoverJobProgress()
 				return nil
 			}
@@ -1729,6 +1792,8 @@ func (j *Job) fullSyncWithPermit() error {
 			}
 
 			j.currentRestoreName = "" // Restore done, clear the name
+			inMemoryData.SnapshotPayload.Reset()
+			j.progress.InMemoryData = nil
 			j.progress.CommitNextSubWithPersist(commitSeq, PersistRestoreInfo, restoreSnapshotName)
 			break
 		}
