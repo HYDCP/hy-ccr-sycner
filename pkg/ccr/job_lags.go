@@ -17,6 +17,7 @@
 package ccr
 
 import (
+	"fmt"
 	"sort"
 	"time"
 )
@@ -29,7 +30,8 @@ const (
 )
 
 // JobLag is the lag of a job from one job collector round, computed against
-// the commit seq persisted in the job progress, as /get_lag does.
+// the completed commit seq (PrevCommitSeq) persisted in the job progress, as
+// /get_lag does.
 type JobLag struct {
 	Lag                   int64
 	NextCommitSeq         int64 // 0 when caught up (no pending binlog)
@@ -38,6 +40,49 @@ type JobLag struct {
 	CommitSeq             int64
 	ComputedAt            int64  // unix ms, 0 when never computed
 	Error                 string // why the latest round failed, the other fields are from the last success
+
+	// Internal job instance identity to prevent reusing cached lag across
+	// same-name recreated jobs. Not serialized in /job_lags responses.
+	JobFingerprint string
+	SyncId         int64
+}
+
+// JobLagFingerprint returns a stable identity fingerprint derived from a job's
+// definition (Id, source and destination endpoints/db/table) for matching lag
+// snapshots without taking any lock. Returns "" when all identity fields are
+// empty (e.g. minimal unit-test fixtures).
+func JobLagFingerprint(job *Job) string {
+	if job == nil {
+		return ""
+	}
+	srcTableId := job.lagSrcTableId()
+	if job.Id == "" &&
+		job.Src.Host == "" && job.Src.Port == "" && job.Src.ThriftPort == "" &&
+		job.Src.Cluster == "" && job.Src.Database == "" && job.Src.DbId == 0 &&
+		job.Src.Table == "" && srcTableId == 0 &&
+		job.Dest.Host == "" && job.Dest.Port == "" && job.Dest.ThriftPort == "" &&
+		job.Dest.Cluster == "" && job.Dest.Database == "" && job.Dest.DbId == 0 &&
+		job.Dest.Table == "" {
+		return ""
+	}
+	return fmt.Sprintf("id=%s|src=%s:%s:%s/%s/%s(%d)/%s(%d)|dest=%s:%s:%s/%s/%s(%d)/%s",
+		job.Id,
+		job.Src.Host, job.Src.Port, job.Src.ThriftPort, job.Src.Cluster, job.Src.Database, job.Src.DbId, job.Src.Table, srcTableId,
+		job.Dest.Host, job.Dest.Port, job.Dest.ThriftPort, job.Dest.Cluster, job.Dest.Database, job.Dest.DbId, job.Dest.Table)
+}
+
+// MatchesJobLagIdentity reports whether a cached JobLag entry belongs to the
+// same job instance described by fingerprint and syncId. Empty fingerprint or
+// zero syncId is treated as unspecified so minimal fixtures and partially
+// initialized jobs remain compatible.
+func MatchesJobLagIdentity(lag JobLag, fingerprint string, syncId int64) bool {
+	if lag.JobFingerprint != "" && fingerprint != "" && lag.JobFingerprint != fingerprint {
+		return false
+	}
+	if lag.SyncId != 0 && syncId != 0 && lag.SyncId != syncId {
+		return false
+	}
+	return true
 }
 
 // JobLagSnapshot is the result of one job collector round. It is published as
@@ -84,7 +129,8 @@ func BuildJobLagEntries(jobs []*Job, snapshot *JobLagSnapshot) []JobLagEntry {
 
 		entry := JobLagEntry{Name: job.Name}
 		if snapshot != nil {
-			if lag, ok := snapshot.Jobs[job.Name]; ok {
+			if lag, ok := snapshot.Jobs[job.Name]; ok &&
+				MatchesJobLagIdentity(lag, JobLagFingerprint(job), job.LagSyncId()) {
 				if lag.ComputedAt != 0 {
 					entry.Lag, entry.CommitSeq, entry.ComputedAt = &lag.Lag, &lag.CommitSeq, &lag.ComputedAt
 					entry.NextCommitSeq = &lag.NextCommitSeq
@@ -121,6 +167,35 @@ func (jm *JobManager) PublishJobLagSnapshot(snapshot *JobLagSnapshot) {
 // JobLagSnapshot returns the latest lag snapshot, nil before the first round.
 func (jm *JobManager) JobLagSnapshot() *JobLagSnapshot {
 	return jm.lagSnapshot.Load()
+}
+
+// evictJobLag removes jobName from the published lag snapshot using
+// copy-on-write so a recreated job with the same name never surfaces a
+// previous instance's cached lag before the collector runs again.
+func (jm *JobManager) evictJobLag(jobName string) {
+	for {
+		old := jm.lagSnapshot.Load()
+		if old == nil {
+			return
+		}
+		if _, ok := old.Jobs[jobName]; !ok {
+			return
+		}
+		nextJobs := make(map[string]JobLag, len(old.Jobs)-1)
+		for name, lag := range old.Jobs {
+			if name == jobName {
+				continue
+			}
+			nextJobs[name] = lag
+		}
+		next := &JobLagSnapshot{
+			GeneratedAt: old.GeneratedAt,
+			Jobs:        nextJobs,
+		}
+		if jm.lagSnapshot.CompareAndSwap(old, next) {
+			return
+		}
+	}
 }
 
 // JobsView returns the jobs of this node sorted by name, without taking the

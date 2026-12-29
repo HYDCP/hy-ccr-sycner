@@ -99,6 +99,7 @@ func (jm *JobManager) AddJob(job *Job) error {
 
 	// Step 4: run job
 	jm.jobs[job.Name] = job
+	jm.evictJobLag(job.Name)
 	jm.refreshJobsViewLocked()
 	jm.runJob(job)
 
@@ -153,6 +154,7 @@ func (jm *JobManager) RemoveJob(name string) error {
 
 	// Step 1: Mark job as deleted and interrupt running operations
 	job.Delete()
+	jm.evictJobLag(name)
 
 	// Step 2: Remove from database (only once, maybeDeleted no longer does this)
 	if err := jm.db.RemoveJob(name); err != nil {
@@ -211,6 +213,7 @@ func (jm *JobManager) runJob(job *Job) {
 			if job.IsDeleted() {
 				jm.lock.Lock()
 				delete(jm.jobs, job.Name)
+				jm.evictJobLag(job.Name)
 				jm.refreshJobsViewLocked()
 				xmetrics.DeleteJobMetrics(job.Name)
 				jm.lock.Unlock()

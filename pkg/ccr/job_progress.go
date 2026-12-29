@@ -482,6 +482,17 @@ func (j *JobProgress) NextWithPersist(commitSeq int64, syncState SyncState, subS
 
 func (j *JobProgress) IsDone() bool { return j.SubSyncState == Done && j.PrevCommitSeq == j.CommitSeq }
 
+// SyncedCommitSeq returns the highest commit seq that has completed syncing.
+// While a binlog or snapshot is in flight, CommitSeq advances ahead of
+// PrevCommitSeq; lag queries must pass PrevCommitSeq to FE so the in-flight
+// binlog is still counted until it completes.
+func (j *JobProgress) SyncedCommitSeq() int64 {
+	if j == nil {
+		return 0
+	}
+	return j.PrevCommitSeq
+}
+
 // TODO(Drogon): check reset some fields
 func (j *JobProgress) Done() {
 	log.Debugf("job %s step next, sync state: %s, commitSeq: %d, prevCommitSeq: %d",

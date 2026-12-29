@@ -25,6 +25,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/selectdb/ccr_syncer/pkg/ccr/base"
 	"github.com/selectdb/ccr_syncer/pkg/xerror"
 	"github.com/stretchr/testify/require"
 )
@@ -269,4 +270,133 @@ func TestJobLagsConcurrentPublishAndRead(t *testing.T) {
 	close(stop)
 	readers.Wait()
 	require.Equal(t, int64(200), jm.JobLagSnapshot().GeneratedAt)
+}
+
+func TestBuildJobLagEntriesIsolatesRecreatedSameNameJob(t *testing.T) {
+	oldJob := &Job{
+		Name: "shared_name",
+		Id:   "old-id",
+		Src: base.Spec{
+			Frontend: base.Frontend{Host: "fe-old", Port: "9030", ThriftPort: "9020"},
+			Database: "db_old",
+			DbId:     1,
+			Table:    "t_old",
+			TableId:  101,
+		},
+		Dest: base.Spec{
+			Frontend: base.Frontend{Host: "fe-dest", Port: "9030", ThriftPort: "9020"},
+			Database: "db_dest",
+			Table:    "t_dest",
+		},
+	}
+	newDiffSrcJob := &Job{
+		Name: "shared_name",
+		Id:   "new-id",
+		Src: base.Spec{
+			Frontend: base.Frontend{Host: "fe-new", Port: "9030", ThriftPort: "9020"},
+			Database: "db_new",
+			DbId:     2,
+			Table:    "t_new",
+			TableId:  202,
+		},
+		Dest: oldJob.Dest,
+	}
+	newSameSrcDiffTableId := &Job{
+		Name: "shared_name",
+		Id:   "old-id",
+		Src: base.Spec{
+			Frontend: base.Frontend{Host: "fe-old", Port: "9030", ThriftPort: "9020"},
+			Database: "db_old",
+			DbId:     1,
+			Table:    "t_old",
+			TableId:  999,
+		},
+		Dest: oldJob.Dest,
+	}
+
+	oldSnapshot := &JobLagSnapshot{
+		GeneratedAt: 9_000,
+		Jobs: map[string]JobLag{
+			"shared_name": {
+				Lag:                   55,
+				NextCommitSeq:         102,
+				NextBinlogTimestampMs: 1_000,
+				LastBinlogTimestampMs: 2_000,
+				CommitSeq:             101,
+				ComputedAt:            8_500,
+				Error:                 "old instance error",
+				JobFingerprint:        JobLagFingerprint(oldJob),
+				SyncId:                1000,
+			},
+		},
+	}
+
+	// Same job matches the snapshot.
+	sameEntries := BuildJobLagEntries([]*Job{oldJob}, oldSnapshot)
+	require.Len(t, sameEntries, 1)
+	require.NotNil(t, sameEntries[0].Lag)
+	require.Equal(t, int64(55), *sameEntries[0].Lag)
+	require.Equal(t, int64(101), *sameEntries[0].CommitSeq)
+	require.Equal(t, "old instance error", sameEntries[0].LagError)
+
+	// Recreated same-name job with a different source must not reuse old lag or error.
+	diffSrcEntries := BuildJobLagEntries([]*Job{newDiffSrcJob}, oldSnapshot)
+	require.Len(t, diffSrcEntries, 1)
+	require.Nil(t, diffSrcEntries[0].Lag)
+	require.Nil(t, diffSrcEntries[0].NextCommitSeq)
+	require.Nil(t, diffSrcEntries[0].NextBinlogTimestampMs)
+	require.Nil(t, diffSrcEntries[0].LastBinlogTimestampMs)
+	require.Nil(t, diffSrcEntries[0].CommitSeq)
+	require.Nil(t, diffSrcEntries[0].ComputedAt)
+	require.Empty(t, diffSrcEntries[0].LagError)
+
+	// Recreated same-name job whose source table was recreated (new TableId) must also be isolated.
+	diffTableEntries := BuildJobLagEntries([]*Job{newSameSrcDiffTableId}, oldSnapshot)
+	require.Len(t, diffTableEntries, 1)
+	require.Nil(t, diffTableEntries[0].Lag)
+	require.Nil(t, diffTableEntries[0].ComputedAt)
+	require.Empty(t, diffTableEntries[0].LagError)
+
+	// Same-source recreation with a new SyncId must also be isolated.
+	newSameSrcSyncId := &Job{
+		Name:     oldJob.Name,
+		Id:       oldJob.Id,
+		Src:      oldJob.Src,
+		Dest:     oldJob.Dest,
+		progress: &JobProgress{SyncId: 2000},
+	}
+	newSameSrcSyncId.updateJobStatus()
+	diffSyncEntries := BuildJobLagEntries([]*Job{newSameSrcSyncId}, oldSnapshot)
+	require.Len(t, diffSyncEntries, 1)
+	require.Nil(t, diffSyncEntries[0].Lag)
+	require.Nil(t, diffSyncEntries[0].ComputedAt)
+	require.Empty(t, diffSyncEntries[0].LagError)
+
+	// Verify internal identity fields never leak into serialized JSON.
+	rawJSON, err := json.Marshal(sameEntries)
+	require.NoError(t, err)
+	require.NotContains(t, string(rawJSON), "JobFingerprint")
+	require.NotContains(t, string(rawJSON), "job_fingerprint")
+	require.NotContains(t, string(rawJSON), "SyncId")
+	require.NotContains(t, string(rawJSON), "sync_id")
+}
+
+func TestJobManagerEvictJobLagPreservesImmutability(t *testing.T) {
+	jm := NewJobManager(nil, nil, "test-syncer")
+	original := &JobLagSnapshot{
+		GeneratedAt: 5_000,
+		Jobs: map[string]JobLag{
+			"job_a": {Lag: 10, CommitSeq: 50, ComputedAt: 4_900},
+			"job_b": {Lag: 20, CommitSeq: 60, ComputedAt: 4_950},
+		},
+	}
+	jm.PublishJobLagSnapshot(original)
+
+	jm.evictJobLag("job_a")
+	after := jm.JobLagSnapshot()
+	require.NotSame(t, original, after)
+	require.NotContains(t, after.Jobs, "job_a")
+	require.Equal(t, original.Jobs["job_b"], after.Jobs["job_b"])
+	// Original snapshot remains untouched.
+	require.Contains(t, original.Jobs, "job_a")
 }
