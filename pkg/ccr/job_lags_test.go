@@ -39,6 +39,8 @@ func TestBuildJobLagEntries(t *testing.T) {
 	caughtUp := &Job{Name: "b_caught_up"}
 	caughtUp.errStats.recordFailure(xerror.Panicf(xerror.Normal, "%s", strings.Repeat("错", 300)), true, time.UnixMilli(6_000))
 
+	caughtUpNoLastTs := &Job{Name: "b_caught_up_no_last_ts"}
+
 	neverComputed := &Job{Name: "c_never_computed"}
 	notCollected := &Job{Name: "d_not_collected"}
 	notCollected.errStats.recordSuccess(time.UnixMilli(9_500), 0)
@@ -47,26 +49,54 @@ func TestBuildJobLagEntries(t *testing.T) {
 
 	snapshot := &JobLagSnapshot{GeneratedAt: 9_000, Jobs: map[string]JobLag{
 		// The latest round failed, so the lag is the last computed one plus the error.
-		"a_computed": {Lag: 7, NextBinlogTimestampMs: 1_000, CommitSeq: 42, ComputedAt: 3_000, Error: "rpc get bin log failed"},
-		// FE reports no next binlog as -1 (or 0): no timestamp, never the 1970 placeholder.
-		"b_caught_up":      {Lag: 0, NextBinlogTimestampMs: -1, CommitSeq: 99, ComputedAt: 9_000},
+		"a_computed": {
+			Lag:                   7,
+			NextCommitSeq:         43,
+			NextBinlogTimestampMs: 1_000,
+			LastBinlogTimestampMs: 2_500,
+			CommitSeq:             42,
+			ComputedAt:            3_000,
+			Error:                 "rpc get bin log failed",
+		},
+		// FE reports no next binlog as -1 (or 0): no next timestamp, next_commit_seq is explicitly 0,
+		// while last_binlog_timestamp_ms is emitted when > 0.
+		"b_caught_up": {
+			Lag:                   0,
+			NextCommitSeq:         0,
+			NextBinlogTimestampMs: -1,
+			LastBinlogTimestampMs: 8_500,
+			CommitSeq:             99,
+			ComputedAt:            9_000,
+		},
+		// FE reports last_binlog_timestamp == -1: last_binlog_timestamp_ms is omitted,
+		// while next_commit_seq is still explicitly 0 because ComputedAt != 0.
+		"b_caught_up_no_last_ts": {
+			Lag:                   0,
+			NextCommitSeq:         0,
+			NextBinlogTimestampMs: -1,
+			LastBinlogTimestampMs: -1,
+			CommitSeq:             100,
+			ComputedAt:            9_000,
+		},
 		"c_never_computed": {Error: "get binlog lag failed, status: BINLOG_NOT_FOUND_DB"},
-		"e_deleted":        {Lag: 1, ComputedAt: 9_000},
+		"e_deleted":        {Lag: 1, NextCommitSeq: 2, LastBinlogTimestampMs: 8_000, ComputedAt: 9_000},
 	}}
 
-	entries := BuildJobLagEntries([]*Job{computed, caughtUp, neverComputed, notCollected, deleted}, snapshot)
+	entries := BuildJobLagEntries([]*Job{computed, caughtUp, caughtUpNoLastTs, neverComputed, notCollected, deleted}, snapshot)
 	data, err := json.Marshal(entries)
 	require.NoError(t, err)
 	require.JSONEq(t, `[
-		{"name":"a_computed","lag":7,"next_binlog_timestamp_ms":1000,"commit_seq":42,"computed_at":3000,
+		{"name":"a_computed","lag":7,"next_commit_seq":43,"next_binlog_timestamp_ms":1000,"last_binlog_timestamp_ms":2500,"commit_seq":42,"computed_at":3000,
 		 "lag_error":"rpc get bin log failed",
 		 "last_error_category":"rpc","last_error_at":8000,"first_failure_at":5000,"consecutive_failures":2,
 		 "last_success_at":2000,"last_error":"[rpc] connect fe timeout",
 		 "panicked":false,"binlog_gap_suspected":true},
-		{"name":"b_caught_up","lag":0,"next_binlog_timestamp_ms":null,"commit_seq":99,"computed_at":9000,
+		{"name":"b_caught_up","lag":0,"next_commit_seq":0,"next_binlog_timestamp_ms":null,"last_binlog_timestamp_ms":8500,"commit_seq":99,"computed_at":9000,
 		 "last_error_category":"normal","last_error_at":6000,"first_failure_at":6000,"consecutive_failures":1,
 		 "last_error":"[normal] `+strings.Repeat("错", 191)+`",
 		 "panicked":true,"binlog_gap_suspected":false},
+		{"name":"b_caught_up_no_last_ts","lag":0,"next_commit_seq":0,"next_binlog_timestamp_ms":null,"commit_seq":100,"computed_at":9000,
+		 "consecutive_failures":0,"panicked":false,"binlog_gap_suspected":false},
 		{"name":"c_never_computed","lag":null,"next_binlog_timestamp_ms":null,"commit_seq":null,"computed_at":null,
 		 "lag_error":"get binlog lag failed, status: BINLOG_NOT_FOUND_DB",
 		 "consecutive_failures":0,"panicked":false,"binlog_gap_suspected":false},
@@ -75,11 +105,48 @@ func TestBuildJobLagEntries(t *testing.T) {
 	]`, string(data))
 	require.Equal(t, 200, utf8.RuneCountInString(entries[1].LastError))
 
+	// Verify omitempty presence explicitly on raw JSON maps.
+	var rawEntries []map[string]any
+	require.NoError(t, json.Unmarshal(data, &rawEntries))
+	require.Len(t, rawEntries, 5)
+	_, hasNext := rawEntries[2]["next_commit_seq"]
+	_, hasLastTs := rawEntries[2]["last_binlog_timestamp_ms"]
+	require.True(t, hasNext)
+	require.Equal(t, float64(0), rawEntries[2]["next_commit_seq"])
+	require.False(t, hasLastTs)
+	for _, idx := range []int{3, 4} {
+		_, hasNext = rawEntries[idx]["next_commit_seq"]
+		_, hasLastTs = rawEntries[idx]["last_binlog_timestamp_ms"]
+		require.False(t, hasNext)
+		require.False(t, hasLastTs)
+	}
+
 	// Before the first collector round there is no snapshot at all.
 	entries = BuildJobLagEntries([]*Job{computed}, nil)
 	require.Len(t, entries, 1)
 	require.Nil(t, entries[0].Lag)
+	require.Nil(t, entries[0].NextCommitSeq)
+	require.Nil(t, entries[0].LastBinlogTimestampMs)
 	require.Equal(t, int64(2), entries[0].ConsecutiveFailures)
+
+	// When FE leaves last_binlog_timestamp unset (0) on a computed entry,
+	// last_binlog_timestamp_ms is omitted while next_commit_seq is still emitted.
+	zeroLastTs := BuildJobLagEntries([]*Job{{Name: "z"}}, &JobLagSnapshot{
+		GeneratedAt: 9_000,
+		Jobs: map[string]JobLag{
+			"z": {Lag: 0, NextCommitSeq: 0, NextBinlogTimestampMs: 0, LastBinlogTimestampMs: 0, CommitSeq: 10, ComputedAt: 9_000},
+		},
+	})
+	zeroData, err := json.Marshal(zeroLastTs)
+	require.NoError(t, err)
+	var zeroRaw []map[string]any
+	require.NoError(t, json.Unmarshal(zeroData, &zeroRaw))
+	require.Len(t, zeroRaw, 1)
+	nextVal, hasNext := zeroRaw[0]["next_commit_seq"]
+	require.True(t, hasNext)
+	require.Equal(t, float64(0), nextVal)
+	_, hasLastTs = zeroRaw[0]["last_binlog_timestamp_ms"]
+	require.False(t, hasLastTs)
 
 	data, err = json.Marshal(BuildJobLagEntries(nil, snapshot))
 	require.NoError(t, err)
@@ -136,7 +203,14 @@ func TestJobLagsConcurrentPublishAndRead(t *testing.T) {
 		for round := int64(1); round <= 200; round++ {
 			lags := make(map[string]JobLag, len(jobs))
 			for _, job := range jobs {
-				lags[job.Name] = JobLag{Lag: round, CommitSeq: round, ComputedAt: round}
+				lags[job.Name] = JobLag{
+					Lag:                   round,
+					NextCommitSeq:         round + 1,
+					NextBinlogTimestampMs: round * 10,
+					LastBinlogTimestampMs: round * 20,
+					CommitSeq:             round,
+					ComputedAt:            round,
+				}
 			}
 			jm.PublishJobLagSnapshot(&JobLagSnapshot{GeneratedAt: round, Jobs: lags})
 		}
@@ -181,7 +255,9 @@ func TestJobLagsConcurrentPublishAndRead(t *testing.T) {
 				}
 				// A snapshot is never seen half built: every job has the same round.
 				for _, entry := range entries {
-					if strings.HasPrefix(entry.Name, "job_") && (entry.Lag == nil || *entry.Lag != snapshot.GeneratedAt) {
+					if strings.HasPrefix(entry.Name, "job_") && (entry.Lag == nil || *entry.Lag != snapshot.GeneratedAt ||
+						entry.NextCommitSeq == nil || *entry.NextCommitSeq != snapshot.GeneratedAt+1 ||
+						entry.LastBinlogTimestampMs == nil || *entry.LastBinlogTimestampMs != snapshot.GeneratedAt*20) {
 						panic(fmt.Sprintf("job %s has a lag from another round than %d", entry.Name, snapshot.GeneratedAt))
 					}
 				}
