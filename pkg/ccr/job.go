@@ -206,7 +206,7 @@ type JobExtra struct {
 	AppliedBinlogs map[int64]any `json:"-"`
 	// The dropped indexes, is used to avoid the parallel execution of drop index and upsert.
 	// It does not need to be persisted and falls back to fullsync after restart.
-	DroppedIndexes map[int64]any
+	DroppedIndexes map[int64]any `json:"-"`
 
 	// A counter and a channel used to signal the job routine to release the lock.
 	InterruptSignal int32    `json:"-"`
@@ -2015,8 +2015,35 @@ func (j *Job) GetDestNameBySrcId(srcTableId int64) (string, error) {
 	return name, nil
 }
 
+func (j *Job) isAppliedBinlog(commitSeq int64) bool {
+	if _, ok := j.Extra.AppliedBinlogs[commitSeq]; ok {
+		return true
+	}
+	if j.progress != nil && j.progress.AppliedBinlogs[commitSeq] {
+		return true
+	}
+	return false
+}
+
+func (j *Job) recordAppliedBinlog(commitSeq int64) {
+	if j.Extra.AppliedBinlogs == nil {
+		j.Extra.AppliedBinlogs = make(map[int64]any)
+	}
+	j.Extra.AppliedBinlogs[commitSeq] = struct{}{}
+
+	if j.progress != nil {
+		if j.progress.AppliedBinlogs == nil {
+			j.progress.AppliedBinlogs = make(map[int64]bool)
+		}
+		j.progress.AppliedBinlogs[commitSeq] = true
+		if j.progress.db != nil {
+			j.progress.Persist()
+		}
+	}
+}
+
 func (j *Job) IsBinlogCommitted(tableId int64, binlogCommitSeq int64) bool {
-	if _, ok := j.Extra.AppliedBinlogs[binlogCommitSeq]; ok {
+	if j.isAppliedBinlog(binlogCommitSeq) {
 		return true
 	}
 
@@ -2037,7 +2064,7 @@ func (j *Job) IsBinlogCommitted(tableId int64, binlogCommitSeq int64) bool {
 // math.MaxInt64 sentinel written by handlePartialSyncTableNotFound (when an older FE does not
 // report the drop commit seq) must not swallow the DROP_TABLE binlog itself.
 func (j *Job) isDropTableBinlogCommitted(tableId int64, binlogCommitSeq int64) bool {
-	if _, ok := j.Extra.AppliedBinlogs[binlogCommitSeq]; ok {
+	if j.isAppliedBinlog(binlogCommitSeq) {
 		return true
 	}
 
@@ -3959,6 +3986,7 @@ func (j *Job) handleAlterViewDef(binlog *festruct.TBinlog) error {
 			isView := true
 			return j.NewPartialSnapshot(alterView.TableId, viewName, nil, replace, isView)
 		}
+		return err
 	}
 	return nil
 }
@@ -4017,7 +4045,7 @@ func (j *Job) handleRenameRollup(binlog *festruct.TBinlog) error {
 
 	destTableName, err := j.GetDestNameBySrcId(renameRollup.TableId)
 	if err != nil {
-		return nil
+		return err
 	}
 
 	newRollup := renameRollup.NewRollupName
@@ -4039,36 +4067,39 @@ func (j *Job) handleRenameRollup(binlog *festruct.TBinlog) error {
 }
 
 func (j *Job) handleDropRollup(binlog *festruct.TBinlog, allowNotExists bool) error {
+	_, err := j.handleDropRollupInternal(binlog, allowNotExists)
+	return err
+}
+
+func (j *Job) handleDropRollupInternal(binlog *festruct.TBinlog, allowNotExists bool) (bool, error) {
 	log.Infof("handle drop rollup binlog, prevCommitSeq: %d, commitSeq: %d, allowNotExists: %t",
 		j.progress.PrevCommitSeq, j.progress.CommitSeq, allowNotExists)
 
 	data := binlog.GetData()
 	dropRollup, err := record.NewDropRollupFromJson(data)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	commitSeq := binlog.GetCommitSeq()
 	if j.IsBinlogCommitted(dropRollup.TableId, commitSeq) {
-		return nil
+		return false, nil
 	}
 
-	var destTableName string
-	if j.SyncType == TableSync {
-		destTableName = j.Dest.Table
-	} else {
-		destTableName = dropRollup.TableName
+	destTableName, err := j.GetDestNameBySrcId(dropRollup.TableId)
+	if err != nil {
+		return false, err
 	}
 
 	err = j.IDest.DropRollup(destTableName, dropRollup.IndexName)
 	if err != nil {
 		msg := fmt.Sprintf("Materialized view [%s] does not exist", dropRollup.IndexName)
 		if allowNotExists && strings.Contains(err.Error(), msg) {
-			return nil
+			return false, nil
 		}
-		return err
+		return false, err
 	}
-	return nil
+	return true, nil
 }
 
 func (j *Job) handleRecoverInfo(binlog *festruct.TBinlog) error {
@@ -4252,6 +4283,25 @@ func (j *Job) handleBinlog(binlog *festruct.TBinlog) (error, bool) {
 
 // After the binlog is handled ...
 func (j *Job) afterHandleBinlog(commitSeq int64) {
+	for seq := range j.Extra.AppliedBinlogs {
+		if seq <= commitSeq {
+			delete(j.Extra.AppliedBinlogs, seq)
+		}
+	}
+	if len(j.Extra.AppliedBinlogs) == 0 {
+		j.Extra.AppliedBinlogs = nil
+	}
+	if j.progress != nil {
+		for seq := range j.progress.AppliedBinlogs {
+			if seq <= commitSeq {
+				delete(j.progress.AppliedBinlogs, seq)
+			}
+		}
+		if len(j.progress.AppliedBinlogs) == 0 {
+			j.progress.AppliedBinlogs = nil
+		}
+	}
+
 	if j.SyncType == DBSync && j.progress.TableCommitSeqMap != nil {
 		// when all table commit seq > commitSeq, it's true
 		reachSwitchToDBIncrementalSync := true
@@ -4277,9 +4327,272 @@ func (j *Job) afterHandleBinlog(commitSeq int64) {
 	}
 }
 
+var modifyColumnSqlRe = regexp.MustCompile(`(?i)\bMODIFY\b`)
+
+func isModifyColumnSql(rawSql string) bool {
+	return modifyColumnSqlRe.MatchString(rawSql)
+}
+
+func normalizeColumnDefault(def string) string {
+	if strings.EqualFold(def, "NULL") {
+		return ""
+	}
+	return def
+}
+
+func parseDorisType(typeStr string) (string, []int, bool) {
+	s := strings.ToUpper(strings.TrimSpace(typeStr))
+	if s == "" {
+		return "", nil, false
+	}
+	if idx := strings.IndexByte(s, '<'); idx >= 0 {
+		return strings.TrimSpace(s[:idx]), nil, true
+	}
+	openIdx := strings.IndexByte(s, '(')
+	if openIdx < 0 {
+		return s, nil, true
+	}
+	closeIdx := strings.LastIndexByte(s, ')')
+	if closeIdx <= openIdx {
+		return "", nil, false
+	}
+	baseName := strings.TrimSpace(s[:openIdx])
+	paramStr := strings.TrimSpace(s[openIdx+1 : closeIdx])
+	if paramStr == "" {
+		return baseName, nil, true
+	}
+	parts := strings.Split(paramStr, ",")
+	params := make([]int, 0, len(parts))
+	for _, part := range parts {
+		p := strings.TrimSpace(part)
+		if p == "*" {
+			params = append(params, -1)
+			continue
+		}
+		v, err := strconv.Atoi(p)
+		if err != nil {
+			return "", nil, false
+		}
+		params = append(params, v)
+	}
+	return baseName, params, true
+}
+
+func isDecimalTypeName(t string) bool {
+	switch t {
+	case "DECIMAL", "DECIMALV2", "DECIMALV3", "DECIMAL32", "DECIMAL64", "DECIMAL128", "DECIMAL256":
+		return true
+	default:
+		return false
+	}
+}
+
+func isColumnTypeMatch(src record.ColumnType, destType, destInternalType string, isModify bool) bool {
+	srcType := strings.ToUpper(strings.TrimSpace(src.Type))
+	srcClazz := strings.ToUpper(strings.TrimSpace(src.Clazz))
+
+	// When type metadata is absent in the binlog JSON:
+	// - for MODIFY COLUMN we cannot verify whether the type change took effect, so return false;
+	// - for ADD/DROP COLUMN we allow matching by column existence & remaining attributes.
+	if srcType == "" && srcClazz == "" {
+		return !isModify
+	}
+
+	rawDest := destType
+	if strings.TrimSpace(rawDest) == "" {
+		rawDest = destInternalType
+	}
+	destBase, destParams, ok := parseDorisType(rawDest)
+	if !ok {
+		return false
+	}
+
+	// Non-scalar complex types (ArrayType/MapType/StructType/AggStateType) do not carry
+	// nested child type definitions in record.ColumnType; never assume MODIFY committed.
+	if srcType == "" {
+		if isModify {
+			return false
+		}
+		switch srcClazz {
+		case "ARRAYTYPE":
+			return destBase == "ARRAY"
+		case "MAPTYPE":
+			return destBase == "MAP"
+		case "STRUCTTYPE":
+			return destBase == "STRUCT"
+		case "AGGSTATETYPE":
+			return destBase == "AGG_STATE"
+		default:
+			return false
+		}
+	}
+
+	switch srcType {
+	case "BOOLEAN", "BOOL":
+		return destBase == "BOOLEAN" || destBase == "BOOL"
+	case "INT", "INTEGER":
+		return destBase == "INT" || destBase == "INTEGER"
+	case "TINYINT", "SMALLINT", "BIGINT", "LARGEINT", "FLOAT", "DOUBLE",
+		"HLL", "BITMAP", "QUANTILE_STATE", "VARIANT", "IPV4", "IPV6":
+		return destBase == srcType
+	case "JSON", "JSONB":
+		return destBase == "JSON" || destBase == "JSONB"
+	case "DATE", "DATEV2":
+		return destBase == "DATE" || destBase == "DATEV2"
+	case "STRING", "TEXT":
+		return destBase == "STRING" || destBase == "TEXT"
+	case "VARCHAR":
+		if destBase != "VARCHAR" {
+			return false
+		}
+		if src.Len > 0 {
+			return len(destParams) == 1 && destParams[0] == src.Len
+		}
+		return true
+	case "CHAR":
+		if destBase != "CHAR" {
+			return false
+		}
+		if src.Len > 0 {
+			return len(destParams) == 1 && destParams[0] == src.Len
+		}
+		return true
+	case "DATETIME", "DATETIMEV2":
+		if destBase != "DATETIME" && destBase != "DATETIMEV2" {
+			return false
+		}
+		destScale := 0
+		if len(destParams) == 1 {
+			destScale = destParams[0]
+		} else if len(destParams) > 1 {
+			return false
+		}
+		srcScale := src.Scale
+		if srcScale < 0 {
+			srcScale = 0
+		}
+		return srcScale == destScale
+	case "TIME", "TIMEV2":
+		if destBase != "TIME" && destBase != "TIMEV2" {
+			return false
+		}
+		destScale := 0
+		if len(destParams) == 1 {
+			destScale = destParams[0]
+		} else if len(destParams) > 1 {
+			return false
+		}
+		srcScale := src.Scale
+		if srcScale < 0 {
+			srcScale = 0
+		}
+		return srcScale == destScale
+	case "DECIMAL", "DECIMALV2", "DECIMALV3", "DECIMAL32", "DECIMAL64", "DECIMAL128", "DECIMAL256":
+		if !isDecimalTypeName(destBase) {
+			return false
+		}
+		if src.Precision > 0 {
+			if len(destParams) == 2 {
+				return destParams[0] == src.Precision && destParams[1] == src.Scale
+			}
+			if len(destParams) == 1 && src.Scale == 0 {
+				return destParams[0] == src.Precision
+			}
+			return false
+		}
+		return true
+	default:
+		return destBase == srcType
+	}
+}
+
+func hasUnverifiableCommentChange(oldSchema, newSchema []record.ColumnSchema) bool {
+	if len(oldSchema) == 0 {
+		return false
+	}
+	oldMap := make(map[string]record.ColumnSchema, len(oldSchema))
+	for _, c := range oldSchema {
+		if !c.Visible {
+			continue
+		}
+		oldMap[c.Name] = c
+	}
+	for _, c := range newSchema {
+		if !c.Visible {
+			continue
+		}
+		if oldCol, ok := oldMap[c.Name]; ok && oldCol.Comment != c.Comment {
+			return true
+		}
+	}
+	return false
+}
+
+func isIndexColumnsMatch(tableName string, columnSchema []record.ColumnSchema, destCols []ColumnDesc, isModify bool) bool {
+	destVisible := make([]ColumnDesc, 0, len(destCols))
+	for _, col := range destCols {
+		if !col.Visible {
+			continue
+		}
+		destVisible = append(destVisible, col)
+	}
+
+	srcVisible := make([]record.ColumnSchema, 0, len(columnSchema))
+	for _, c := range columnSchema {
+		if !c.Visible {
+			continue
+		}
+		srcVisible = append(srcVisible, c)
+	}
+
+	if len(srcVisible) != len(destVisible) {
+		log.Debugf("visible column count mismatch in dest table %s: src=%d, dest=%d",
+			tableName, len(srcVisible), len(destVisible))
+		return false
+	}
+
+	for i, c := range srcVisible {
+		col := destVisible[i]
+		if c.Name != col.Name {
+			log.Debugf("column name/order mismatch at pos %d in dest table %s: src=%s, dest=%s",
+				i, tableName, c.Name, col.Name)
+			return false
+		}
+		if c.IsKey != col.IsKey {
+			log.Debugf("column %s isKey mismatch in dest table %s: src=%t, dest=%t",
+				c.Name, tableName, c.IsKey, col.IsKey)
+			return false
+		}
+		if c.IsAllowNull != col.IsNull {
+			log.Debugf("column %s nullability mismatch in dest table %s: src=%t, dest=%t",
+				c.Name, tableName, c.IsAllowNull, col.IsNull)
+			return false
+		}
+		if normalizeColumnDefault(c.DefaultValue) != normalizeColumnDefault(col.Default) {
+			log.Debugf("column %s default mismatch in dest table %s: src=%q, dest=%q",
+				c.Name, tableName, c.DefaultValue, col.Default)
+			return false
+		}
+		if !isColumnTypeMatch(c.Type, col.Type, col.InternalType, isModify) {
+			log.Debugf("column %s type mismatch in dest table %s: src=%+v, dest=%s (internal=%s)",
+				c.Name, tableName, c.Type, col.Type, col.InternalType)
+			return false
+		}
+	}
+
+	return true
+}
+
 func (j *Job) isModifyTableColumnsCommitted(record *record.ModifyTableAddOrDropColumns) (bool, error) {
 	if record.BaseIndexId == 0 {
 		log.Warnf("modify table columns record has no base index id, assume it is not committed, table id %d", record.TableId)
+		return false, nil
+	}
+
+	columnSchema, ok := record.IndexSchemaMap[record.BaseIndexId]
+	if !ok || len(columnSchema) == 0 {
+		log.Warnf("modify table columns record has no base index schema, assume it is not committed, table id %d, base index id %d",
+			record.TableId, record.BaseIndexId)
 		return false, nil
 	}
 
@@ -4301,34 +4614,36 @@ func (j *Job) isModifyTableColumnsCommitted(record *record.ModifyTableAddOrDropC
 
 	log.Debugf("desc all table: %v", baseIndex)
 
-	destColumnMap := make(map[string]struct{})
-	for _, col := range baseIndex.ColumnDesc {
-		destColumnMap[col.Name] = struct{}{}
-	}
-	columnSchema := record.IndexSchemaMap[record.BaseIndexId]
-	for _, c := range columnSchema {
-		if !c.Visible {
-			continue
-		}
-		exists := false
-		for _, col := range baseIndex.ColumnDesc {
-			// To keep the logical simple, we don't compare the column type and other properties.
-			if c.Name == col.Name {
-				exists = true
-			}
-		}
-		if !exists {
-			log.Debugf("column %s not exists in dest table %s, it is not committed",
-				c.Name, tableName)
-			return false, nil
-		}
-		delete(destColumnMap, c.Name)
+	isModify := isModifyColumnSql(record.RawSql)
+	if isModify && hasUnverifiableCommentChange(record.OldIndexSchemaMap[record.BaseIndexId], columnSchema) {
+		log.Debugf("modify column changes comment on table %s which DESC table ALL cannot verify, assume not committed", tableName)
+		return false, nil
 	}
 
-	if len(destColumnMap) > 0 {
-		log.Debugf("the modify table columns binlog is not contains columns'%s' in dest table %s",
-			strings.Join(utils.Keys(destColumnMap), ","), tableName)
+	if !isIndexColumnsMatch(tableName, columnSchema, baseIndex.ColumnDesc, isModify) {
 		return false, nil
+	}
+
+	if len(record.IndexSchemaMap) > 1 && len(record.IndexNameToId) > 0 {
+		for idxName, idxId := range record.IndexNameToId {
+			if idxId == record.BaseIndexId {
+				continue
+			}
+			idxSchema, exists := record.IndexSchemaMap[idxId]
+			if !exists {
+				continue
+			}
+			destIdx, ok := materializedIndexes[idxName]
+			if !ok {
+				continue
+			}
+			if isModify && hasUnverifiableCommentChange(record.OldIndexSchemaMap[idxId], idxSchema) {
+				return false, nil
+			}
+			if !isIndexColumnsMatch(idxName, idxSchema, destIdx.ColumnDesc, isModify) {
+				return false, nil
+			}
+		}
 	}
 
 	return true, nil
@@ -4517,7 +4832,7 @@ func (j *Job) determineBinlogState(binlog *festruct.TBinlog) (bool, error) {
 		panic("commit seq not match")
 	}
 
-	if IsJobHandleRegistered(binlog.GetType()) {
+	if featureSeperatedHandles && IsJobHandleRegistered(binlog.GetType()) {
 		return IsBinlogCommitted(j, binlog)
 	}
 
@@ -4575,7 +4890,9 @@ func (j *Job) determineBinlogState(binlog *festruct.TBinlog) (bool, error) {
 
 	switch binlogType {
 	case festruct.TBinlogType_DUMMY:
-		return true, nil
+		// DUMMY triggers a full sync snapshot; if crashed before NewSnapshot persisted,
+		// it must be re-executed instead of being skipped as committed.
+		return false, nil
 	case festruct.TBinlogType_UPSERT:
 		return false, xerror.Errorf(xerror.Normal, "UPSERT binlog should not step into here, commit seq %d", commitSeq)
 
@@ -5124,6 +5441,8 @@ func (j *Job) NewSnapshot(commitSeq int64, fullSyncInfo string) error {
 	j.progress.PartialSyncData = nil
 	j.progress.TableAliases = nil
 	j.progress.ReplaceTableConflict = nil
+	j.progress.AppliedBinlogs = nil
+	j.Extra.AppliedBinlogs = nil
 	// the full sync covers a pending resync of not continuous partitions, e.g. the one handleError makes for a meta
 	// error of startCcrResync
 	j.progress.CcrResync = nil

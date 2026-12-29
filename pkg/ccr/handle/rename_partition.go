@@ -18,6 +18,8 @@ func (h *RenamePartitionHandle) IsBinlogCommitted(j *ccr.Job, record *record.Ren
 	destTableId, err := j.GetDestTableIdBySrc(record.TableId)
 	if err != nil {
 		return false, err
+	} else if destTableId == 0 {
+		return false, nil
 	}
 
 	if err := j.GetDestMeta().UpdatePartitions(destTableId); err != nil {
