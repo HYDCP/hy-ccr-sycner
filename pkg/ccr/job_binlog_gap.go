@@ -75,7 +75,7 @@ func (m *binlogGapMarker) get() BinlogGapStatus {
 }
 
 // reportBinlogTooOld logs and marks a BINLOG_TOO_OLD_COMMIT_SEQ answer of
-// GetBinlog(prevCommitSeq). The caller keeps handling the response as before.
+// GetBinlog(prevCommitSeq).
 func (j *Job) reportBinlogTooOld(source string, prevCommitSeq int64, resp *festruct.TGetBinlogResult_) {
 	firstCommitSeq, firstType := int64(-1), "none"
 	if binlogs := resp.GetBinlogs(); len(binlogs) > 0 && binlogs[0] != nil {

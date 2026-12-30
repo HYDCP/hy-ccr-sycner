@@ -219,6 +219,7 @@ type JobProgress struct {
 	CommitSeq        int64           `json:"commit_seq"`
 	LastCommitSeq    int64           `json:"last_commit_seq"` // the last commit seq try to sync
 	LockedCommitSeq  int64           `json:"-"`
+	binlogLocked     bool            `json:"-"`
 	UnknownCommitSeq int64           `json:"unknown_commit_seq"`
 	TableMapping     map[int64]int64 `json:"table_mapping,omitempty"`
 	// the upstream table id to name mapping, build during the fullsync,
