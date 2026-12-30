@@ -23,6 +23,32 @@ import (
 	"github.com/selectdb/ccr_syncer/pkg/xerror"
 )
 
+const maxSQLIdentifierLen = 63
+
+// validateSQLIdentifier validates a database/schema identifier used where SQL
+// parameter placeholders are not supported (such as CREATE DATABASE/SCHEMA or
+// schema-qualified table names).
+func validateSQLIdentifier(ident string) error {
+	if len(ident) == 0 || len(ident) > maxSQLIdentifierLen {
+		return xerror.Errorf(xerror.DB, "invalid sql identifier %q: length must be between 1 and %d", ident, maxSQLIdentifierLen)
+	}
+	for i := 0; i < len(ident); i++ {
+		c := ident[i]
+		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 {
+			if !isLetter && c != '_' {
+				return xerror.Errorf(xerror.DB, "invalid sql identifier %q: must start with ASCII letter or '_'", ident)
+			}
+		} else {
+			if !isLetter && !isDigit && c != '_' {
+				return xerror.Errorf(xerror.DB, "invalid sql identifier %q: contains disallowed character %q", ident, c)
+			}
+		}
+	}
+	return nil
+}
+
 type LoadInfo struct {
 	NowLoad   int
 	AddedLoad int
