@@ -19,6 +19,7 @@ package base
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"flag"
 	"fmt"
 	"regexp"
@@ -1567,42 +1568,42 @@ func (s *Spec) ModifyDistributionBucketNum(destTableName string, bucketType stri
 }
 
 func (s *Spec) SyncTables(tables ...string) error {
-	var err error
-
 	failedTables := []string{}
+	errs := []error{}
 	dbName := utils.FormatKeywordName(s.Database)
 	for _, table := range tables {
 		table = utils.FormatKeywordName(table)
 		syncSql := fmt.Sprintf("ALTER TABLE %s.%s SET (\"is_being_synced\"=\"true\")", dbName, table)
 		log.Debugf("exec sql: %s", syncSql)
-		if err = s.Exec(syncSql); err != nil {
+		if execErr := s.Exec(syncSql); execErr != nil {
 			failedTables = append(failedTables, table)
+			errs = append(errs, fmt.Errorf("%s: %w", table, execErr))
 		}
 	}
 
 	if len(failedTables) > 0 {
-		return xerror.Wrapf(err, xerror.FE, "failed tables: %s", strings.Join(failedTables, ","))
+		return xerror.Wrapf(errors.Join(errs...), xerror.FE, "failed tables: %s", strings.Join(failedTables, ","))
 	}
 
 	return nil
 }
 
 func (s *Spec) DesyncTables(tables ...string) error {
-	var err error
-
 	failedTables := []string{}
+	errs := []error{}
 	dbName := utils.FormatKeywordName(s.Database)
 	for _, table := range tables {
 		table = utils.FormatKeywordName(table)
 		desyncSql := fmt.Sprintf("ALTER TABLE %s.%s SET (\"is_being_synced\"=\"false\")", dbName, table)
 		log.Debugf("exec sql: %s", desyncSql)
-		if err = s.Exec(desyncSql); err != nil {
+		if execErr := s.Exec(desyncSql); execErr != nil {
 			failedTables = append(failedTables, table)
+			errs = append(errs, fmt.Errorf("%s: %w", table, execErr))
 		}
 	}
 
 	if len(failedTables) > 0 {
-		return xerror.Wrapf(err, xerror.FE, "failed tables: %s", strings.Join(failedTables, ","))
+		return xerror.Wrapf(errors.Join(errs...), xerror.FE, "failed tables: %s", strings.Join(failedTables, ","))
 	}
 
 	return nil

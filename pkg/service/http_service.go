@@ -17,12 +17,14 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"reflect"
 	"runtime"
@@ -84,6 +86,20 @@ func newSuccessResult() *defaultResult {
 	}
 }
 
+const (
+	forwardedHeader         = "X-CCR-Forwarded"
+	maxForwardRequestBytes  = 16 << 20 // 16 MiB
+	maxForwardResponseBytes = 16 << 20 // 16 MiB
+	defaultForwardTimeout   = 30 * time.Second
+)
+
+var defaultForwardClient = &http.Client{
+	Timeout: defaultForwardTimeout,
+	CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
+
 type HttpService struct {
 	host      string
 	port      int
@@ -92,9 +108,10 @@ type HttpService struct {
 	hostInfo  string
 	startTime time.Time
 
-	db          storage.DB
-	jobManager  *ccr.JobManager
-	jobLagsJobs func() []*ccr.Job // optional override for tests; nil uses jobManager.JobsView()
+	db            storage.DB
+	jobManager    *ccr.JobManager
+	jobLagsJobs   func() []*ccr.Job // optional override for tests; nil uses jobManager.JobsView()
+	forwardClient *http.Client      // optional override for tests; nil uses defaultForwardClient
 }
 
 func NewHttpServer(host string, port int, db storage.DB, jobManager *ccr.JobManager) *HttpService {
@@ -181,15 +198,77 @@ func createCcr(request *CreateCcrRequest, db storage.DB, jobManager *ccr.JobMana
 	return nil
 }
 
-// return exit(bool)
-func (s *HttpService) redirect(jobName string, w http.ResponseWriter, r *http.Request) bool {
+func readRequestBody(r *http.Request) ([]byte, error) {
+	if r.Body == nil {
+		return nil, nil
+	}
+	rawBody, err := io.ReadAll(io.LimitReader(r.Body, maxForwardRequestBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(rawBody)) > maxForwardRequestBytes {
+		return nil, fmt.Errorf("request body exceeds %d bytes", maxForwardRequestBytes)
+	}
+	return rawBody, nil
+}
+
+func decodeRequestBody(r *http.Request, dst interface{}) ([]byte, error) {
+	rawBody, err := readRequestBody(r)
+	if err != nil {
+		return nil, err
+	}
+	if err := json.NewDecoder(bytes.NewReader(rawBody)).Decode(dst); err != nil {
+		return rawBody, err
+	}
+	return rawBody, nil
+}
+
+func validateForwardHost(belongHost string) error {
+	if belongHost == "" {
+		return errors.New("owner host is empty")
+	}
+	if strings.ContainsAny(belongHost, " \t\r\n/@?#\\") {
+		return fmt.Errorf("invalid owner host: %q", belongHost)
+	}
+	host, portStr, err := net.SplitHostPort(belongHost)
+	if err != nil || host == "" {
+		return fmt.Errorf("invalid owner host %q: %v", belongHost, err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port <= 0 || port > 65535 {
+		return fmt.Errorf("invalid owner port in %q", belongHost)
+	}
+	return nil
+}
+
+func (s *HttpService) getForwardClient() *http.Client {
+	if s.forwardClient != nil {
+		return s.forwardClient
+	}
+	return defaultForwardClient
+}
+
+func writeForwardError(w http.ResponseWriter, statusCode int, errMsg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(statusCode)
+	writeJson(w, newErrorResult(errMsg))
+}
+
+// redirect checks job ownership and forwards the original request (method and rawBody)
+// to the owner syncer node when this node is not the owner. It returns true when the
+// response has already been written and the caller should exit.
+func (s *HttpService) redirect(jobName string, rawBody []byte, w http.ResponseWriter, r *http.Request) bool {
+	if s.db == nil {
+		return false
+	}
+
 	if jobExist, err := s.db.IsJobExist(jobName); err != nil {
-		log.Warnf("get job %s exist failed: %+v, uri is %s", jobName, err, r.RequestURI)
+		log.Warnf("get job %s exist failed: %+v, uri is %s", jobName, err, r.URL.RequestURI())
 		result := newErrorResult(err.Error())
 		writeJson(w, result)
 		return true
 	} else if !jobExist {
-		log.Warnf("job %s not exist, uri is %s", jobName, r.RequestURI)
+		log.Warnf("job %s not exist, uri is %s", jobName, r.URL.RequestURI())
 		result := newErrorResult(fmt.Sprintf("job %s not exist", jobName))
 		writeJson(w, result)
 		return true
@@ -197,7 +276,7 @@ func (s *HttpService) redirect(jobName string, w http.ResponseWriter, r *http.Re
 
 	belongHost, err := s.db.GetJobBelong(jobName)
 	if err != nil {
-		log.Warnf("get job %s belong failed: %+v, uri is %s", jobName, err, r.RequestURI)
+		log.Warnf("get job %s belong failed: %+v, uri is %s", jobName, err, r.URL.RequestURI())
 		result := newErrorResult(err.Error())
 		writeJson(w, result)
 		return true
@@ -207,10 +286,87 @@ func (s *HttpService) redirect(jobName string, w http.ResponseWriter, r *http.Re
 		return false
 	}
 
-	log.Infof("%s is located in syncer %s, please redirect to %s", jobName, belongHost, belongHost)
-	redirectUrl := fmt.Sprintf("http://%s", belongHost+r.RequestURI)
-	http.Redirect(w, r, redirectUrl, http.StatusSeeOther)
-	log.Infof("the redirect url is %s", redirectUrl)
+	if r.Header.Get(forwardedHeader) != "" {
+		errMsg := fmt.Sprintf("forwarding loop detected for job %s: node %s is not owner %s", jobName, s.hostInfo, belongHost)
+		log.Warn(errMsg)
+		writeForwardError(w, http.StatusLoopDetected, errMsg)
+		return true
+	}
+
+	if err := validateForwardHost(belongHost); err != nil {
+		errMsg := fmt.Sprintf("invalid owner host for job %s: %v", jobName, err)
+		log.Warn(errMsg)
+		writeForwardError(w, http.StatusBadGateway, errMsg)
+		return true
+	}
+
+	targetURI := r.URL.RequestURI()
+	if !strings.HasPrefix(targetURI, "/") {
+		targetURI = "/" + targetURI
+	}
+	targetURL := "http://" + belongHost + targetURI
+	log.Infof("job %s is located in syncer %s, forwarding %s %s", jobName, belongHost, r.Method, targetURL)
+
+	var bodyReader io.Reader
+	if len(rawBody) > 0 {
+		bodyReader = bytes.NewReader(rawBody)
+	}
+	fwdReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, bodyReader)
+	if err != nil {
+		errMsg := fmt.Sprintf("build forward request for job %s to %s failed: %v", jobName, belongHost, err)
+		log.Warn(errMsg)
+		writeForwardError(w, http.StatusBadGateway, errMsg)
+		return true
+	}
+	if ct := r.Header.Get("Content-Type"); ct != "" {
+		fwdReq.Header.Set("Content-Type", ct)
+	} else if len(rawBody) > 0 {
+		fwdReq.Header.Set("Content-Type", "application/json")
+	}
+	fwdReq.Header.Set(forwardedHeader, "1")
+
+	resp, err := s.getForwardClient().Do(fwdReq)
+	if err != nil {
+		errMsg := fmt.Sprintf("forward request for job %s to %s failed: %v", jobName, belongHost, err)
+		log.Warn(errMsg)
+		writeForwardError(w, http.StatusBadGateway, errMsg)
+		return true
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxForwardResponseBytes))
+		errMsg := fmt.Sprintf("forward target %s for job %s returned redirect (%d) to %s",
+			belongHost, jobName, resp.StatusCode, resp.Header.Get("Location"))
+		log.Warn(errMsg)
+		writeForwardError(w, http.StatusBadGateway, errMsg)
+		return true
+	}
+
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxForwardResponseBytes+1))
+	if err != nil {
+		errMsg := fmt.Sprintf("read forwarded response for job %s from %s failed: %v", jobName, belongHost, err)
+		log.Warn(errMsg)
+		writeForwardError(w, http.StatusBadGateway, errMsg)
+		return true
+	}
+	if int64(len(respBody)) > maxForwardResponseBytes {
+		errMsg := fmt.Sprintf("forwarded response for job %s from %s exceeds %d bytes", jobName, belongHost, maxForwardResponseBytes)
+		log.Warn(errMsg)
+		writeForwardError(w, http.StatusBadGateway, errMsg)
+		return true
+	}
+
+	if ct := resp.Header.Get("Content-Type"); ct != "" {
+		w.Header().Set("Content-Type", ct)
+	}
+	if allow := resp.Header.Get("Allow"); allow != "" {
+		w.Header().Set("Allow", allow)
+	}
+	w.WriteHeader(resp.StatusCode)
+	if _, err := w.Write(respBody); err != nil {
+		log.Warnf("write forwarded response for job %s failed: %v", jobName, err)
+	}
 	return true
 }
 
@@ -434,7 +590,7 @@ func (s *HttpService) pauseHandler(w http.ResponseWriter, r *http.Request) {
 
 	// Parse the JSON request body
 	var request CcrCommonRequest
-	err := json.NewDecoder(r.Body).Decode(&request)
+	rawBody, err := decodeRequestBody(r, &request)
 	if err != nil {
 		log.Warnf("pause job failed: %+v", err)
 
@@ -449,7 +605,7 @@ func (s *HttpService) pauseHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if s.redirect(request.Name, w, r) {
+	if s.redirect(request.Name, rawBody, w, r) {
 		return
 	}
 
@@ -472,7 +628,7 @@ func (s *HttpService) resumeHandler(w http.ResponseWriter, r *http.Request) {
 
 	// Parse the JSON request body
 	var request CcrCommonRequest
-	err := json.NewDecoder(r.Body).Decode(&request)
+	rawBody, err := decodeRequestBody(r, &request)
 	if err != nil {
 		log.Warnf("resume job failed: %+v", err)
 
@@ -487,7 +643,7 @@ func (s *HttpService) resumeHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if s.redirect(request.Name, w, r) {
+	if s.redirect(request.Name, rawBody, w, r) {
 		return
 	}
 
@@ -509,7 +665,7 @@ func (s *HttpService) deleteHandler(w http.ResponseWriter, r *http.Request) {
 
 	// Parse the JSON request body
 	var request CcrCommonRequest
-	err := json.NewDecoder(r.Body).Decode(&request)
+	rawBody, err := decodeRequestBody(r, &request)
 	if err != nil {
 		log.Warnf("delete job failed: %+v", err)
 
@@ -524,7 +680,7 @@ func (s *HttpService) deleteHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if s.redirect(request.Name, w, r) {
+	if s.redirect(request.Name, rawBody, w, r) {
 		return
 	}
 
@@ -550,7 +706,7 @@ func (s *HttpService) statusHandler(w http.ResponseWriter, r *http.Request) {
 
 	// Parse the JSON request body
 	var request CcrCommonRequest
-	err := json.NewDecoder(r.Body).Decode(&request)
+	rawBody, err := decodeRequestBody(r, &request)
 	if err != nil {
 		log.Warnf("get job status failed: %+v", err)
 
@@ -569,7 +725,7 @@ func (s *HttpService) statusHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if s.redirect(request.Name, w, r) {
+	if s.redirect(request.Name, rawBody, w, r) {
 		return
 	}
 
@@ -595,7 +751,7 @@ func (s *HttpService) desyncHandler(w http.ResponseWriter, r *http.Request) {
 
 	// Parse the JSON request body
 	var request CcrCommonRequest
-	err := json.NewDecoder(r.Body).Decode(&request)
+	rawBody, err := decodeRequestBody(r, &request)
 	if err != nil {
 		log.Warnf("desync job failed: %+v", err)
 
@@ -610,7 +766,7 @@ func (s *HttpService) desyncHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if s.redirect(request.Name, w, r) {
+	if s.redirect(request.Name, rawBody, w, r) {
 		return
 	}
 
@@ -631,7 +787,7 @@ func (s *HttpService) syncHandler(w http.ResponseWriter, r *http.Request) {
 
 	// Parse the JSON request body
 	var request CcrCommonRequest
-	err := json.NewDecoder(r.Body).Decode(&request)
+	rawBody, err := decodeRequestBody(r, &request)
 	if err != nil {
 		log.Warnf("sync job failed: %+v", err)
 
@@ -646,7 +802,7 @@ func (s *HttpService) syncHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if s.redirect(request.Name, w, r) {
+	if s.redirect(request.Name, rawBody, w, r) {
 		return
 	}
 
@@ -902,7 +1058,7 @@ func (s *HttpService) jobProgressHandler(w http.ResponseWriter, r *http.Request)
 
 	// Parse the JSON request body
 	var request CcrCommonRequest
-	err := json.NewDecoder(r.Body).Decode(&request)
+	rawBody, err := decodeRequestBody(r, &request)
 	if err != nil {
 		log.Warnf("get job progress failed: %+v", err)
 
@@ -921,7 +1077,7 @@ func (s *HttpService) jobProgressHandler(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	if s.redirect(request.Name, w, r) {
+	if s.redirect(request.Name, rawBody, w, r) {
 		return
 	}
 
@@ -963,7 +1119,7 @@ func (s *HttpService) jobDetailHandler(w http.ResponseWriter, r *http.Request) {
 
 	// Parse the JSON request body
 	var request CcrCommonRequest
-	err := json.NewDecoder(r.Body).Decode(&request)
+	rawBody, err := decodeRequestBody(r, &request)
 	if err != nil {
 		log.Warnf("get job detail failed: %+v", err)
 
@@ -982,7 +1138,7 @@ func (s *HttpService) jobDetailHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if s.redirect(request.Name, w, r) {
+	if s.redirect(request.Name, rawBody, w, r) {
 		return
 	}
 
@@ -1013,7 +1169,7 @@ func (s *HttpService) forceFullsyncHandler(w http.ResponseWriter, r *http.Reques
 
 	// Parse the JSON request body
 	var request CcrCommonRequest
-	err := json.NewDecoder(r.Body).Decode(&request)
+	rawBody, err := decodeRequestBody(r, &request)
 	if err != nil {
 		log.Warnf("force job fullsync failed: %+v", err)
 		result = newErrorResult(err.Error())
@@ -1026,7 +1182,7 @@ func (s *HttpService) forceFullsyncHandler(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	if s.redirect(request.Name, w, r) {
+	if s.redirect(request.Name, rawBody, w, r) {
 		return
 	}
 
@@ -1084,7 +1240,7 @@ func (s *HttpService) updateHostMappingHandler(w http.ResponseWriter, r *http.Re
 		SrcHostMapping  map[string]string `json:"src_host_mapping"`
 		DestHostMapping map[string]string `json:"dest_host_mapping"`
 	}
-	err := json.NewDecoder(r.Body).Decode(&request)
+	rawBody, err := decodeRequestBody(r, &request)
 	if err != nil {
 		log.Warnf("update host mapping failed: %+v", err)
 		result = newErrorResult(err.Error())
@@ -1100,6 +1256,10 @@ func (s *HttpService) updateHostMappingHandler(w http.ResponseWriter, r *http.Re
 	if len(request.SrcHostMapping) == 0 && len(request.DestHostMapping) == 0 {
 		log.Warnf("update host mapping failed: src/dest_host_mapping is empty")
 		result = newErrorResult("host_mapping is empty")
+		return
+	}
+
+	if s.redirect(request.Name, rawBody, w, r) {
 		return
 	}
 
@@ -1123,7 +1283,7 @@ func (s *HttpService) skipBinlogHandler(w http.ResponseWriter, r *http.Request) 
 		SkipTable     string `json:"skip_table"`
 		SkipTableId   int64  `json:"skip_table_id"`
 	}
-	err := json.NewDecoder(r.Body).Decode(&request)
+	rawBody, err := decodeRequestBody(r, &request)
 	if err != nil {
 		log.Warnf("skip binlog failed: %+v", err)
 		result = newErrorResult(err.Error())
@@ -1136,7 +1296,7 @@ func (s *HttpService) skipBinlogHandler(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	if s.redirect(request.Name, w, r) {
+	if s.redirect(request.Name, rawBody, w, r) {
 		return
 	}
 
@@ -1168,7 +1328,7 @@ func (s *HttpService) failpointHandler(w http.ResponseWriter, r *http.Request) {
 		Failpoint string      `json:"failpoint"`
 		Value     interface{} `json:"value"`
 	}
-	err := json.NewDecoder(r.Body).Decode(&request)
+	rawBody, err := decodeRequestBody(r, &request)
 	if err != nil {
 		log.Warnf("inject failpoint failed: %+v", err)
 		result = newErrorResult(err.Error())
@@ -1179,18 +1339,24 @@ func (s *HttpService) failpointHandler(w http.ResponseWriter, r *http.Request) {
 		log.Warnf("inject failpoint failed: job name is empty")
 		result = newErrorResult("job name is empty")
 		return
-	} else if request.Failpoint == "" {
+	}
+	if request.Failpoint == "" {
 		log.Infof("disable all failpoints")
 		utils.DisableFailpoint()
-	} else if request.Value != nil {
-		log.Infof("inject failpoint %s with value %+v, job %s",
-			request.Failpoint, request.Value, request.Name)
-		utils.InjectJobFailpoint(request.Name, request.Failpoint, request.Value)
-		if !utils.IsFailpointEnabled() {
-			utils.EnableFailpoint()
-		}
 	} else {
-		utils.RemoveJobFailpoint(request.Name, request.Failpoint)
+		if s.redirect(request.Name, rawBody, w, r) {
+			return
+		}
+		if request.Value != nil {
+			log.Infof("inject failpoint %s with value %+v, job %s",
+				request.Failpoint, request.Value, request.Name)
+			utils.InjectJobFailpoint(request.Name, request.Failpoint, request.Value)
+			if !utils.IsFailpointEnabled() {
+				utils.EnableFailpoint()
+			}
+		} else {
+			utils.RemoveJobFailpoint(request.Name, request.Failpoint)
+		}
 	}
 
 	result = newSuccessResult()
@@ -1285,8 +1451,16 @@ func (s *HttpService) invalidateBackendsCacheHandler(w http.ResponseWriter, r *h
 		return
 	}
 
+	rawBody, readErr := readRequestBody(r)
+	if readErr != nil {
+		log.Warnf("invalidate backends cache failed to read request: %+v", readErr)
+		w.WriteHeader(http.StatusBadRequest)
+		res = &result{defaultResult: newErrorResult(readErr.Error())}
+		return
+	}
+
 	var request *CcrCommonRequest
-	decoder := json.NewDecoder(r.Body)
+	decoder := json.NewDecoder(bytes.NewReader(rawBody))
 	decoder.DisallowUnknownFields()
 	decodeErr := decoder.Decode(&request)
 	if errors.Is(decodeErr, io.EOF) {
@@ -1309,6 +1483,10 @@ func (s *HttpService) invalidateBackendsCacheHandler(w http.ResponseWriter, r *h
 		log.Warnf("invalidate backends cache failed to decode request: %+v", decodeErr)
 		w.WriteHeader(http.StatusBadRequest)
 		res = &result{defaultResult: newErrorResult(decodeErr.Error())}
+		return
+	}
+
+	if request.Name != "" && s.redirect(request.Name, rawBody, w, r) {
 		return
 	}
 
