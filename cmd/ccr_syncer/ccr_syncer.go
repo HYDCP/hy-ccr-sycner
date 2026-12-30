@@ -18,6 +18,8 @@ package main
 
 import (
 	"bufio"
+	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"net/http"
@@ -153,6 +155,41 @@ func retryWithAttempts(fn func() error, attempts uint, delay time.Duration) erro
 	)
 }
 
+func openMetaDB(cfg Syncer, sqlitePath string) (storage.DB, error) {
+	switch cfg.Db_type {
+	case "sqlite3":
+		if sqlitePath == "" {
+			return nil, xerror.New(xerror.Normal, "the db_dir is empty when db_type is sqlite3")
+		}
+		return storage.NewSQLiteDB(sqlitePath)
+	case "mysql":
+		return storage.NewMysqlDB(cfg.Db_host, cfg.Db_port, cfg.Db_user, cfg.Db_password, cfg.Db_name)
+	case "postgresql":
+		return storage.NewPostgresqlDB(cfg.Db_host, cfg.Db_port, cfg.Db_user, cfg.Db_password, cfg.Db_name)
+	default:
+		return nil, xerror.Errorf(xerror.Normal, "unsupported db_type: %q", cfg.Db_type)
+	}
+}
+
+func newPprofServer(host string, port int) *http.Server {
+	return &http.Server{
+		Addr:    fmt.Sprintf("%s:%d", host, port),
+		Handler: http.DefaultServeMux,
+	}
+}
+
+func shutdownPprofServer(srv *http.Server, timeout time.Duration) {
+	if srv == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	if err := srv.Shutdown(ctx); err != nil {
+		log.Warnf("shutdown pprof server failed on %s: %+v", srv.Addr, err)
+		_ = srv.Close()
+	}
+}
+
 func main() {
 	flag.Parse()
 	if printVersion {
@@ -182,21 +219,7 @@ func main() {
 	}
 
 	// Step 1: Check db
-	var db storage.DB
-	var err error
-	switch syncer.Db_type {
-	case "sqlite3":
-		if dbPath == "" {
-			log.Fatal("the db_dir is empty when db_type is sqlite3")
-		}
-		db, err = storage.NewSQLiteDB(dbPath)
-	case "mysql":
-		db, err = storage.NewMysqlDB(syncer.Db_host, syncer.Db_port, syncer.Db_user, syncer.Db_password, syncer.Db_name)
-	case "postgresql":
-		db, err = storage.NewPostgresqlDB(syncer.Db_host, syncer.Db_port, syncer.Db_user, syncer.Db_password, syncer.Db_name)
-	default:
-		err = xerror.Wrap(err, xerror.Normal, "new meta db failed.")
-	}
+	db, err := openMetaDB(syncer, dbPath)
 	if err != nil {
 		log.Fatalf("new meta db error: %+v", err)
 	}
@@ -264,14 +287,21 @@ func main() {
 		jobCollector.Collect()
 	}()
 
-	// Step 10: start signal mux
-	// use closure to capture httpService, checker, jobManager
+	// Step 10: prepare pprof server before registering signal handler so shutdown can stop it
+	var pprofServer *http.Server
+	if syncer.Pprof {
+		pprofServer = newPprofServer(syncer.Host, syncer.Ppof_port)
+	}
+
+	// Step 11: start signal mux
+	// use closure to capture httpService, pprofServer, checker, jobManager
 	signalHandler := func(signal os.Signal) bool {
 		switch signal {
 		case syscall.SIGINT, syscall.SIGTERM, syscall.SIGQUIT:
 			log.Infof("handle signal: %s", signal.String())
 			// stop httpService first, denied new request
 			httpService.Stop()
+			shutdownPprofServer(pprofServer, 5*time.Second)
 			checker.Stop()
 			jobManager.Stop()
 			monitor.Stop()
@@ -293,19 +323,18 @@ func main() {
 		signalMux.Serve()
 	}()
 
-	// Step 11: start pprof
-	if syncer.Pprof {
+	// Step 12: start pprof
+	if pprofServer != nil {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			var pprof_info string = fmt.Sprintf("%s:%d", syncer.Host, syncer.Ppof_port)
-			if err := http.ListenAndServe(pprof_info, nil); err != nil {
-				log.Infof("start pprof failed on: %s, error : %+v", pprof_info, err)
+			if err := pprofServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Infof("start pprof failed on: %s, error : %+v", pprofServer.Addr, err)
 			}
 		}()
 	}
 
-	// Step 12: wait for all task done
+	// Step 13: wait for all task done
 	wg.Wait()
 	log.Infof("ccr-syncer exit, host: %v, port: %v, version: %v", syncer.Port, syncer.Host, version.GetVersion())
 }

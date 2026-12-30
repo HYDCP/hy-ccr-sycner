@@ -132,7 +132,7 @@ func init() {
 
 	flag.Int64Var(&flagBinlogBatchSize, "binlog_batch_size", 16, "the max num of binlogs to get in a batch")
 	flag.Int64Var(&flagMaxBackupRestoreConcurrencyPerTarget, "max_backup_restore_concurrency_per_target", 10,
-		"the max concurrency of backup or restore jobs per upstream or downstream target, 0 or negative means no limit. Only for full sync.")
+		"the max concurrency of backup or restore jobs per upstream or downstream target, 0 or negative means no limit. Applies to full sync and partial sync.")
 }
 
 // FeatureOverrideReplicationNum returns whether the feature is enabled
@@ -238,14 +238,20 @@ type Job struct {
 	jobFactory *JobFactory  `json:"-"`
 	rawStatus  RawJobStatus `json:"-"`
 
-	stop      chan struct{} `json:"-"`
-	isDeleted atomic.Bool   `json:"-"`
+	stop           chan struct{} `json:"-"`
+	stopOnce       sync.Once     `json:"-"`
+	stopped        atomic.Bool   `json:"-"`
+	isDeleted      atomic.Bool   `json:"-"`
+	running        atomic.Bool   `json:"-"`
+	exited         atomic.Bool   `json:"-"`
+	dbRemoveFailed atomic.Bool   `json:"-"`
 
 	asyncMvTableCache  map[int64]struct{}      `json:"-"`
 	concurrencyManager *rpc.ConcurrencyManager `json:"-"`
 	pipelineCtx        *JobPipelineContext     `json:"-"`
 
-	lock sync.Mutex `json:"-"`
+	lock     sync.Mutex `json:"-"`
+	cancelMu sync.Mutex `json:"-"`
 
 	// Current running backup/restore names for cancellation on deletion
 	currentBackupName  string `json:"-"`
@@ -293,6 +299,7 @@ func NewJobFromService(name string, ctx context.Context) (*Job, error) {
 	src := jobContext.Src
 	dest := jobContext.Dest
 	id := getJobId(name, src, dest)
+	jobCtx, jobCancel := context.WithCancel(context.Background())
 	job := &Job{
 		Name:     name,
 		Id:       id,
@@ -316,6 +323,8 @@ func NewJobFromService(name string, ctx context.Context) (*Job, error) {
 		progress: nil,
 		db:       jobContext.Db,
 		stop:     make(chan struct{}),
+		ctx:      jobCtx,
+		cancel:   jobCancel,
 
 		concurrencyManager: rpc.NewConcurrencyManager(),
 	}
@@ -377,6 +386,7 @@ func NewJobFromJson(jsonData string, db storage.DB, factory *Factory) (*Job, err
 	job.progress = nil
 	job.db = db
 	job.stop = make(chan struct{})
+	job.ctx, job.cancel = context.WithCancel(context.Background())
 	job.jobFactory = NewJobFactory()
 	job.concurrencyManager = rpc.NewConcurrencyManager()
 	job.Extra.InterruptCh = make(chan any, 1)
@@ -479,19 +489,27 @@ func (j *Job) buildRestoreReplicationProperties() (map[string]string, error) {
 	return props, nil
 }
 
+func (j *Job) getBackupRestoreLimiter() *backupRestoreLimiter {
+	if j.factory == nil {
+		return nil
+	}
+	return j.factory.backupRestoreLimiter
+}
+
 func (j *Job) tryAcquirePermit(key string) bool {
+	limiter := j.getBackupRestoreLimiter()
 	limit := int(flagMaxBackupRestoreConcurrencyPerTarget)
-	if limit <= 0 || key == "" || j.syncPermitKey == key {
+	if limiter == nil || limit <= 0 || key == "" || j.syncPermitKey == key {
 		return true
 	}
 
 	if j.syncPermitKey != "" {
-		j.factory.backupRestoreLimiter.Release(j.syncPermitKey)
+		limiter.Release(j.syncPermitKey)
 		log.Debugf("job %s released permit, key: %s", j.Name, j.syncPermitKey)
 		j.syncPermitKey = ""
 	}
 
-	if !j.factory.backupRestoreLimiter.TryAcquire(key, limit) {
+	if !limiter.TryAcquire(key, limit) {
 		log.Debugf("job %s waiting for permit, key: %s, limit: %d", j.Name, key, limit)
 		return false
 	}
@@ -503,8 +521,9 @@ func (j *Job) tryAcquirePermit(key string) bool {
 }
 
 func (j *Job) observePermit(key string) {
+	limiter := j.getBackupRestoreLimiter()
 	limit := int(flagMaxBackupRestoreConcurrencyPerTarget)
-	if limit <= 0 {
+	if limiter == nil || limit <= 0 {
 		return
 	}
 
@@ -513,12 +532,12 @@ func (j *Job) observePermit(key string) {
 	}
 
 	if j.syncPermitKey != "" {
-		j.factory.backupRestoreLimiter.Release(j.syncPermitKey)
+		limiter.Release(j.syncPermitKey)
 		log.Debugf("job %s released permit, key: %s", j.Name, j.syncPermitKey)
 	}
 
 	log.Debugf("job %s observed permit, key: %s, limit: %d", j.Name, key, limit)
-	j.factory.backupRestoreLimiter.Observe(key)
+	limiter.Observe(key)
 	j.syncPermitKey = key
 }
 
@@ -528,9 +547,67 @@ func (j *Job) releasePermit() {
 		return
 	}
 
-	j.factory.backupRestoreLimiter.Release(j.syncPermitKey)
+	if limiter := j.getBackupRestoreLimiter(); limiter != nil {
+		limiter.Release(j.syncPermitKey)
+	}
 	log.Debugf("job %s released permit, key: %s", j.Name, j.syncPermitKey)
 	j.syncPermitKey = ""
+}
+
+func (j *Job) acquireSyncPermitForCurrentState() bool {
+	if j.progress == nil {
+		return true
+	}
+	switch j.progress.SubSyncState {
+	case BeginCreateSnapshot:
+		backupResourceKey := buildBackupRestoreLimitKey(backupLimitResource, j.Src)
+		return j.tryAcquirePermit(backupResourceKey)
+	case WaitBackupDone:
+		backupResourceKey := buildBackupRestoreLimitKey(backupLimitResource, j.Src)
+		j.observePermit(backupResourceKey)
+		return true
+	case RestoreSnapshot:
+		restoreResourceKey := buildBackupRestoreLimitKey(restoreLimitResource, j.Dest)
+		return j.tryAcquirePermit(restoreResourceKey)
+	case WaitRestoreDone:
+		restoreResourceKey := buildBackupRestoreLimitKey(restoreLimitResource, j.Dest)
+		j.observePermit(restoreResourceKey)
+		return true
+	default:
+		j.releasePermit()
+		return true
+	}
+}
+
+func (j *Job) shouldHoldPermit() bool {
+	if j.progress == nil || j.isDeleted.Load() {
+		return false
+	}
+	switch j.progress.SyncState {
+	case TableFullSync, DBFullSync, TablePartialSync, DBPartialSync:
+	default:
+		return false
+	}
+	switch j.progress.SubSyncState {
+	case WaitBackupDone:
+		return j.syncPermitKey == buildBackupRestoreLimitKey(backupLimitResource, j.Src)
+	case WaitRestoreDone:
+		return j.syncPermitKey == buildBackupRestoreLimitKey(restoreLimitResource, j.Dest)
+	default:
+		return false
+	}
+}
+
+func (j *Job) setCurrentBackupName(name string) {
+	j.cancelMu.Lock()
+	j.currentBackupName = name
+	j.cancelMu.Unlock()
+}
+
+func (j *Job) setCurrentRestoreName(name string) {
+	j.cancelMu.Lock()
+	j.currentRestoreName = name
+	j.cancelMu.Unlock()
 }
 
 func (j *Job) checkTableDropped(tableId int64) (bool, int64, error) {
@@ -685,7 +762,25 @@ func (j *Job) handlePartialSyncTableNotFound() error {
 }
 
 // Like fullSync, but only backup and restore partial of the partitions of a table.
-func (j *Job) partialSync() error {
+func (j *Job) partialSync() (err error) {
+	if j.progress.PartialSyncData == nil {
+		j.releasePermit()
+		return xerror.Errorf(xerror.Normal, "run partial sync but data is nil")
+	}
+
+	if !j.acquireSyncPermitForCurrentState() {
+		return nil
+	}
+	defer func() {
+		if err != nil || !j.shouldHoldPermit() {
+			j.releasePermit()
+		}
+	}()
+
+	return j.partialSyncWithPermit()
+}
+
+func (j *Job) partialSyncWithPermit() error {
 	type inMemoryData struct {
 		SnapshotName          string                        `json:"snapshot_name"`
 		SnapshotResp          *festruct.TGetSnapshotResult_ `json:"snapshot_resp"`
@@ -728,7 +823,7 @@ func (j *Job) partialSync() error {
 			}
 			if snapshotName != "" {
 				log.Infof("partial sync status: there has a exist backup job %s", snapshotName)
-				j.currentBackupName = snapshotName
+				j.setCurrentBackupName(snapshotName)
 				j.progress.NextSubVolatile(WaitBackupDone, snapshotName)
 				return nil
 			}
@@ -748,7 +843,7 @@ func (j *Job) partialSync() error {
 			return err
 		}
 
-		j.currentBackupName = snapshotName
+		j.setCurrentBackupName(snapshotName)
 		j.progress.NextSubVolatile(WaitBackupDone, snapshotName)
 		return nil
 
@@ -767,7 +862,7 @@ func (j *Job) partialSync() error {
 			return nil
 		}
 
-		j.currentBackupName = "" // Backup done, clear the name
+		j.setCurrentBackupName("") // Backup done, clear the name
 		j.progress.NextSubCheckpoint(GetSnapshotInfo, snapshotName)
 
 	case GetSnapshotInfo:
@@ -917,7 +1012,7 @@ func (j *Job) partialSync() error {
 			if name != "" {
 				log.Infof("partial sync status: there has a exist restore job %s", name)
 				inMemoryData.RestoreLabel = name
-				j.currentRestoreName = name
+				j.setCurrentRestoreName(name)
 				j.progress.NextSubVolatile(WaitRestoreDone, inMemoryData)
 				break
 			}
@@ -991,7 +1086,7 @@ func (j *Job) partialSync() error {
 		}
 		log.Tracef("partial sync restore snapshot resp: %v", restoreResp)
 		inMemoryData.RestoreLabel = restoreSnapshotName
-		j.currentRestoreName = restoreSnapshotName
+		j.setCurrentRestoreName(restoreSnapshotName)
 
 		j.progress.NextSubVolatile(WaitRestoreDone, inMemoryData)
 		return nil
@@ -1007,7 +1102,7 @@ func (j *Job) partialSync() error {
 			if err := j.IDest.CancelRestoreIfExists(restoreSnapshotName); err != nil {
 				return err
 			}
-			j.currentRestoreName = ""
+			j.setCurrentRestoreName("")
 			log.Infof("force partial sync, because the snapshot %s is expired", restoreSnapshotName)
 			replace := len(j.progress.TableAliases) > 0
 			isView := j.progress.PartialSyncData.IsView
@@ -1017,7 +1112,7 @@ func (j *Job) partialSync() error {
 
 		restoreFinished, err := j.IDest.CheckRestoreFinished(restoreSnapshotName)
 		if errors.Is(err, base.ErrRestoreSignatureNotMatched) {
-			j.currentRestoreName = ""
+			j.setCurrentRestoreName("")
 			log.Warnf("force partial sync with replace, because the snapshot %s signature is not matched", restoreSnapshotName)
 			return j.newPartialSnapshotWithMeta(tableId, table, nil, true, false, renamed, oldDestTableId, oldDestTableName, nil) // only in partition sync.
 		} else if err != nil {
@@ -1040,7 +1135,7 @@ func (j *Job) partialSync() error {
 		}
 		j.progress.TableNameMapping = utils.MergeMap(
 			j.progress.TableNameMapping, inMemoryData.TableNameMapping)
-		j.currentRestoreName = "" // Restore done, clear the name
+		j.setCurrentRestoreName("") // Restore done, clear the name
 		j.progress.NextSubCheckpoint(PersistRestoreInfo, restoreSnapshotName)
 
 	case PersistRestoreInfo:
@@ -1145,7 +1240,7 @@ func (j *Job) partialSync() error {
 
 			// Save the replace result
 			j.progress.TableAliases = nil
-			j.currentRestoreName = "" // Restore done, clear the name
+			j.setCurrentRestoreName("") // Restore done, clear the name
 			j.progress.NextSubCheckpoint(PersistRestoreInfo, j.progress.PersistData)
 		}
 
@@ -1231,32 +1326,18 @@ func (j *Job) partialSync() error {
 	return j.partialSync()
 }
 
-func (j *Job) fullSync() error {
-	switch j.progress.SubSyncState {
-	case BeginCreateSnapshot:
-		backupResourceKey := buildBackupRestoreLimitKey(backupLimitResource, j.Src)
-		if !j.tryAcquirePermit(backupResourceKey) {
-			return nil
-		}
-	case WaitBackupDone:
-		backupResourceKey := buildBackupRestoreLimitKey(backupLimitResource, j.Src)
-		j.observePermit(backupResourceKey)
-	case RestoreSnapshot:
-		restoreResourceKey := buildBackupRestoreLimitKey(restoreLimitResource, j.Dest)
-		if !j.tryAcquirePermit(restoreResourceKey) {
-			return nil
-		}
-	case WaitRestoreDone:
-		restoreResourceKey := buildBackupRestoreLimitKey(restoreLimitResource, j.Dest)
-		j.observePermit(restoreResourceKey)
-	default:
-		j.releasePermit()
+func (j *Job) fullSync() (err error) {
+	if !j.acquireSyncPermitForCurrentState() {
+		return nil
 	}
+	defer func() {
+		if err != nil || !j.shouldHoldPermit() {
+			j.releasePermit()
+		}
+	}()
 
-	err := j.fullSyncWithPermit()
-	if err != nil {
-		j.releasePermit()
-	} else {
+	err = j.fullSyncWithPermit()
+	if err == nil {
 		j.clearBinlogGapIfFullSynced()
 	}
 	return err
@@ -1292,7 +1373,7 @@ func (j *Job) fullSyncWithPermit() error {
 			}
 			if snapshotName != "" {
 				log.Infof("fullsync status: there has a exist backup job %s", snapshotName)
-				j.currentBackupName = snapshotName
+				j.setCurrentBackupName(snapshotName)
 				j.progress.NextSubVolatile(WaitBackupDone, snapshotName)
 				return nil
 			}
@@ -1334,7 +1415,7 @@ func (j *Job) fullSyncWithPermit() error {
 		if err := j.ISrc.CreateSnapshot(snapshotName, backupTableList); err != nil {
 			return err
 		}
-		j.currentBackupName = snapshotName
+		j.setCurrentBackupName(snapshotName)
 		j.progress.NextSubVolatile(WaitBackupDone, snapshotName)
 		return nil
 
@@ -1352,7 +1433,7 @@ func (j *Job) fullSyncWithPermit() error {
 			return nil
 		}
 
-		j.currentBackupName = "" // Backup done, clear the name
+		j.setCurrentBackupName("") // Backup done, clear the name
 		j.progress.NextSubCheckpoint(GetSnapshotInfo, snapshotName)
 
 	case GetSnapshotInfo:
@@ -1487,7 +1568,7 @@ func (j *Job) fullSyncWithPermit() error {
 			if restoreSnapshotName != "" {
 				log.Infof("fullsync status: there has a existing restore job %s", restoreSnapshotName)
 				inMemoryData.RestoreLabel = restoreSnapshotName
-				j.currentRestoreName = restoreSnapshotName
+				j.setCurrentRestoreName(restoreSnapshotName)
 				j.progress.NextSubVolatile(WaitRestoreDone, inMemoryData)
 				break
 			}
@@ -1600,7 +1681,7 @@ func (j *Job) fullSyncWithPermit() error {
 		log.Tracef("fullsync restore snapshot resp: %v", restoreResp)
 
 		inMemoryData.RestoreLabel = restoreSnapshotName
-		j.currentRestoreName = restoreSnapshotName
+		j.setCurrentRestoreName(restoreSnapshotName)
 		j.progress.NextSubVolatile(WaitRestoreDone, inMemoryData)
 		return nil
 
@@ -1616,7 +1697,7 @@ func (j *Job) fullSyncWithPermit() error {
 			if err := j.IDest.CancelRestoreIfExists(restoreSnapshotName); err != nil {
 				return err
 			}
-			j.currentRestoreName = ""
+			j.setCurrentRestoreName("")
 			info := fmt.Sprintf("the snapshot %s is expired", restoreSnapshotName)
 			log.Infof("force full sync, because %s", info)
 			return j.NewSnapshot(j.progress.CommitSeq, info)
@@ -1657,7 +1738,7 @@ func (j *Job) fullSyncWithPermit() error {
 						j.progress.TableAliases = make(map[string]string)
 					}
 					j.progress.TableAliases[tableName] = TableAlias(tableName)
-					j.currentRestoreName = ""
+					j.setCurrentRestoreName("")
 					j.progress.NextSubCheckpoint(GetSnapshotInfo, inMemoryData.SnapshotName) // persist TableAliases
 					j.progress.NextSubVolatile(RestoreSnapshot, inMemoryData)
 					break
@@ -1674,7 +1755,7 @@ func (j *Job) fullSyncWithPermit() error {
 					}
 				}
 				log.Infof("the restore is cancelled, the unmatched %s %s is dropped, restore snapshot again", resource, tableName)
-				j.currentRestoreName = ""
+				j.setCurrentRestoreName("")
 				j.progress.NextSubVolatile(RestoreSnapshot, inMemoryData)
 				break
 			} else if err != nil {
@@ -1690,7 +1771,7 @@ func (j *Job) fullSyncWithPermit() error {
 			if utils.HasJobFailpoint(j.Name, "fullsync_restore_snapshot_rebooting") {
 				log.Infof("hit failpoint fullsync_restore_snapshot_rebooting, step to RestoreSnapshot")
 				utils.RemoveJobFailpoint(j.Name, "fullsync_restore_snapshot_rebooting")
-				j.currentRestoreName = ""
+				j.setCurrentRestoreName("")
 				j.recoverJobProgress()
 				return nil
 			}
@@ -1728,7 +1809,7 @@ func (j *Job) fullSyncWithPermit() error {
 				commitSeq = tableCommitSeqMap[j.Src.TableId]
 			}
 
-			j.currentRestoreName = "" // Restore done, clear the name
+			j.setCurrentRestoreName("") // Restore done, clear the name
 			j.progress.CommitNextSubWithPersist(commitSeq, PersistRestoreInfo, restoreSnapshotName)
 			break
 		}
@@ -1774,7 +1855,7 @@ func (j *Job) fullSyncWithPermit() error {
 
 			// Save the replace result
 			j.progress.TableAliases = nil
-			j.currentRestoreName = "" // Restore done, clear the name
+			j.setCurrentRestoreName("") // Restore done, clear the name
 			j.progress.NextSubCheckpoint(PersistRestoreInfo, j.progress.PersistData)
 		}
 
@@ -5081,6 +5162,13 @@ func (j *Job) run() {
 			return
 		}
 
+		select {
+		case <-j.stop:
+			log.Infof("job stopped, job: %s", j.Name)
+			return
+		default:
+		}
+
 		// Wait for the interrupt channel to be empty
 		j.consumeInterruptSignals()
 
@@ -5282,7 +5370,7 @@ func (j *Job) Run() error {
 	defer j.releasePermit()
 
 	// Initialize context for cancellation
-	j.ctx, j.cancel = context.WithCancel(context.Background())
+	j.ensureContext()
 
 	// retry 3 times to check IsProgressExist
 	var isProgressExist bool
@@ -5409,52 +5497,87 @@ func (j *Job) CheckCreateTable(tableName, expectedStr string) (bool, error) {
 	return strings.Contains(createSql, expectedStr), nil
 }
 
+func (j *Job) ensureContext() {
+	j.cancelMu.Lock()
+	if j.ctx == nil {
+		j.ctx, j.cancel = context.WithCancel(context.Background())
+	}
+	shouldCancel := j.stopped.Load() || j.isDeleted.Load()
+	cancel := j.cancel
+	j.cancelMu.Unlock()
+	if shouldCancel && cancel != nil {
+		cancel()
+	}
+}
+
+func (j *Job) isStopped() bool {
+	return j.stopped.Load() || j.isDeleted.Load()
+}
+
+func (j *Job) closeStop() {
+	j.stopOnce.Do(func() {
+		if j.stop != nil {
+			close(j.stop)
+		}
+	})
+}
+
+func (j *Job) cancelActiveContexts() {
+	j.cancelMu.Lock()
+	cancel := j.cancel
+	var pipelineCancel context.CancelFunc
+	if j.pipelineCtx != nil {
+		pipelineCancel = j.pipelineCtx.Cancel
+	}
+	j.cancelMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if pipelineCancel != nil {
+		pipelineCancel()
+	}
+}
+
 // stop job
 func (j *Job) Stop() {
-	close(j.stop)
+	j.stopped.Store(true)
+	j.cancelActiveContexts()
+	j.closeStop()
 }
 
 // delete job
 func (j *Job) Delete() {
 	j.isDeleted.Store(true)
+	j.stopped.Store(true)
 
-	// 1. Set interrupt signal to let pipeline loop detect deletion
-	atomic.AddInt32(&j.Extra.InterruptSignal, 1)
-	select {
-	case j.Extra.InterruptCh <- struct{}{}:
-	default:
-		// Channel may be full, ignore
-	}
+	// 1. Cancel job context and pipeline context to interrupt WaitTransactionDone
+	// and async ingest goroutines.
+	j.cancelActiveContexts()
 
-	// 2. Cancel job context to interrupt WaitTransactionDone etc.
-	if j.cancel != nil {
-		j.cancel()
-	}
-
-	// 3. Cancel pipeline context to interrupt async ingest goroutines
-	if j.pipelineCtx != nil {
-		j.pipelineCtx.Cancel()
-	}
-
-	// 4. Cancel any running backup/restore jobs
-	if j.currentBackupName != "" {
-		log.Infof("job %s deleted, cancelling backup: %s", j.Name, j.currentBackupName)
-		if err := j.ISrc.CancelBackupIfExists(j.currentBackupName); err != nil {
-			log.Warnf("job %s failed to cancel backup %s: %v", j.Name, j.currentBackupName, err)
-		}
-	}
-	if j.currentRestoreName != "" {
-		log.Infof("job %s deleted, cancelling restore: %s", j.Name, j.currentRestoreName)
-		if err := j.IDest.CancelRestoreIfExists(j.currentRestoreName); err != nil {
-			log.Warnf("job %s failed to cancel restore %s: %v", j.Name, j.currentRestoreName, err)
-		}
-	}
-
+	// 2. Cancel any running backup/restore jobs
+	j.cancelMu.Lock()
+	backupName := j.currentBackupName
+	restoreName := j.currentRestoreName
 	j.currentBackupName = ""
 	j.currentRestoreName = ""
+	j.cancelMu.Unlock()
 
-	// 5. Close stop channel
-	close(j.stop)
+	if backupName != "" && j.ISrc != nil {
+		log.Infof("job %s deleted, cancelling backup: %s", j.Name, backupName)
+		if err := j.ISrc.CancelBackupIfExists(backupName); err != nil {
+			log.Warnf("job %s failed to cancel backup %s: %v", j.Name, backupName, err)
+		}
+	}
+	if restoreName != "" && j.IDest != nil {
+		log.Infof("job %s deleted, cancelling restore: %s", j.Name, restoreName)
+		if err := j.IDest.CancelRestoreIfExists(restoreName); err != nil {
+			log.Warnf("job %s failed to cancel restore %s: %v", j.Name, restoreName, err)
+		}
+	}
+
+	// 3. Close stop channel
+	j.closeStop()
 }
 
 func (j *Job) maybeDeleted() bool {
@@ -5629,9 +5752,9 @@ type RawJobStatus struct {
 }
 
 func (j *Job) updateJobStatus() {
-	atomic.StoreInt64(&j.rawStatus.commitSeq, j.progress.PrevCommitSeq)
 	atomic.StoreInt32(&j.rawStatus.state, int32(j.State))
 	if j.progress != nil {
+		atomic.StoreInt64(&j.rawStatus.commitSeq, j.progress.PrevCommitSeq)
 		atomic.StoreInt32(&j.rawStatus.progressState, int32(j.progress.SyncState))
 		j.errStats.observeCommitSeq(j.progress.PrevCommitSeq, time.Now())
 	}
@@ -5892,18 +6015,30 @@ func (j *Job) GetDestMeta() Metaer {
 func (j *Job) raiseInterruptSignal() func() {
 	atomic.AddInt32(&j.Extra.InterruptSignal, 1)
 	return func() {
-		j.Extra.InterruptCh <- struct{}{}
+		atomic.AddInt32(&j.Extra.InterruptSignal, -1)
+		if j.Extra.InterruptCh != nil {
+			select {
+			case j.Extra.InterruptCh <- struct{}{}:
+			default:
+			}
+		}
 	}
 }
 
 func (j *Job) hasInterruptSignal() bool {
-	return atomic.LoadInt32(&j.Extra.InterruptSignal) > 0
+	return atomic.LoadInt32(&j.Extra.InterruptSignal) > 0 || j.isStopped()
 }
 
 func (j *Job) consumeInterruptSignals() {
-	for j.hasInterruptSignal() {
-		<-j.Extra.InterruptCh
-		atomic.AddInt32(&j.Extra.InterruptSignal, -1)
+	for atomic.LoadInt32(&j.Extra.InterruptSignal) > 0 {
+		if j.Extra.InterruptCh == nil {
+			return
+		}
+		select {
+		case <-j.stop:
+			return
+		case <-j.Extra.InterruptCh:
+		}
 	}
 }
 

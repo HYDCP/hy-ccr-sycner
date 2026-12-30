@@ -17,7 +17,9 @@
 package ccr
 
 import (
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -34,13 +36,16 @@ var errJobName = xerror.NewWithoutStack(xerror.Normal, "job name does not match 
 
 // job manager is thread safety
 type JobManager struct {
-	db       storage.DB
-	jobs     map[string]*Job
-	lock     sync.RWMutex
-	factory  *Factory
-	hostInfo string
-	stop     chan struct{}
-	wg       sync.WaitGroup
+	db          storage.DB
+	jobs        map[string]*Job
+	pendingAdds map[string]struct{}
+	lock        sync.RWMutex
+	factory     *Factory
+	hostInfo    string
+	stop        chan struct{}
+	stopOnce    sync.Once
+	stopped     atomic.Bool
+	wg          sync.WaitGroup
 
 	// Lock-free copies for the monitoring endpoints, see job_lags.go.
 	jobsView    atomic.Pointer[[]*Job]
@@ -49,11 +54,12 @@ type JobManager struct {
 
 func NewJobManager(db storage.DB, factory *Factory, hostInfo string) *JobManager {
 	return &JobManager{
-		db:       db,
-		jobs:     make(map[string]*Job),
-		factory:  factory,
-		hostInfo: hostInfo,
-		stop:     make(chan struct{}),
+		db:          db,
+		jobs:        make(map[string]*Job),
+		pendingAdds: make(map[string]struct{}),
+		factory:     factory,
+		hostInfo:    hostInfo,
+		stop:        make(chan struct{}),
 	}
 }
 
@@ -65,32 +71,66 @@ func (jm *JobManager) GetFactory() *Factory {
 func (jm *JobManager) AddJob(job *Job) error {
 	log.Infof("add job: %s", job.Name)
 
-	jm.lock.Lock()
-	defer jm.lock.Unlock()
-
 	// Step 0: check job name
 	if !CheckLabelRegex(job.Name) {
 		return xerror.XWrapf(errJobName, "job: %s", job.Name)
 	}
 
-	// Step 1: check job exist
+	// Step 1: check job exist and reserve name before running remote FE checks
+	jm.lock.Lock()
+	if jm.stopped.Load() {
+		jm.lock.Unlock()
+		return xerror.New(xerror.Normal, "job manager is stopped")
+	}
 	if existingJob, ok := jm.jobs[job.Name]; ok {
+		jm.lock.Unlock()
 		// Distinguish between "job is running" and "job is being deleted"
 		if existingJob.IsDeleted() {
 			return xerror.XWrapf(errJobDeleting, "job: %s", job.Name)
 		}
 		return xerror.XWrapf(errJobExist, "job: %s", job.Name)
 	}
+	if jm.pendingAdds == nil {
+		jm.pendingAdds = make(map[string]struct{})
+	}
+	if _, pending := jm.pendingAdds[job.Name]; pending {
+		jm.lock.Unlock()
+		return xerror.XWrapf(errJobExist, "job: %s", job.Name)
+	}
+	jm.pendingAdds[job.Name] = struct{}{}
+	jm.lock.Unlock()
 
-	// Step 2: check job first run, mostly for dest/src fe db/table info
+	registered := false
+	defer func() {
+		if !registered {
+			jm.lock.Lock()
+			delete(jm.pendingAdds, job.Name)
+			jm.lock.Unlock()
+		}
+	}()
+
+	// Step 2: check job first run outside jm.lock (mostly remote dest/src FE I/O)
 	if err := job.FirstRun(); err != nil {
 		return err
 	}
 
-	// Step 3: add job info to db
+	// Step 3: serialize and persist job info to db under jm.lock
 	data, err := json.Marshal(job)
 	if err != nil {
 		return xerror.Wrap(err, xerror.Normal, "marshal job error")
+	}
+
+	jm.lock.Lock()
+	defer jm.lock.Unlock()
+
+	if jm.stopped.Load() {
+		return xerror.New(xerror.Normal, "job manager is stopped")
+	}
+	if existingJob, ok := jm.jobs[job.Name]; ok {
+		if existingJob.IsDeleted() {
+			return xerror.XWrapf(errJobDeleting, "job: %s", job.Name)
+		}
+		return xerror.XWrapf(errJobExist, "job: %s", job.Name)
 	}
 	if err := jm.db.AddJob(job.Name, string(data), jm.hostInfo); err != nil {
 		return err
@@ -98,6 +138,8 @@ func (jm *JobManager) AddJob(job *Job) error {
 
 	// Step 4: run job
 	jm.jobs[job.Name] = job
+	delete(jm.pendingAdds, job.Name)
+	registered = true
 	jm.refreshJobsViewLocked()
 	jm.runJob(job)
 
@@ -105,26 +147,59 @@ func (jm *JobManager) AddJob(job *Job) error {
 }
 
 func (jm *JobManager) Recover(jobNames []string) error {
+	_, err := jm.recoverJobs(jobNames)
+	return err
+}
+
+// recoverJobs isolates per-job recovery errors so a single corrupt job record
+// cannot prevent healthy jobs from recovering. hasLoadErr is true when reading
+// job metadata from the meta DB failed (excluding missing rows).
+func (jm *JobManager) recoverJobs(jobNames []string) (bool, error) {
 	log.Info("job manager recover")
 
 	jm.lock.Lock()
 	defer jm.lock.Unlock()
 
-	jobs := make([]*Job, 0)
+	if jm.stopped.Load() {
+		return true, xerror.New(xerror.Normal, "job manager is stopped")
+	}
+
+	jobs := make([]*Job, 0, len(jobNames))
+	errs := make([]error, 0)
+	hasLoadErr := false
+
 	for _, jobName := range jobNames {
-		if _, ok := jm.jobs[jobName]; ok {
-			continue
+		if existing, ok := jm.jobs[jobName]; ok {
+			// Skip jobs that are actively running, being deleted, or not yet exited.
+			// Allow reloading jobs whose goroutine already exited abnormally.
+			if existing.IsDeleted() || existing.running.Load() || !existing.exited.Load() {
+				continue
+			}
+			log.Warnf("recover previously exited job: %s", jobName)
 		}
 
 		log.Infof("recover job: %s", jobName)
 
-		if jobInfo, err := jm.db.GetJobInfo(jobName); err != nil {
-			return err
-		} else if job, err := NewJobFromJson(jobInfo, jm.db, jm.factory); err != nil {
-			return xerror.Wrapf(err, xerror.Normal, "recover job failed, job_name=%q", jobName)
-		} else {
-			jobs = append(jobs, job)
+		jobInfo, err := jm.db.GetJobInfo(jobName)
+		if err != nil {
+			if !errors.Is(err, sql.ErrNoRows) {
+				hasLoadErr = true
+			}
+			wrapped := xerror.Wrapf(err, xerror.DB, "recover job get info failed, job_name=%q", jobName)
+			log.Errorf("%+v", wrapped)
+			errs = append(errs, wrapped)
+			continue
 		}
+
+		job, err := NewJobFromJson(jobInfo, jm.db, jm.factory)
+		if err != nil {
+			wrapped := xerror.Wrapf(err, xerror.Normal, "recover job failed, job_name=%q", jobName)
+			log.Errorf("%+v", wrapped)
+			errs = append(errs, wrapped)
+			continue
+		}
+
+		jobs = append(jobs, job)
 	}
 
 	for _, job := range jobs {
@@ -134,7 +209,15 @@ func (jm *JobManager) Recover(jobNames []string) error {
 	if len(jobs) > 0 {
 		jm.refreshJobsViewLocked()
 	}
-	return nil
+
+	switch len(errs) {
+	case 0:
+		return hasLoadErr, nil
+	case 1:
+		return hasLoadErr, errs[0]
+	default:
+		return hasLoadErr, errors.Join(errs...)
+	}
 }
 
 // remove job
@@ -150,16 +233,40 @@ func (jm *JobManager) RemoveJob(name string) error {
 		return xerror.Errorf(xerror.Normal, "job not exist: %s", name)
 	}
 
+	// Idempotent handling when a previous RemoveJob already deleted the DB record
+	// and the goroutine is still exiting (or has already exited).
+	if job.IsDeleted() && !job.dbRemoveFailed.Load() {
+		job.Delete()
+		if !job.running.Load() {
+			delete(jm.jobs, name)
+			jm.refreshJobsViewLocked()
+		}
+		return nil
+	}
+
+	// Mark DB removal pending before stopping the job so an early goroutine exit
+	// will not remove the job from jm.jobs if DB deletion fails.
+	job.dbRemoveFailed.Store(true)
+
 	// Step 1: Mark job as deleted and interrupt running operations
 	job.Delete()
 
 	// Step 2: Remove from database (only once, maybeDeleted no longer does this)
 	if err := jm.db.RemoveJob(name); err != nil {
-		log.Errorf("remove job [%s] in db failed: %+v, but job is stopped", name, err)
-		return fmt.Errorf("remove job [%s] in db failed, but job is stopped, if can resume/delete, please do it manually", name)
+		log.Errorf("remove job [%s] in db failed: %+v, job is stopped and kept for retry", name, err)
+		return xerror.Wrapf(err, xerror.DB, "remove job [%s] in db failed, job is stopped and kept in deleting state, please retry delete", name)
 	}
 
-	// Step 3: Don't remove from map here!
+	job.dbRemoveFailed.Store(false)
+
+	// Step 3: Remove from map immediately if no goroutine is running; otherwise
+	// let runJob's defer clean up after the goroutine exits.
+	if !job.running.Load() {
+		delete(jm.jobs, name)
+		jm.refreshJobsViewLocked()
+		log.Infof("job [%s] removed from map immediately", name)
+		return nil
+	}
 
 	log.Infof("job [%s] has been marked for deletion, will be removed from map after goroutine exits", name)
 	return nil
@@ -169,6 +276,9 @@ func (jm *JobManager) RemoveJob(name string) error {
 func (jm *JobManager) Start() error {
 	jm.lock.RLock()
 	for _, job := range jm.jobs {
+		if job.IsDeleted() || job.running.Load() || job.exited.Load() {
+			continue
+		}
 		jm.runJob(job)
 	}
 	jm.lock.RUnlock()
@@ -180,22 +290,36 @@ func (jm *JobManager) Start() error {
 // stop job manager
 // first stop all jobs, then stop job manager
 func (jm *JobManager) Stop() error {
-	jm.lock.RLock()
-
-	// stop all jobs
+	jm.lock.Lock()
+	jm.stopped.Store(true)
+	jobs := make([]*Job, 0, len(jm.jobs))
 	for _, job := range jm.jobs {
+		jobs = append(jobs, job)
+	}
+	jm.lock.Unlock()
+
+	// stop all jobs outside jm.lock
+	for _, job := range jobs {
 		job.Stop()
 	}
-	jm.lock.RUnlock()
 
-	// stop job manager
-	close(jm.stop)
+	// stop job manager (idempotent)
+	jm.stopOnce.Do(func() {
+		if jm.stop != nil {
+			close(jm.stop)
+		}
+	})
 	jm.wg.Wait()
 	return nil
 }
 
 // run job loop in job manager
 func (jm *JobManager) runJob(job *Job) {
+	if !job.running.CompareAndSwap(false, true) {
+		log.Warnf("job [%s] is already running, skip duplicate run", job.Name)
+		return
+	}
+	job.exited.Store(false)
 	jm.wg.Add(1)
 
 	go func() {
@@ -206,14 +330,19 @@ func (jm *JobManager) runJob(job *Job) {
 				job.errStats.recordFailure(fmt.Errorf("panic: %v", r), true, time.Now())
 			}
 
-			// 2. If job was deleted, remove from map after goroutine exits
-			if job.IsDeleted() {
-				jm.lock.Lock()
-				delete(jm.jobs, job.Name)
-				jm.refreshJobsViewLocked()
-				jm.lock.Unlock()
-				log.Infof("job [%s] goroutine exited, removed from map", job.Name)
+			// 2. Update running/exited flags under jm.lock and remove from map if
+			// deletion completed in DB.
+			jm.lock.Lock()
+			job.running.Store(false)
+			job.exited.Store(true)
+			if current, ok := jm.jobs[job.Name]; ok && current == job {
+				if job.IsDeleted() && !job.dbRemoveFailed.Load() {
+					delete(jm.jobs, job.Name)
+					jm.refreshJobsViewLocked()
+					log.Infof("job [%s] goroutine exited, removed from map", job.Name)
+				}
 			}
+			jm.lock.Unlock()
 
 			// 3. Always call wg.Done()
 			jm.wg.Done()
