@@ -262,6 +262,10 @@ type JobProgress struct {
 	// The shadow indexes of the pending schema changes
 	ShadowIndexes map[int64]int64 `json:"shadow_index_map,omitempty"`
 
+	// Binlog commit seqs already applied ahead of time (e.g. DROP_ROLLUP applied by applyDroppedBinlogs).
+	// Persisted so a syncer restart does not lose track of them and fail when replaying the binlog.
+	AppliedBinlogs map[int64]bool `json:"applied_binlogs,omitempty"`
+
 	// Some fields to save the unix epoch time of the key timepoint.
 	CreatedAt              int64        `json:"created_at,omitempty"`
 	FullSyncStartAt        int64        `json:"full_sync_start_at,omitempty"`

@@ -32,6 +32,7 @@ func (h *AlterViewDefHandle) Handle(j *ccr.Job, commitSeq int64, alterView *reco
 			isView := true
 			return j.NewPartialSnapshot(alterView.TableId, viewName, nil, replace, isView)
 		}
+		return err
 	}
 	return nil
 }

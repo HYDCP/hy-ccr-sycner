@@ -858,7 +858,7 @@ func (j *IngestBinlogJob) applyDroppedBinlogs() {
 			continue
 		}
 
-		if _, ok := j.ccrJob.Extra.AppliedBinlogs[commitSeq]; ok {
+		if j.ccrJob.isAppliedBinlog(commitSeq) {
 			continue
 		}
 
@@ -931,16 +931,18 @@ func (j *IngestBinlogJob) applyDroppedBinlogs() {
 		// Apply the drop rollup binlog to the dest cluster
 		log.Infof("txn %d ingest binlog: apply drop rollup binlog, commitSeq: %d", j.txnId, commitSeq)
 		allowNotExists := true
-		err = j.ccrJob.handleDropRollup(binlog, allowNotExists)
+		dropped, err := j.ccrJob.handleDropRollupInternal(binlog, allowNotExists)
 		if err != nil {
 			j.setError(err)
 			return
 		}
 
-		if j.ccrJob.Extra.AppliedBinlogs == nil {
-			j.ccrJob.Extra.AppliedBinlogs = make(map[int64]any)
+		// Only mark the DROP_ROLLUP binlog as applied when the target rollup was actually dropped.
+		// If it did not exist yet (e.g. a RENAME ROLLUP happens between this Upsert and DROP ROLLUP),
+		// leave the binlog unmarked so the later DROP ROLLUP runs after the rename.
+		if dropped {
+			j.ccrJob.recordAppliedBinlog(commitSeq)
 		}
-		j.ccrJob.Extra.AppliedBinlogs[commitSeq] = struct{}{}
 	}
 }
 

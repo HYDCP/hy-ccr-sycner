@@ -44,7 +44,7 @@ func (h *RenameRollupHandle) IsIdempotent() bool {
 func (h *RenameRollupHandle) Handle(j *ccr.Job, commitSeq int64, renameRollup *record.RenameRollup) error {
 	destTableName, err := j.GetDestNameBySrcId(renameRollup.TableId)
 	if err != nil {
-		return nil
+		return err
 	}
 
 	newRollup := renameRollup.NewRollupName

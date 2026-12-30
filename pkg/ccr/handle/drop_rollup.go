@@ -36,11 +36,9 @@ func (h *DropRollupHandle) IsBinlogCommitted(j *ccr.Job, record *record.DropRoll
 }
 
 func (h *DropRollupHandle) Handle(j *ccr.Job, commitSeq int64, dropRollup *record.DropRollup) error {
-	var destTableName string
-	if j.SyncType == ccr.TableSync {
-		destTableName = j.Dest.Table
-	} else {
-		destTableName = dropRollup.TableName
+	destTableName, err := j.GetDestNameBySrcId(dropRollup.TableId)
+	if err != nil {
+		return err
 	}
 
 	return j.IDest.DropRollup(destTableName, dropRollup.IndexName)

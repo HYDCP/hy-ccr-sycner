@@ -14,11 +14,9 @@ func init() {
 }
 
 type DummyHandle struct {
-	IdempotentJobHandle[*record.AddPartition]
-}
-
-func (h *DummyHandle) IsBinlogCommitted(job *ccr.Job, record *record.Dummy) (bool, error) {
-	return true, nil
+	// DUMMY triggers a full sync snapshot; if crashed before NewSnapshot persisted,
+	// it must be re-executed instead of being skipped as committed.
+	IdempotentJobHandle[*record.Dummy]
 }
 
 func (h *DummyHandle) Handle(j *ccr.Job, commitSeq int64, dummy *record.Dummy) error {

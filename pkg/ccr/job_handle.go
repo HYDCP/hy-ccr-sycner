@@ -65,7 +65,7 @@ func buildGenericHandleMethod[T record.Record](handle JobHandle[T]) HandleFn {
 			committed = job.isDropTableBinlogCommitted(tableId, progress.CommitSeq)
 		case festruct.TBinlogType_REPLACE_TABLE:
 			// REPLACE_TABLE involves two tables and handles its own per-table sync check inside Handle.
-			_, committed = job.Extra.AppliedBinlogs[progress.CommitSeq]
+			committed = job.isAppliedBinlog(progress.CommitSeq)
 		default:
 			committed = job.IsBinlogCommitted(tableId, progress.CommitSeq)
 		}

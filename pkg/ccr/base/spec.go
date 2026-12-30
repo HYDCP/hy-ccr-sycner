@@ -1680,6 +1680,12 @@ func isNetworkRelated(err error) bool {
 		strings.Contains(msg, "i/o timeout")
 }
 
+var (
+	addTempPartitionRe   = regexp.MustCompile(`(?i)\bADD\s+TEMPORARY\s+PARTITION\b`)
+	addPartitionRe       = regexp.MustCompile(`(?i)\bADD\s+PARTITION\b`)
+	addPartitionClauseRe = regexp.MustCompile(`(?i)(\bADD\s+(?:TEMPORARY\s+)?PARTITION\b)(\s+IF\s+NOT\s+EXISTS\b)?`)
+)
+
 func correctAddPartitionSql(addPartitionSql string, addPartition *record.AddPartition) string {
 	// HACK:
 	//
@@ -1700,14 +1706,16 @@ func correctAddPartitionSql(addPartitionSql string, addPartition *record.AddPart
 			addPartitionSql = re.ReplaceAllString(addPartitionSql, replace)
 		}
 	}
-	if addPartition.IsTemp && !strings.Contains(addPartitionSql, "ADD TEMPORARY PARTITION") {
-		addPartitionSql = strings.ReplaceAll(addPartitionSql, "ADD PARTITION", "ADD TEMPORARY PARTITION")
+	if addPartition != nil && addPartition.IsTemp && !addTempPartitionRe.MatchString(addPartitionSql) {
+		addPartitionSql = addPartitionRe.ReplaceAllString(addPartitionSql, "ADD TEMPORARY PARTITION")
 	}
-	if strings.Contains(addPartitionSql, "ADD PARTITION") {
-		addPartitionSql = strings.ReplaceAll(addPartitionSql, "ADD PARTITION", "ADD PARTITION IF NOT EXISTS")
-	} else {
-		addPartitionSql = strings.ReplaceAll(addPartitionSql, "ADD TEMPORARY PARTITION", "ADD TEMPORARY PARTITION IF NOT EXISTS")
-	}
+	addPartitionSql = addPartitionClauseRe.ReplaceAllStringFunc(addPartitionSql, func(match string) string {
+		sub := addPartitionClauseRe.FindStringSubmatch(match)
+		if len(sub) >= 3 && sub[2] != "" {
+			return match
+		}
+		return sub[1] + " IF NOT EXISTS"
+	})
 	return addPartitionSql
 }
 
