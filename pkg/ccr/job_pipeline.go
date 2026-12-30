@@ -724,6 +724,7 @@ func (j *Job) beginTxn(ctx *TxnContext) error {
 		return xerror.Errorf(xerror.Normal, "begin txn failed, status: %v", beginTxnResp.GetStatus())
 	}
 	txnId := beginTxnResp.GetTxnId()
+	ctx.TxnId = txnId
 	if isTxnInsert {
 		destStids := beginTxnResp.GetSubTxnIds()
 		ctx.DestStids = destStids
@@ -733,11 +734,15 @@ func (j *Job) beginTxn(ctx *TxnContext) error {
 		log.Infof("begin txn %d, label: %s, db: %d", txnId, label, beginTxnResp.GetDbId())
 	}
 
-	ctx.TxnId = txnId
-
 	data := j.progress.InMemoryData.(*PipelineInMemoryData)
 	data.RunningTxnList = append(data.RunningTxnList, ctx)
 	j.progress.PersistInMemoryData()
+
+	if isTxnInsert {
+		if _, err := buildSubTxnIdMap(sourceStids, ctx.DestStids); err != nil {
+			return err
+		}
+	}
 
 	return nil
 }
@@ -776,7 +781,12 @@ func (j *Job) launchIngestJob(ctx *TxnContext) error {
 			res.CommitInfos = ingestJob.GetTabletCommitInfos()
 			res.CcrSources = ingestJob.CcrPartitionSources()
 			if isTxnInsert {
-				res.SubTxnInfos = ingestJob.GetSubTxnInfos()
+				subTxnInfos := ingestJob.GetSubTxnInfos()
+				if len(subTxnInfos) == 0 {
+					res.Err = xerror.Errorf(xerror.Normal, "txn %d txn insert ingest produced empty subTxnInfos", ctx.TxnId)
+				} else {
+					res.SubTxnInfos = subTxnInfos
+				}
 			}
 		}
 
@@ -807,18 +817,17 @@ func (j *Job) prepareIngestJob(ctx *TxnContext) (*IngestBinlogJob, error) {
 
 	log.Tracef("prepare ingest job, commitSeq: %d, txnId: %d, is txn insert: %t", commitSeq, txnId, isTxnInsert)
 
-	stidMap := make(map[int64]int64)
+	var stidMap map[int64]int64
 	if isTxnInsert {
-		sourceStids := ctx.SourceStids
-		destStids := ctx.DestStids
-		if len(sourceStids) == len(destStids) {
-			for i := 0; i < len(sourceStids); i++ {
-				stidMap[sourceStids[i]] = destStids[i]
-			}
+		var err error
+		stidMap, err = buildSubTxnIdMap(ctx.SourceStids, ctx.DestStids)
+		if err != nil {
+			return nil, err
 		}
 	}
 
-	job, err := NewIngestBinlogJob(NewIngestContext(commitSeq, txnId, tableRecords, j.progress.TableMapping, stidMap), j)
+	ingestCtx := NewIngestContext(commitSeq, txnId, tableRecords, j.progress.TableMapping, stidMap).withTxnInsert(isTxnInsert)
+	job, err := NewIngestBinlogJob(ingestCtx, j)
 	if err != nil {
 		return nil, err
 	}
@@ -849,6 +858,9 @@ func (j *Job) commitTxn(ctx *TxnContext) (*ccrResync, error) {
 	ccrSources := ccrSourcesToCommit(isTxnInsert, ctx.CcrSources)
 	var resp *festruct.TCommitTxnResult_
 	if isTxnInsert {
+		if err := validateTxnInsertCommit(txnId, ctx.SourceStids, ctx.DestStids, subTxnInfos); err != nil {
+			return nil, err
+		}
 		resp, err = commitSortedTxnInsert(destRpc, dest, txnId, subTxnInfos)
 	} else {
 		// with the resync, the FE waits for the txn to be visible, to tell the final result

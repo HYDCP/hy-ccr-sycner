@@ -115,10 +115,11 @@ func (c *subTxnInfosCollector) SubTxnInfos() []*festruct.TSubTxnInfo {
 
 	subTxnInfos := make([]*festruct.TSubTxnInfo, 0, len(c.subTxnDestTableId))
 	for stid, destTableId := range c.subTxnDestTableId {
+		commitInfos := append([]*ttypes.TTabletCommitInfo(nil), c.subTxnIdToCommitInfos[stid]...)
 		txnInfo := &festruct.TSubTxnInfo{
 			SubTxnId:          utils.ThriftValueWrapper(stid),
 			TableId:           utils.ThriftValueWrapper(destTableId),
-			TabletCommitInfos: c.subTxnIdToCommitInfos[stid],
+			TabletCommitInfos: commitInfos,
 		}
 		subTxnInfos = append(subTxnInfos, txnInfo)
 	}
@@ -126,6 +127,77 @@ func (c *subTxnInfosCollector) SubTxnInfos() []*festruct.TSubTxnInfo {
 	// Map iteration order is random.
 	sortSubTxnInfos(subTxnInfos)
 	return subTxnInfos
+}
+
+// buildSubTxnIdMap validates sourceStids and destStids for a txn insert and
+// returns the source-to-dest sub txn id mapping.
+func buildSubTxnIdMap(sourceStids, destStids []int64) (map[int64]int64, error) {
+	if len(sourceStids) == 0 {
+		return nil, xerror.Errorf(xerror.Normal, "txn insert source sub txn ids is empty")
+	}
+	if len(sourceStids) != len(destStids) {
+		return nil, xerror.Errorf(xerror.Normal,
+			"txn insert sub txn id count mismatch: source=%d (%v), dest=%d (%v)",
+			len(sourceStids), sourceStids, len(destStids), destStids)
+	}
+
+	stidMap := make(map[int64]int64, len(sourceStids))
+	seenDest := make(map[int64]struct{}, len(destStids))
+	for i := 0; i < len(sourceStids); i++ {
+		srcStid := sourceStids[i]
+		destStid := destStids[i]
+		if srcStid <= 0 || destStid <= 0 {
+			return nil, xerror.Errorf(xerror.Normal,
+				"invalid txn insert sub txn id at index %d: source=%d, dest=%d",
+				i, srcStid, destStid)
+		}
+		if _, dup := stidMap[srcStid]; dup {
+			return nil, xerror.Errorf(xerror.Normal,
+				"duplicate txn insert source sub txn id: %d (source=%v)", srcStid, sourceStids)
+		}
+		if _, dup := seenDest[destStid]; dup {
+			return nil, xerror.Errorf(xerror.Normal,
+				"duplicate txn insert dest sub txn id: %d (dest=%v)", destStid, destStids)
+		}
+		stidMap[srcStid] = destStid
+		seenDest[destStid] = struct{}{}
+	}
+	return stidMap, nil
+}
+
+// validateTxnInsertCommit verifies that a txn insert has valid source/dest sub
+// txn id lists and a non-empty, valid subTxnInfos list before committing.
+func validateTxnInsertCommit(txnId int64, sourceStids, destStids []int64,
+	subTxnInfos []*festruct.TSubTxnInfo) error {
+	if _, err := buildSubTxnIdMap(sourceStids, destStids); err != nil {
+		return xerror.Wrapf(err, xerror.Normal, "txn %d commit txn insert failed", txnId)
+	}
+	if len(subTxnInfos) == 0 {
+		return xerror.Errorf(xerror.Normal, "txn %d commit txn insert failed: subTxnInfos is empty", txnId)
+	}
+
+	destStidSet := make(map[int64]struct{}, len(destStids))
+	for _, stid := range destStids {
+		destStidSet[stid] = struct{}{}
+	}
+	seenSubTxnIds := make(map[int64]struct{}, len(subTxnInfos))
+	for i, info := range subTxnInfos {
+		if info == nil || !info.IsSetSubTxnId() || info.GetSubTxnId() <= 0 {
+			return xerror.Errorf(xerror.Normal,
+				"txn %d commit txn insert failed: invalid subTxnInfo at index %d: %v", txnId, i, info)
+		}
+		stid := info.GetSubTxnId()
+		if _, ok := destStidSet[stid]; !ok {
+			return xerror.Errorf(xerror.Normal,
+				"txn %d commit txn insert failed: subTxnId %d not in destStids %v", txnId, stid, destStids)
+		}
+		if _, dup := seenSubTxnIds[stid]; dup {
+			return xerror.Errorf(xerror.Normal,
+				"txn %d commit txn insert failed: duplicate subTxnId %d", txnId, stid)
+		}
+		seenSubTxnIds[stid] = struct{}{}
+	}
+	return nil
 }
 
 // sortSubTxnInfos sorts the sub txns of a txn insert into the source statement
@@ -149,6 +221,15 @@ func sortSubTxnInfos(subTxnInfos []*festruct.TSubTxnInfo) {
 // commits a persisted list, so the sort does nothing there.
 func commitSortedTxnInsert(destRpc rpc.IFeRpc, dest *base.Spec, txnId int64,
 	subTxnInfos []*festruct.TSubTxnInfo) (*festruct.TCommitTxnResult_, error) {
+	if len(subTxnInfos) == 0 {
+		return nil, xerror.Errorf(xerror.Normal, "txn %d commit txn insert failed: subTxnInfos is empty", txnId)
+	}
+	for i, info := range subTxnInfos {
+		if info == nil || !info.IsSetSubTxnId() || info.GetSubTxnId() <= 0 {
+			return nil, xerror.Errorf(xerror.Normal,
+				"txn %d commit txn insert failed: invalid subTxnInfo at index %d: %v", txnId, i, info)
+		}
+	}
 	sortSubTxnInfos(subTxnInfos)
 	return destRpc.CommitTransactionForTxnInsert(dest, txnId, true, subTxnInfos)
 }
@@ -212,7 +293,13 @@ func (h *tabletIngestBinlogHandler) handleReplica(ctx context.Context, srcReplic
 
 	// for txn insert
 	txnId := j.txnId
-	if destStid != 0 {
+	if j.isTxnInsert {
+		if destStid <= 0 {
+			j.setError(xerror.Errorf(xerror.Normal, "txn %d ingest binlog failed: missing dest sub txn id for txn insert", j.txnId))
+			return false
+		}
+		txnId = destStid
+	} else if destStid != 0 {
 		txnId = destStid
 	}
 	req := &bestruct.TIngestBinlogRequest{
@@ -288,6 +375,11 @@ func (h *tabletIngestBinlogHandler) handle(ctx context.Context) {
 	log.Tracef("txn %d, tablet ingest binlog, src tablet id: %d, dest tablet id: %d, total %d replicas",
 		h.ingestJob.txnId, h.srcTablet.Id, h.destTablet.Id, h.srcTablet.ReplicaMetas.Len())
 
+	if h.ingestJob.isTxnInsert && h.stid <= 0 {
+		h.ingestJob.setError(xerror.Errorf(xerror.Normal, "txn %d ingest binlog failed: missing dest sub txn id for txn insert", h.ingestJob.txnId))
+		return
+	}
+
 	// all src replicas version > binlogVersion
 	srcReplicas := make([]*ReplicaMeta, 0, h.srcTablet.ReplicaMetas.Len())
 	h.srcTablet.ReplicaMetas.Scan(func(srcReplicaId int64, srcReplica *ReplicaMeta) bool {
@@ -315,7 +407,9 @@ func (h *tabletIngestBinlogHandler) handle(ctx context.Context) {
 	// for txn insert
 	if h.stid != 0 {
 		commitInfos := h.SubTxnToCommitInfos()[h.stid]
-		h.ingestJob.appendSubTxnCommitInfos(h.stid, h.destTableId, commitInfos...)
+		if len(commitInfos) > 0 {
+			h.ingestJob.appendSubTxnCommitInfos(h.stid, h.destTableId, commitInfos...)
+		}
 	}
 }
 
@@ -326,6 +420,7 @@ type IngestContext struct {
 	tableRecords []*record.TableRecord
 	tableMapping map[int64]int64
 	stidMapping  map[int64]int64
+	isTxnInsert  bool
 }
 
 func NewIngestContext(commitSeq, txnId int64, tableRecords []*record.TableRecord,
@@ -337,7 +432,13 @@ func NewIngestContext(commitSeq, txnId int64, tableRecords []*record.TableRecord
 		tableRecords: tableRecords,
 		tableMapping: tableMapping,
 		stidMapping:  stidMapping,
+		isTxnInsert:  len(stidMapping) > 0,
 	}
+}
+
+func (c *IngestContext) withTxnInsert(isTxnInsert bool) *IngestContext {
+	c.isTxnInsert = isTxnInsert
+	return c
 }
 
 type IngestBinlogJob struct {
@@ -348,6 +449,7 @@ type IngestBinlogJob struct {
 	srcMeta      IngestBinlogMetaer
 	destMeta     IngestBinlogMetaer
 	stidMap      map[int64]int64
+	isTxnInsert  bool
 
 	commitSeq    int64
 	txnId        int64
@@ -378,6 +480,11 @@ func NewIngestBinlogJob(ctx context.Context, ccrJob *Job) (*IngestBinlogJob, err
 		return nil, xerror.Errorf(xerror.Normal, "invalid context type: %T", ctx)
 	}
 
+	isTxnInsert := ingestCtx.isTxnInsert || len(ingestCtx.stidMapping) > 0
+	if isTxnInsert && len(ingestCtx.stidMapping) == 0 {
+		return nil, xerror.Errorf(xerror.Normal, "txn %d ingest binlog failed: stid mapping is empty for txn insert", ingestCtx.txnId)
+	}
+
 	return &IngestBinlogJob{
 		ccrJob:  ccrJob,
 		factory: ccrJob.factory,
@@ -387,6 +494,7 @@ func NewIngestBinlogJob(ctx context.Context, ccrJob *Job) (*IngestBinlogJob, err
 		txnId:        ingestCtx.txnId,
 		tableRecords: ingestCtx.tableRecords,
 		stidMap:      ingestCtx.stidMapping,
+		isTxnInsert:  isTxnInsert,
 
 		commitInfosCollector: newCommitInfosCollector(),
 		subTxnInfosCollector: newSubTxnInfosCollector(),
@@ -555,6 +663,23 @@ func (j *IngestBinlogJob) preparePartition(srcTableId, destTableId int64,
 	srcPartitionRange := partitionRecord.Range
 	sourceStid := partitionRecord.Stid
 	stidMap := j.stidMap
+	var destStid int64
+	if j.isTxnInsert {
+		if sourceStid <= 0 {
+			j.setError(xerror.Errorf(xerror.Normal,
+				"txn %d ingest binlog failed: invalid source sub txn id %d for table %d partition %d",
+				j.txnId, sourceStid, srcTableId, srcPartitionId))
+			return
+		}
+		var ok bool
+		destStid, ok = stidMap[sourceStid]
+		if !ok || destStid <= 0 {
+			j.setError(xerror.Errorf(xerror.Normal,
+				"txn %d ingest binlog failed: dest sub txn id not found for source sub txn id %d (table %d partition %d)",
+				j.txnId, sourceStid, srcTableId, srcPartitionId))
+			return
+		}
+	}
 	destPartitionId, err := j.destMeta.GetPartitionIdByRange(destTableId, srcPartitionRange)
 	if err != nil {
 		j.setError(err)
@@ -615,7 +740,7 @@ func (j *IngestBinlogJob) preparePartition(srcTableId, destTableId int64,
 	prepareIndexArg := prepareIndexArg{
 		binlogVersion:   partitionRecord.Version,
 		srcTableId:      srcTableId,
-		stid:            stidMap[sourceStid],
+		stid:            destStid,
 		srcPartitionId:  srcPartitionId,
 		destTableId:     destTableId,
 		destPartitionId: destPartitionId,
