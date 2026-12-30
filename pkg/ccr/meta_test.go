@@ -17,13 +17,21 @@
 package ccr
 
 import (
+	"context"
+	"database/sql"
+	"database/sql/driver"
 	"errors"
+	"io"
+	"net/http"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/selectdb/ccr_syncer/pkg/ccr/base"
+	"github.com/selectdb/ccr_syncer/pkg/storage"
 )
 
 func newTestBackend(id int64, host string, bePort uint16) *base.Backend {
@@ -404,5 +412,342 @@ func TestUpdateBackendsGivesUpWhenAlwaysInvalidated(t *testing.T) {
 	}
 	if meta.isBackendsCacheValid() {
 		t.Fatal("expected the cache to stay invalid")
+	}
+}
+
+type metaTestDbDriver struct {
+	queries *atomic.Int32
+}
+
+func (d *metaTestDbDriver) Open(string) (driver.Conn, error) {
+	return &metaTestDbConn{queries: d.queries}, nil
+}
+
+type metaTestDbConn struct {
+	queries *atomic.Int32
+}
+
+func (c *metaTestDbConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("unused") }
+func (c *metaTestDbConn) Close() error                        { return nil }
+func (c *metaTestDbConn) Begin() (driver.Tx, error)           { return nil, errors.New("unused") }
+func (c *metaTestDbConn) QueryContext(_ context.Context, _ string, _ []driver.NamedValue) (driver.Rows, error) {
+	c.queries.Add(1)
+	return &metaTestDbRows{}, nil
+}
+
+type metaTestDbRows struct {
+	returned bool
+}
+
+func (r *metaTestDbRows) Columns() []string { return []string{"DbId", "DbName"} }
+func (r *metaTestDbRows) Close() error      { return nil }
+func (r *metaTestDbRows) Next(dest []driver.Value) error {
+	if r.returned {
+		return io.EOF
+	}
+	r.returned = true
+	dest[0] = []byte("10116")
+	dest[1] = []byte("default_cluster:ccr_db")
+	return nil
+}
+
+var (
+	metaTestDbDriverOnce    sync.Once
+	metaTestDbDriverQueries atomic.Int32
+)
+
+func TestMetaGetDbIdUsesConsistentCacheKey(t *testing.T) {
+	metaTestDbDriverOnce.Do(func() {
+		sql.Register("meta_test_get_db_id_driver", &metaTestDbDriver{queries: &metaTestDbDriverQueries})
+	})
+	metaTestDbDriverQueries.Store(0)
+
+	db, err := sql.Open("meta_test_get_db_id_driver", "")
+	if err != nil {
+		t.Fatalf("open stub db failed: %v", err)
+	}
+	defer db.Close()
+
+	meta := NewMeta(&base.Spec{Database: "ccr_db"})
+	meta.connectFn = func() (*sql.DB, error) { return db, nil }
+
+	dbId1, err := meta.GetDbId()
+	if err != nil {
+		t.Fatalf("first GetDbId failed: %v", err)
+	}
+	if dbId1 != 10116 {
+		t.Fatalf("expected dbId 10116, got %d", dbId1)
+	}
+	if got := metaTestDbDriverQueries.Load(); got != 1 {
+		t.Fatalf("expected 1 SQL query on cache miss, got %d", got)
+	}
+
+	// Second call must hit DatabaseName2IdMap[dbName] without querying FE again.
+	dbId2, err := meta.GetDbId()
+	if err != nil {
+		t.Fatalf("second GetDbId failed: %v", err)
+	}
+	if dbId2 != 10116 {
+		t.Fatalf("expected cached dbId 10116, got %d", dbId2)
+	}
+	if got := metaTestDbDriverQueries.Load(); got != 1 {
+		t.Fatalf("expected second GetDbId to hit cache (still 1 SQL query), got %d", got)
+	}
+}
+
+func TestMetaClearTableRemovesFullTableNameEntry(t *testing.T) {
+	meta := NewMeta(&base.Spec{Database: "db1"})
+	fullName := meta.GetFullTableName("t1")
+	meta.Tables[1001] = &TableMeta{Id: 1001, Name: "t1"}
+	meta.TableName2IdMap[fullName] = 1001
+
+	// Mismatched db must not clear anything.
+	meta.ClearTable("other_db", "t1")
+	if _, ok := meta.Tables[1001]; !ok {
+		t.Fatal("ClearTable with mismatched dbName should not delete table")
+	}
+
+	// Matching db + bare table name must remove both full-name index and Tables entry.
+	meta.ClearTable("db1", "t1")
+	if _, ok := meta.Tables[1001]; ok {
+		t.Fatal("expected ClearTable to remove entry from Tables")
+	}
+	if _, ok := meta.TableName2IdMap[fullName]; ok {
+		t.Fatal("expected ClearTable to remove fullTableName entry from TableName2IdMap")
+	}
+}
+
+type trackingReadCloser struct {
+	reader io.Reader
+	closed atomic.Bool
+}
+
+func (r *trackingReadCloser) Read(p []byte) (int, error) { return r.reader.Read(p) }
+func (r *trackingReadCloser) Close() error {
+	r.closed.Store(true)
+	return nil
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestMetaCheckBEsBinlogFeatureClosesResponseBodies(t *testing.T) {
+	if defaultCheckBEHttpClient.Timeout <= 0 {
+		t.Fatalf("expected defaultCheckBEHttpClient to configure a positive timeout")
+	}
+
+	cases := []struct {
+		name      string
+		bodies    []string
+		wantError bool
+	}{
+		{
+			name:      "all_enabled",
+			bodies:    []string{`[["enable_feature_binlog","bool","true","false"]]`, `[["enable_feature_binlog","bool","1","false"]]`},
+			wantError: false,
+		},
+		{
+			name:      "decode_error_still_closes_body",
+			bodies:    []string{`not-json`},
+			wantError: true,
+		},
+		{
+			name:      "short_config_row_returns_error_and_closes_body",
+			bodies:    []string{`[["enable_feature_binlog","bool"]]`},
+			wantError: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			withBackendsCacheTTL(t, 0)
+			meta := NewMeta(&base.Spec{})
+			backends := make([]*base.Backend, 0, len(tc.bodies))
+			for i := range tc.bodies {
+				backends = append(backends, newTestBackend(int64(i+1), "10.0.0.1", uint16(9060+i*10)))
+			}
+			if err := meta.replaceBackendsCache(backends, "show backends", meta.getBackendsGeneration()); err != nil {
+				t.Fatalf("replaceBackendsCache failed: %v", err)
+			}
+
+			var trackers []*trackingReadCloser
+			var idx atomic.Int32
+			meta.httpClient = &http.Client{
+				Timeout: 5 * time.Second,
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					i := int(idx.Add(1) - 1)
+					rc := &trackingReadCloser{reader: strings.NewReader(tc.bodies[i])}
+					trackers = append(trackers, rc)
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Body:       rc,
+						Header:     make(http.Header),
+						Request:    req,
+					}, nil
+				}),
+			}
+
+			err := meta.checkBEsBinlogFeature()
+			if tc.wantError && err == nil {
+				t.Fatalf("expected error for case %s", tc.name)
+			}
+			if !tc.wantError && err != nil {
+				t.Fatalf("unexpected error for case %s: %v", tc.name, err)
+			}
+			if len(trackers) == 0 {
+				t.Fatalf("expected at least one HTTP request")
+			}
+			for i, rc := range trackers {
+				if !rc.closed.Load() {
+					t.Fatalf("response body %d was not closed", i)
+				}
+			}
+		})
+	}
+}
+
+func TestThriftMetaGetBackendMapCopiesAndHandlesHostMapping(t *testing.T) {
+	// 1. Empty non-nil HostMapping must succeed and return a deep copy.
+	specEmpty := &base.Spec{HostMapping: map[string]string{}}
+	mEmpty := NewMeta(specEmpty)
+	mEmpty.Backends[1] = &base.Backend{Id: 1, Host: "10.0.0.10", BePort: 9060}
+	tmEmpty := &ThriftMeta{meta: mEmpty}
+
+	beMap, err := tmEmpty.GetBackendMap()
+	if err != nil {
+		t.Fatalf("GetBackendMap with empty non-nil HostMapping failed: %v", err)
+	}
+	if beMap[1].Host != "10.0.0.10" {
+		t.Fatalf("expected host 10.0.0.10, got %s", beMap[1].Host)
+	}
+	// Mutating returned map and Backend must not affect internal state.
+	beMap[1].Host = "mutated"
+	delete(beMap, 1)
+	if mEmpty.Backends[1] == nil || mEmpty.Backends[1].Host != "10.0.0.10" {
+		t.Fatalf("internal Backends was mutated by caller: %+v", mEmpty.Backends[1])
+	}
+
+	// 2. Non-empty HostMapping must not mutate internal Backend.Host in place (idempotent & concurrent safe).
+	specMap := &base.Spec{HostMapping: map[string]string{"10.0.0.10": "1.2.3.4"}}
+	mMap := NewMeta(specMap)
+	mMap.Backends[1] = &base.Backend{Id: 1, Host: "10.0.0.10", BePort: 9060}
+	tmMap := &ThriftMeta{meta: mMap}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				got, err := tmMap.GetBackendMap()
+				if err != nil {
+					t.Errorf("concurrent GetBackendMap failed: %v", err)
+					return
+				}
+				if got[1].Host != "1.2.3.4" {
+					t.Errorf("expected mapped host 1.2.3.4, got %s", got[1].Host)
+					return
+				}
+				got[1].Host = "caller-temp"
+			}
+		}()
+	}
+	wg.Wait()
+
+	if mMap.Backends[1].Host != "10.0.0.10" {
+		t.Fatalf("internal Backend.Host was mutated in place: %s", mMap.Backends[1].Host)
+	}
+}
+
+type failUpdateJobDB struct {
+	storage.DB
+	fail atomic.Bool
+}
+
+func (d *failUpdateJobDB) UpdateJob(jobName string, jobInfo string) error {
+	if d.fail.Load() {
+		return errors.New("injected UpdateJob failure")
+	}
+	return d.DB.UpdateJob(jobName, jobInfo)
+}
+
+func TestJobUpdateHostMappingDeepCopyRollbackAndConcurrentRead(t *testing.T) {
+	sqlDB, err := storage.NewSQLiteDB(filepath.Join(t.TempDir(), "update_hm.db"))
+	if err != nil {
+		t.Fatalf("NewSQLiteDB failed: %v", err)
+	}
+	wrapDB := &failUpdateJobDB{DB: sqlDB}
+	wrapDB.fail.Store(true)
+
+	j := &Job{
+		Name:  "hm_job",
+		Src:   base.Spec{HostMapping: map[string]string{"10.0.0.1": "1.1.1.1"}},
+		Dest:  base.Spec{HostMapping: map[string]string{"10.0.1.1": "2.2.2.2"}},
+		Extra: JobExtra{InterruptCh: make(chan any, 4)},
+		db:    wrapDB,
+	}
+
+	// Capture old map reference to verify it is never mutated in place.
+	oldSrcRef := j.Src.HostMapping
+	oldDestRef := j.Dest.HostMapping
+
+	// Persisting fails -> must roll back both Src and Dest cleanly.
+	err = j.UpdateHostMapping(
+		map[string]string{"10.0.0.1": "9.9.9.9", "10.0.0.2": "8.8.8.8"},
+		map[string]string{"10.0.1.1": ""},
+	)
+	if err == nil {
+		t.Fatal("expected UpdateHostMapping to fail when persistJob fails")
+	}
+	if j.Src.HostMapping["10.0.0.1"] != "1.1.1.1" || len(j.Src.HostMapping) != 1 {
+		t.Fatalf("Src.HostMapping was not rolled back cleanly: %v", j.Src.HostMapping)
+	}
+	if j.Dest.HostMapping["10.0.1.1"] != "2.2.2.2" || len(j.Dest.HostMapping) != 1 {
+		t.Fatalf("Dest.HostMapping was not rolled back cleanly: %v", j.Dest.HostMapping)
+	}
+	if oldSrcRef["10.0.0.1"] != "1.1.1.1" || oldDestRef["10.0.1.1"] != "2.2.2.2" {
+		t.Fatalf("previous HostMapping map was mutated in place")
+	}
+
+	// Persist succeeds -> updates and deletes take effect, while old map reference remains immutable for concurrent readers.
+	if err := sqlDB.AddJob(j.Name, "{}", "127.0.0.1:9190"); err != nil {
+		t.Fatalf("AddJob failed: %v", err)
+	}
+	wrapDB.fail.Store(false)
+
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				if oldSrcRef["10.0.0.1"] != "1.1.1.1" {
+					t.Errorf("oldSrcRef mutated during concurrent UpdateHostMapping")
+					return
+				}
+			}
+		}
+	}()
+
+	err = j.UpdateHostMapping(
+		map[string]string{"10.0.0.1": "3.3.3.3", "10.0.0.2": "4.4.4.4"},
+		map[string]string{"10.0.1.1": ""},
+	)
+	close(stop)
+	wg.Wait()
+
+	if err != nil {
+		t.Fatalf("UpdateHostMapping failed unexpectedly: %v", err)
+	}
+	if j.Src.HostMapping["10.0.0.1"] != "3.3.3.3" || j.Src.HostMapping["10.0.0.2"] != "4.4.4.4" {
+		t.Fatalf("unexpected Src.HostMapping after update: %v", j.Src.HostMapping)
+	}
+	if _, exists := j.Dest.HostMapping["10.0.1.1"]; exists {
+		t.Fatalf("expected empty public ip to delete Dest.HostMapping key, got %v", j.Dest.HostMapping)
 	}
 }

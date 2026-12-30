@@ -17,6 +17,7 @@
 package rpc
 
 import (
+	"context"
 	"flag"
 	"sync"
 )
@@ -31,31 +32,52 @@ func init() {
 }
 
 type ConcurrencyWindow struct {
-	mu   *sync.Mutex
-	cond *sync.Cond
-
+	mu        sync.Mutex
 	id        int64
 	inflights int64
+	notify    chan struct{}
 }
 
 func newCongestionWindow(id int64) *ConcurrencyWindow {
-	mu := &sync.Mutex{}
 	return &ConcurrencyWindow{
-		mu:        mu,
-		cond:      sync.NewCond(mu),
 		id:        id,
 		inflights: 0,
 	}
 }
 
-func (cw *ConcurrencyWindow) Acquire() {
-	cw.mu.Lock()
-	defer cw.mu.Unlock()
-
-	for cw.inflights+1 > FlagMaxIngestConcurrencyPerBackend {
-		cw.cond.Wait()
+func (cw *ConcurrencyWindow) Acquire(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	cw.inflights += 1
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		cw.mu.Lock()
+		if err := ctx.Err(); err != nil {
+			cw.mu.Unlock()
+			return err
+		}
+		if cw.inflights+1 <= FlagMaxIngestConcurrencyPerBackend {
+			cw.inflights += 1
+			cw.mu.Unlock()
+			return nil
+		}
+		ch := cw.notify
+		if ch == nil {
+			ch = make(chan struct{})
+			cw.notify = ch
+		}
+		cw.mu.Unlock()
+
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 }
 
 func (cw *ConcurrencyWindow) Release() {
@@ -67,7 +89,10 @@ func (cw *ConcurrencyWindow) Release() {
 	}
 
 	cw.inflights -= 1
-	cw.cond.Signal()
+	if cw.notify != nil {
+		close(cw.notify)
+		cw.notify = nil
+	}
 }
 
 type ConcurrencyManager struct {

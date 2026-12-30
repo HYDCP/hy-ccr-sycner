@@ -18,6 +18,7 @@ package ccr
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -42,6 +43,16 @@ import (
 
 var errNotFoundDestMappingTableId = xerror.NewWithoutStack(xerror.Meta, "not found dest mapping table id")
 var errTriggerPartialSnapshot = xerror.NewWithoutStack(xerror.Normal, "trigger new partial snapshot")
+
+// bindJobGls attaches the job name to goroutine-local storage for logging.
+// Overridable in tests so race detector runs (checkptr) can exercise handleReplica concurrently.
+var bindJobGls = func(jobName string) func() {
+	goid := gls.GoID()
+	gls.ResetGls(goid, map[any]any{"job": jobName})
+	return func() {
+		gls.DeleteGls(goid)
+	}
+}
 
 type commitInfosCollector struct {
 	commitInfos     []*ttypes.TTabletCommitInfo
@@ -167,8 +178,39 @@ type tabletIngestBinlogHandler struct {
 	*commitInfosCollector
 	*subTxnInfosCollector
 
-	cancel atomic.Bool
-	wg     sync.WaitGroup
+	cancel     atomic.Bool
+	cancelMu   sync.Mutex
+	cancelFunc context.CancelFunc
+	wg         sync.WaitGroup
+}
+
+func classifyIngestBinlogRespError(req *bestruct.TIngestBinlogRequest, resp *bestruct.TIngestBinlogResult_) error {
+	if resp == nil || !resp.IsSetStatus() {
+		return xerror.Errorf(xerror.BE, "ingest resp status not set, req: %+v", req)
+	}
+	statusCode := resp.Status.GetStatusCode()
+	if statusCode == tstatus.TStatusCode_OK {
+		return nil
+	}
+	if statusCode == tstatus.TStatusCode_TABLET_MISSING {
+		return xerror.Errorf(xerror.Meta, "ingest tablet missing, req %v, resp status code: %v, msg: %v",
+			req, statusCode, resp.Status.ErrorMsgs)
+	}
+	return xerror.Errorf(xerror.BE, "ingest error, req %v, resp status code: %v, msg: %v",
+		req, statusCode, resp.Status.ErrorMsgs)
+}
+
+func (h *tabletIngestBinlogHandler) abort(err error) {
+	h.cancel.Store(true)
+	h.ingestJob.setError(err)
+
+	h.cancelMu.Lock()
+	cancel := h.cancelFunc
+	h.cancelMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	h.ingestJob.cancelIngestRun()
 }
 
 // handle Replica
@@ -177,9 +219,9 @@ func (h *tabletIngestBinlogHandler) handleReplica(ctx context.Context, srcReplic
 	log.Tracef("txn %d tablet ingest binlog: handle dest replica id: %d, dest tablet id %d",
 		h.ingestJob.txnId, destReplicaId, h.destTablet.Id)
 
-	if h.cancel.Load() {
+	if h.cancel.Load() || ctx.Err() != nil {
 		log.Infof("txn %d job canceled, replica id: %d", h.ingestJob.txnId, destReplicaId)
-		return true
+		return false
 	}
 
 	j := h.ingestJob
@@ -190,20 +232,20 @@ func (h *tabletIngestBinlogHandler) handleReplica(ctx context.Context, srcReplic
 
 	destBackend := j.GetDestBackend(destReplica.BackendId)
 	if destBackend == nil {
-		j.setError(xerror.XWrapf(errBackendNotFound, "backend id: %d", destReplica.BackendId))
+		h.abort(xerror.XWrapf(errBackendNotFound, "backend id: %d", destReplica.BackendId))
 		return false
 	}
 	destTabletId := destReplica.TabletId
 
 	destRpc, err := h.ingestJob.ccrJob.factory.NewBeRpc(destBackend)
 	if err != nil {
-		j.setError(err)
+		h.abort(err)
 		return false
 	}
 	srcBackendId := srcReplica.BackendId
 	srcBackend := j.GetSrcBackend(srcBackendId)
 	if srcBackend == nil {
-		j.setError(xerror.XWrapf(errBackendNotFound, "backend id: %d", srcBackendId))
+		h.abort(xerror.XWrapf(errBackendNotFound, "backend id: %d", srcBackendId))
 		return false
 	}
 	loadId := ttypes.NewTUniqueId()
@@ -235,11 +277,20 @@ func (h *tabletIngestBinlogHandler) handleReplica(ctx context.Context, srcReplic
 	go func() {
 		defer h.wg.Done()
 
-		gls.ResetGls(gls.GoID(), map[any]any{"job": j.ccrJob.Name})
-		defer gls.DeleteGls(gls.GoID())
+		defer bindJobGls(j.ccrJob.Name)()
 
-		cwind.Acquire()
+		if err := cwind.Acquire(ctx); err != nil {
+			j.setError(err)
+			return
+		}
 		defer cwind.Release()
+
+		if h.cancel.Load() || ctx.Err() != nil {
+			if err := ctx.Err(); err != nil {
+				j.setError(err)
+			}
+			return
+		}
 
 		var options []rpc.BeRpcOption
 		if h.deltaRows > 0 {
@@ -258,26 +309,21 @@ func (h *tabletIngestBinlogHandler) handleReplica(ctx context.Context, srcReplic
 
 		resp, err := destRpc.IngestBinlog(ctx, req, options...)
 		if err != nil {
-			j.setError(err)
+			h.abort(err)
 			return
 		}
 
 		log.Tracef("txn %d tablet ingest binlog resp: %v", j.txnId, resp)
-		if !resp.IsSetStatus() {
-			err = xerror.Errorf(xerror.BE, "ingest resp status not set, req: %+v", req)
-			j.setError(err)
+		if respErr := classifyIngestBinlogRespError(req, resp); respErr != nil {
+			h.abort(respErr)
 			return
-		} else if resp.Status.StatusCode != tstatus.TStatusCode_OK {
-			err = xerror.Errorf(xerror.BE, "ingest error, req %v, resp status code: %v, msg: %v", req, resp.Status.StatusCode, resp.Status.ErrorMsgs)
-			j.setError(err)
-			return
-		} else {
-			h.appendCommitInfos(commitInfo)
+		}
 
-			// for txn insert
-			if destStid != 0 {
-				h.appendSubTxnCommitInfos(destStid, h.destTableId, commitInfo)
-			}
+		h.appendCommitInfos(commitInfo)
+
+		// for txn insert
+		if destStid != 0 {
+			h.appendSubTxnCommitInfos(destStid, h.destTableId, commitInfo)
 		}
 	}()
 
@@ -287,6 +333,21 @@ func (h *tabletIngestBinlogHandler) handleReplica(ctx context.Context, srcReplic
 func (h *tabletIngestBinlogHandler) handle(ctx context.Context) {
 	log.Tracef("txn %d, tablet ingest binlog, src tablet id: %d, dest tablet id: %d, total %d replicas",
 		h.ingestJob.txnId, h.srcTablet.Id, h.destTablet.Id, h.srcTablet.ReplicaMetas.Len())
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	handleCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	h.cancelMu.Lock()
+	h.cancelFunc = cancel
+	h.cancelMu.Unlock()
+	defer func() {
+		h.cancelMu.Lock()
+		h.cancelFunc = nil
+		h.cancelMu.Unlock()
+	}()
 
 	// all src replicas version > binlogVersion
 	srcReplicas := make([]*ReplicaMeta, 0, h.srcTablet.ReplicaMetas.Len())
@@ -298,7 +359,7 @@ func (h *tabletIngestBinlogHandler) handle(ctx context.Context) {
 	})
 
 	if len(srcReplicas) == 0 {
-		h.ingestJob.setError(xerror.Errorf(xerror.Meta, "no src replica version > %d", h.binlogVersion))
+		h.abort(xerror.Errorf(xerror.Meta, "no src replica version > %d", h.binlogVersion))
 		return
 	}
 
@@ -307,7 +368,7 @@ func (h *tabletIngestBinlogHandler) handle(ctx context.Context) {
 		// round robbin
 		srcReplica := srcReplicas[srcReplicaIndex%len(srcReplicas)]
 		srcReplicaIndex++
-		return h.handleReplica(ctx, srcReplica, destReplica)
+		return h.handleReplica(handleCtx, srcReplica, destReplica)
 	})
 	h.wg.Wait()
 
@@ -367,6 +428,9 @@ type IngestBinlogJob struct {
 
 	err     error
 	errLock sync.RWMutex
+
+	cancelLock   sync.Mutex
+	cancelIngest context.CancelFunc
 
 	wg sync.WaitGroup
 }
@@ -445,11 +509,52 @@ func (j *IngestBinlogJob) GetSubTxnInfos() []*festruct.TSubTxnInfo {
 	return j.SubTxnInfos()
 }
 
+func isIngestCancelError(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
+func (j *IngestBinlogJob) setCancelIngest(cancel context.CancelFunc) {
+	j.cancelLock.Lock()
+	defer j.cancelLock.Unlock()
+	j.cancelIngest = cancel
+}
+
+func (j *IngestBinlogJob) cancelIngestRun() {
+	j.cancelLock.Lock()
+	cancel := j.cancelIngest
+	j.cancelLock.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
 func (j *IngestBinlogJob) setError(err error) {
+	if err == nil {
+		return
+	}
+
 	j.errLock.Lock()
 	defer j.errLock.Unlock()
 
-	j.err = err
+	if j.err == nil {
+		j.err = err
+		return
+	}
+	// Preserve existing Meta root cause over any subsequent error.
+	if xerror.IsCategory(j.err, xerror.Meta) {
+		return
+	}
+	// Prefer a Meta root cause over a non-Meta error.
+	if xerror.IsCategory(err, xerror.Meta) {
+		j.err = err
+		return
+	}
+	// Replace a secondary cancellation error if a concrete root cause arrives later.
+	if isIngestCancelError(j.err) && !isIngestCancelError(err) {
+		j.err = err
+		return
+	}
+	// Otherwise keep the first root-cause error.
 }
 
 func (j *IngestBinlogJob) Error() error {
@@ -780,10 +885,18 @@ func (j *IngestBinlogJob) prepareTabletIngestJobs() {
 
 func (j *IngestBinlogJob) runTabletIngestJobs(ctx context.Context) {
 	log.Infof("txn %d ingest binlog: run %d tablet ingest jobs", j.txnId, len(j.tabletIngestJobs))
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ingestCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	j.setCancelIngest(cancel)
+	defer j.setCancelIngest(nil)
+
 	for _, tabletIngestJob := range j.tabletIngestJobs {
 		j.wg.Add(1)
 		go func(tabletIngestJob *tabletIngestBinlogHandler) {
-			tabletIngestJob.handle(ctx)
+			tabletIngestJob.handle(ingestCtx)
 			j.wg.Done()
 		}(tabletIngestJob)
 	}
@@ -949,7 +1062,11 @@ func (j *IngestBinlogJob) Run() {
 	if err := j.Error(); err != nil {
 		return
 	}
-	j.Ingest(context.Background())
+	ctx := context.Background()
+	if j.ccrJob != nil && j.ccrJob.ctx != nil {
+		ctx = j.ccrJob.ctx
+	}
+	j.Ingest(ctx)
 }
 
 func (j *IngestBinlogJob) Prepare() {
