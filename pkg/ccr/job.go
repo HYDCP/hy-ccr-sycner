@@ -240,6 +240,7 @@ type Job struct {
 
 	stop      chan struct{} `json:"-"`
 	isDeleted atomic.Bool   `json:"-"`
+	running   atomic.Bool   `json:"-"`
 
 	asyncMvTableCache  map[int64]struct{}      `json:"-"`
 	concurrencyManager *rpc.ConcurrencyManager `json:"-"`
@@ -5276,6 +5277,16 @@ func (j *Job) newPartialSnapshotWithMeta(tableId int64, table string, partitions
 
 // run job
 func (j *Job) Run() error {
+	if !j.running.CompareAndSwap(false, true) {
+		log.Warnf("job [%s] is already running, skip duplicate Run", j.Name)
+		return nil
+	}
+	defer j.running.Store(false)
+
+	return j.runWithLifecycle()
+}
+
+func (j *Job) runWithLifecycle() error {
 	gls.ResetGls(gls.GoID(), map[any]any{"job": j.Name})
 	defer gls.DeleteGls(gls.GoID())
 
