@@ -66,6 +66,30 @@ func buildGenericHandleMethod[T record.Record](handle JobHandle[T]) HandleFn {
 		case festruct.TBinlogType_REPLACE_TABLE:
 			// REPLACE_TABLE involves two tables and handles its own per-table sync check inside Handle.
 			_, committed = job.Extra.AppliedBinlogs[progress.CommitSeq]
+		case festruct.TBinlogType_RECOVER_INFO:
+			if ri, ok := any(value).(*record.RecoverInfo); ok {
+				committed = job.IsRecoverInfoCommitted(ri, progress.CommitSeq)
+			} else {
+				committed = job.IsBinlogCommitted(tableId, progress.CommitSeq)
+			}
+		case festruct.TBinlogType_DROP_PARTITION:
+			if dp, ok := any(value).(*record.DropPartition); ok {
+				committed = job.IsDropPartitionCommitted(dp, progress.CommitSeq)
+			} else {
+				committed = job.IsBinlogCommitted(tableId, progress.CommitSeq)
+			}
+		case festruct.TBinlogType_ADD_PARTITION:
+			if ap, ok := any(value).(*record.AddPartition); ok {
+				committed = job.IsAddPartitionCommitted(ap, progress.CommitSeq)
+			} else {
+				committed = job.IsBinlogCommitted(tableId, progress.CommitSeq)
+			}
+		case festruct.TBinlogType_RENAME_PARTITION:
+			if rp, ok := any(value).(*record.RenamePartition); ok {
+				committed = job.IsRenamePartitionCommitted(rp, progress.CommitSeq)
+			} else {
+				committed = job.IsBinlogCommitted(tableId, progress.CommitSeq)
+			}
 		default:
 			committed = job.IsBinlogCommitted(tableId, progress.CommitSeq)
 		}

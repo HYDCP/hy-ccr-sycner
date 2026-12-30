@@ -1776,7 +1776,7 @@ func TestCcrClassicCommittedPersistsTheResyncTwice(t *testing.T) {
 			f := newResyncFixture(t)
 			trigger.setup(f)
 			j := f.stageCommit(m, true, false)
-			j.progress.TableCommitSeqMap = map[int64]int64{resyncDestTableId: resyncCommitSeq}
+			j.progress.TableCommitSeqMap = map[int64]int64{resyncSrcTableId: resyncCommitSeq}
 			j.cancel() // The start of the resync waits for the committed txn, this stops the wait.
 
 			for tick := 1; tick <= trigger.ticks; tick++ {
@@ -1795,7 +1795,7 @@ func TestCcrClassicCommittedPersistsTheResyncTwice(t *testing.T) {
 				}
 				if p.PrevTxnId == resyncTxnId {
 					applied++
-					if p.TableCommitSeqMap[resyncDestTableId] != resyncUpsertSeq {
+					if p.TableCommitSeqMap[resyncSrcTableId] != resyncUpsertSeq {
 						t.Fatalf("a progress with the txn applied lacks its table commit seq: %s", raw)
 					}
 				}

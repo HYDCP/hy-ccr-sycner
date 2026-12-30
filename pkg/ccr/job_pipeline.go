@@ -907,19 +907,21 @@ func (j *Job) commitTxn(ctx *TxnContext) (*ccrResync, error) {
 
 func (j *Job) applyTxn(ctx *TxnContext) {
 	commitSeq := ctx.CommitSeq
-	destTableIds := ctx.DestTableIds
 
 	j.progress.PrevTxnId = ctx.TxnId
 	j.progress.CommitSeq = commitSeq
 	if j.SyncType == DBSync && len(j.progress.TableCommitSeqMap) > 0 {
-		for _, tableId := range destTableIds {
-			tableCommitSeq, ok := j.progress.TableCommitSeqMap[tableId]
+		for _, tableRecord := range ctx.TableRecords {
+			if tableRecord == nil || tableRecord.Id == 0 {
+				continue
+			}
+			tableCommitSeq, ok := j.progress.TableCommitSeqMap[tableRecord.Id]
 			if !ok {
 				continue
 			}
 
 			if tableCommitSeq < commitSeq {
-				j.progress.TableCommitSeqMap[tableId] = commitSeq
+				j.progress.TableCommitSeqMap[tableRecord.Id] = commitSeq
 			}
 		}
 	}

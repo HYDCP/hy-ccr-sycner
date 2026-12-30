@@ -602,20 +602,28 @@ func (j *Job) handlePartialSyncTableNotFound() error {
 		log.Warnf("skip this partial sync because table %s has been dropped, table id: %d, drop seq: %d",
 			table, tableId, dropSeq)
 		nextCommitSeq := j.progress.CommitSeq
-		if len(j.progress.TableCommitSeqMap) == 0 {
-			j.progress.TableCommitSeqMap = make(map[int64]int64)
-		}
 		if dropSeq > 0 {
+			if len(j.progress.TableCommitSeqMap) == 0 {
+				j.progress.TableCommitSeqMap = make(map[int64]int64)
+			}
 			// Skip binlogs strictly before DROP_TABLE so the DROP_TABLE binlog itself still runs
 			// and drops the target table along with its mapping.
 			skipUntil := dropSeq - 1
 			if existing, ok := j.progress.TableCommitSeqMap[tableId]; !ok || existing == math.MaxInt64 || existing < skipUntil {
 				j.progress.TableCommitSeqMap[tableId] = skipUntil
 			}
+			delete(j.progress.DroppedPartialSyncTables, tableId)
 		} else {
-			// Fallback for older FE without dropped_table_map: use MaxInt64 to skip non-drop
-			// binlogs; isDropTableBinlogCommitted still lets the DROP_TABLE binlog run and clean it up.
-			j.progress.TableCommitSeqMap[tableId] = math.MaxInt64
+			// Legacy FE without dropped_table_map: record an explicit dropped-table marker instead
+			// of math.MaxInt64 in TableCommitSeqMap so DROP_TABLE / REPLACE_TABLE / RECOVER_INFO
+			// still execute cleanly and DBTablesIncrementalSync is never deadlocked forever.
+			if len(j.progress.DroppedPartialSyncTables) == 0 {
+				j.progress.DroppedPartialSyncTables = make(map[int64]int64)
+			}
+			j.progress.DroppedPartialSyncTables[tableId] = nextCommitSeq
+			if existing, ok := j.progress.TableCommitSeqMap[tableId]; ok && existing == math.MaxInt64 {
+				delete(j.progress.TableCommitSeqMap, tableId)
+			}
 		}
 		j.progress.NextWithPersist(nextCommitSeq, DBTablesIncrementalSync, Done, "")
 		return nil
@@ -687,12 +695,13 @@ func (j *Job) handlePartialSyncTableNotFound() error {
 // Like fullSync, but only backup and restore partial of the partitions of a table.
 func (j *Job) partialSync() error {
 	type inMemoryData struct {
-		SnapshotName          string                        `json:"snapshot_name"`
-		SnapshotResp          *festruct.TGetSnapshotResult_ `json:"snapshot_resp"`
-		TableCommitSeqMap     map[int64]int64               `json:"table_commit_seq_map"`
-		PartitionCommitSeqMap map[int64]int64               `json:"partition_commit_seq_map"`
-		TableNameMapping      map[int64]string              `json:"table_name_mapping"`
-		RestoreLabel          string                        `json:"restore_label"`
+		SnapshotName               string                        `json:"snapshot_name"`
+		SnapshotResp               *festruct.TGetSnapshotResult_ `json:"snapshot_resp"`
+		TableCommitSeqMap          map[int64]int64               `json:"table_commit_seq_map"`
+		PartitionCommitSeqMap      map[int64]int64               `json:"partition_commit_seq_map"`
+		TablePartitionCommitSeqMap map[int64]map[string]int64    `json:"table_partition_commit_seq_map,omitempty"`
+		TableNameMapping           map[int64]string              `json:"table_name_mapping"`
+		RestoreLabel               string                        `json:"restore_label"`
 	}
 
 	if j.progress.PartialSyncData == nil {
@@ -814,6 +823,7 @@ func (j *Job) partialSync() error {
 		}
 
 		partitionCommitSeqMap := make(map[int64]int64)
+		tablePartitionCommitSeqMap := make(map[int64]map[string]int64)
 		tableCommitSeqMap := backupJobInfo.TableCommitSeqMap
 		tableNameMapping := backupJobInfo.TableNameMapping()
 		log.Debugf("table commit seq map: %v, table name mapping: %v", tableCommitSeqMap, tableNameMapping)
@@ -856,6 +866,10 @@ func (j *Job) partialSync() error {
 					return j.newPartialSnapshotWithMeta(tableId, table, nil, true, false, renamed, oldDestTableId, oldDestTableName, nil)
 				} else {
 					partitionCommitSeqMap[part.Id] = commitSeq
+					if tablePartitionCommitSeqMap[backupObject.Id] == nil {
+						tablePartitionCommitSeqMap[backupObject.Id] = make(map[string]int64)
+					}
+					tablePartitionCommitSeqMap[backupObject.Id][normalizePartitionName(name)] = commitSeq
 				}
 			}
 			if len(partitionCommitSeqMap) > 0 {
@@ -864,11 +878,12 @@ func (j *Job) partialSync() error {
 		}
 
 		inMemoryData := &inMemoryData{
-			SnapshotName:          snapshotName,
-			SnapshotResp:          snapshotResp,
-			TableCommitSeqMap:     tableCommitSeqMap,
-			TableNameMapping:      tableNameMapping,
-			PartitionCommitSeqMap: partitionCommitSeqMap,
+			SnapshotName:               snapshotName,
+			SnapshotResp:               snapshotResp,
+			TableCommitSeqMap:          tableCommitSeqMap,
+			TableNameMapping:           tableNameMapping,
+			PartitionCommitSeqMap:      partitionCommitSeqMap,
+			TablePartitionCommitSeqMap: tablePartitionCommitSeqMap,
 		}
 		j.progress.NextSubVolatile(AddExtraInfo, inMemoryData)
 
@@ -1034,9 +1049,12 @@ func (j *Job) partialSync() error {
 		if len(partitions) > 0 {
 			j.progress.PartitionCommitSeqMap = utils.MergeMap(
 				j.progress.PartitionCommitSeqMap, inMemoryData.PartitionCommitSeqMap)
+			j.progress.TablePartitionCommitSeqMap = mergeTablePartitionCommitSeqMap(
+				j.progress.TablePartitionCommitSeqMap, inMemoryData.TablePartitionCommitSeqMap)
 		} else {
 			j.progress.TableCommitSeqMap = utils.MergeMap(
 				j.progress.TableCommitSeqMap, inMemoryData.TableCommitSeqMap)
+			delete(j.progress.TablePartitionCommitSeqMap, tableId)
 		}
 		j.progress.TableNameMapping = utils.MergeMap(
 			j.progress.TableNameMapping, inMemoryData.TableNameMapping)
@@ -1185,7 +1203,13 @@ func (j *Job) partialSync() error {
 			if len(j.progress.TableMapping) == 0 {
 				j.progress.TableMapping = make(map[int64]int64)
 			}
+			j.cleanupConflictingMappingsForTable(tableId, destTable.Id, targetName)
 			j.progress.TableMapping[tableId] = destTable.Id
+			if j.progress.TableNameMapping == nil {
+				j.progress.TableNameMapping = make(map[int64]string)
+			}
+			j.progress.TableNameMapping[tableId] = targetName
+			delete(j.progress.DroppedPartialSyncTables, tableId)
 			// A whole-table snapshot covering CREATE supersedes an unpublished
 			// alias. Save its identity with the mapping before replay can clear it.
 			p := j.progress.PendingCreate
@@ -1209,6 +1233,7 @@ func (j *Job) partialSync() error {
 				commitSeq = seq
 				// The entire table has been restored, clear the partition commit seq map and shadow index.
 				j.progress.PartitionCommitSeqMap = nil
+				j.progress.TablePartitionCommitSeqMap = nil
 				j.progress.ShadowIndexes = nil
 			}
 			j.Dest.TableId = destTable.Id
@@ -1881,6 +1906,8 @@ func (j *Job) fullSyncWithPermit() error {
 			j.progress.TableMapping = tableMapping
 			j.progress.ShadowIndexes = nil
 			j.progress.PartitionCommitSeqMap = nil
+			j.progress.TablePartitionCommitSeqMap = nil
+			j.progress.DroppedPartialSyncTables = nil
 			j.progress.NextWithPersist(j.progress.CommitSeq, DBTablesIncrementalSync, Done, "")
 			j.cleanupCreateAliases()
 		case TableSync:
@@ -1895,6 +1922,8 @@ func (j *Job) fullSyncWithPermit() error {
 			}
 
 			j.progress.PartitionCommitSeqMap = nil
+			j.progress.TablePartitionCommitSeqMap = nil
+			j.progress.DroppedPartialSyncTables = nil
 			j.progress.TableCommitSeqMap = nil
 			j.progress.TableMapping = nil
 			j.progress.ShadowIndexes = nil
@@ -2043,8 +2072,11 @@ func (j *Job) IsBinlogCommitted(tableId int64, binlogCommitSeq int64) bool {
 		return true
 	}
 
-	// FIXME:
-	// what happend if the PartitionCommitSeqMap is not empty?
+	if _, ok := j.progress.DroppedPartialSyncTables[tableId]; ok {
+		log.Infof("filter binlog %d for table %d marked dropped during partial sync", binlogCommitSeq, tableId)
+		return true
+	}
+
 	if j.progress.SyncState == DBTablesIncrementalSync {
 		tableCommitSeq, ok := j.progress.TableCommitSeqMap[tableId]
 		if ok && binlogCommitSeq <= tableCommitSeq {
@@ -2082,6 +2114,9 @@ func (j *Job) getDbSyncTableRecords(upsert *record.Upsert) []*record.TableRecord
 	tableRecords := make([]*record.TableRecord, 0, len(upsert.TableRecords))
 
 	for tableId, tableRecord := range upsert.TableRecords {
+		if _, dropped := j.progress.DroppedPartialSyncTables[tableId]; dropped {
+			continue
+		}
 		if tableCommitSeq, ok := tableCommitSeqMap[tableId]; ok && commitSeq <= tableCommitSeq {
 			// All the partition records of the table have been committed
 			continue
@@ -2235,17 +2270,19 @@ func (j *Job) handleUpsert(binlog *festruct.TBinlog) error {
 		inMemoryData := j.progress.InMemoryData.(*inMemoryData)
 		log.Debugf("txn %d committed, commitSeq: %d, cleanup", inMemoryData.TxnId, j.progress.CommitSeq)
 		commitSeq := j.progress.CommitSeq
-		destTableIds := inMemoryData.DestTableIds
 		j.progress.PrevTxnId = inMemoryData.TxnId
 		if j.SyncType == DBSync && len(j.progress.TableCommitSeqMap) > 0 {
-			for _, tableId := range destTableIds {
-				tableCommitSeq, ok := j.progress.TableCommitSeqMap[tableId]
+			for _, tableRecord := range inMemoryData.TableRecords {
+				if tableRecord == nil || tableRecord.Id == 0 {
+					continue
+				}
+				tableCommitSeq, ok := j.progress.TableCommitSeqMap[tableRecord.Id]
 				if !ok {
 					continue
 				}
 
 				if tableCommitSeq < commitSeq {
-					j.progress.TableCommitSeqMap[tableId] = commitSeq
+					j.progress.TableCommitSeqMap[tableRecord.Id] = commitSeq
 				}
 			}
 
@@ -2542,7 +2579,7 @@ func (j *Job) handleAddPartition(binlog *festruct.TBinlog) error {
 		return err
 	}
 
-	if j.IsBinlogCommitted(addPartition.TableId, binlog.GetCommitSeq()) {
+	if j.IsAddPartitionCommitted(addPartition, binlog.GetCommitSeq()) {
 		return nil
 	}
 
@@ -2581,7 +2618,7 @@ func (j *Job) handleDropPartition(binlog *festruct.TBinlog) error {
 		return nil
 	}
 
-	if j.IsBinlogCommitted(dropPartition.TableId, binlog.GetCommitSeq()) {
+	if j.IsDropPartitionCommitted(dropPartition, binlog.GetCommitSeq()) {
 		return nil
 	}
 
@@ -2940,6 +2977,11 @@ func (j *Job) ResolveDestDropTableName(dropTable *record.DropTable) (string, boo
 			"invalid dest table id %d for drop table binlog, src table id: %d, name: %s",
 			destTableId, dropTable.TableId, dropTable.TableName)
 	}
+	if otherSrcId, shared := j.findOtherManagedSrcTableByDestId(dropTable.TableId, destTableId); shared {
+		log.Warnf("dest table id %d mapped from src table %d (binlog name %s) is also mapped to active src table %d, skip DropTable",
+			destTableId, dropTable.TableId, dropTable.TableName, otherSrcId)
+		return "", true, nil
+	}
 	actualName, err := j.destMeta.GetTableNameById(destTableId)
 	if err != nil {
 		return "", false, err
@@ -2991,6 +3033,8 @@ func (j *Job) handleDropTable(binlog *festruct.TBinlog) error {
 			// So that the sync state would convert to DBIncrementalSync,
 			// see handlePartialSyncTableNotFound for details.
 			delete(j.progress.TableCommitSeqMap, dropTable.TableId)
+			delete(j.progress.DroppedPartialSyncTables, dropTable.TableId)
+			delete(j.progress.TablePartitionCommitSeqMap, dropTable.TableId)
 			return nil
 		}
 	}
@@ -3039,6 +3083,8 @@ func (j *Job) handleDropTable(binlog *festruct.TBinlog) error {
 	delete(j.progress.TableNameMapping, dropTable.TableId)
 	delete(j.progress.TableMapping, dropTable.TableId)
 	delete(j.progress.TableCommitSeqMap, dropTable.TableId)
+	delete(j.progress.DroppedPartialSyncTables, dropTable.TableId)
+	delete(j.progress.TablePartitionCommitSeqMap, dropTable.TableId)
 	return nil
 }
 
@@ -3327,21 +3373,70 @@ func (j *Job) handleTruncateTable(binlog *festruct.TBinlog) error {
 		return err
 	}
 
-	if j.IsBinlogCommitted(truncateTable.TableId, binlog.GetCommitSeq()) {
+	commitSeq := binlog.GetCommitSeq()
+	if j.IsBinlogCommitted(truncateTable.TableId, commitSeq) {
 		return nil
+	}
+
+	truncateToExec := truncateTable
+	if !truncateTable.IsEntireTable {
+		if partNames, ok := extractTruncatePartitions(truncateTable.RawSql); ok {
+			remaining := make([]string, 0, len(partNames))
+			for _, partName := range partNames {
+				if j.isPartitionNameCovered(truncateTable.TableId, partName, commitSeq) {
+					log.Infof("filter truncate partition %s of table %d at commit seq %d covered by partition partial sync",
+						partName, truncateTable.TableId, commitSeq)
+					continue
+				}
+				remaining = append(remaining, partName)
+			}
+			if len(remaining) == 0 {
+				return nil
+			}
+			if len(remaining) != len(partNames) {
+				copied := *truncateTable
+				copied.RawSql = replaceTruncatePartitionsRawSql(truncateTable.RawSql, remaining)
+				truncateToExec = &copied
+			}
+		} else if j.hasCoveredPartitionForTable(truncateTable.TableId, commitSeq) {
+			log.Warnf("skip truncate partition binlog %d for table %d with unparsed rawSql %q while partition partial sync is active",
+				commitSeq, truncateTable.TableId, truncateTable.RawSql)
+			return nil
+		}
 	}
 
 	var destTableName string
 	switch j.SyncType {
 	case DBSync:
-		destTableName = truncateTable.TableName
+		resolvedName, skip, err := j.ResolveDestTruncateTableName(truncateTable)
+		if err != nil {
+			return err
+		}
+		if skip {
+			return nil
+		}
+		destTableName = resolvedName
 	case TableSync:
 		destTableName = j.Dest.Table
 	default:
 		return xerror.Panicf(xerror.Normal, "invalid sync type: %v", j.SyncType)
 	}
 
-	err = j.IDest.TruncateTable(destTableName, truncateTable)
+	if truncateTable.IsEntireTable && j.hasCoveredPartitionForTable(truncateTable.TableId, commitSeq) {
+		srcTableName := truncateTable.TableName
+		if j.SyncType == TableSync {
+			srcTableName = j.Src.Table
+		} else if j.srcMeta != nil {
+			if liveSrcName, nameErr := j.srcMeta.GetTableNameById(truncateTable.TableId); nameErr == nil && liveSrcName != "" {
+				srcTableName = liveSrcName
+			}
+		}
+		log.Warnf("entire-table truncate binlog %d for table %s (id %d) overlaps restored partitions, escalate to whole-table partial sync",
+			commitSeq, srcTableName, truncateTable.TableId)
+		return j.NewPartialSnapshot(truncateTable.TableId, srcTableName, nil, true, false)
+	}
+
+	err = j.IDest.TruncateTable(destTableName, truncateToExec)
 	if err == nil {
 		j.srcMeta.ClearTable(j.Src.Database, truncateTable.TableName)
 		j.destMeta.ClearTable(j.Dest.Database, destTableName)
@@ -3390,7 +3485,19 @@ func (j *Job) handleReplacePartitions(binlog *festruct.TBinlog) error {
 	log.Infof("table %s replace partitions %s with temp partitions %s",
 		replacePartition.TableName, oldPartitions, newPartitions)
 
-	partitions := replacePartition.Partitions
+	commitSeq := binlog.GetCommitSeq()
+	partitions := make([]string, 0, len(replacePartition.Partitions))
+	for _, partName := range replacePartition.Partitions {
+		if j.isPartitionNameCovered(replacePartition.TableId, partName, commitSeq) {
+			log.Infof("filter replace partition %s of table %d at commit seq %d covered by partition partial sync",
+				partName, replacePartition.TableId, commitSeq)
+			continue
+		}
+		partitions = append(partitions, partName)
+	}
+	if len(partitions) == 0 {
+		return nil
+	}
 	isView := false
 	return j.NewPartialSnapshot(replacePartition.TableId, replacePartition.TableName, partitions, false, isView)
 }
@@ -3792,6 +3899,8 @@ func (j *Job) cleanupReplacedOriginDestTable(r *record.ReplaceTableRecord) error
 		delete(j.progress.TableNameMapping, r.OriginTableId)
 	}
 	delete(j.progress.TableCommitSeqMap, r.OriginTableId)
+	delete(j.progress.DroppedPartialSyncTables, r.OriginTableId)
+	delete(j.progress.TablePartitionCommitSeqMap, r.OriginTableId)
 	return nil
 }
 
@@ -3862,6 +3971,8 @@ func (j *Job) HandleReplaceTableRecord(commitSeq int64, r *record.ReplaceTableRe
 		delete(j.progress.TableNameMapping, r.OriginTableId)
 		delete(j.progress.TableMapping, r.OriginTableId)
 		delete(j.progress.TableCommitSeqMap, r.OriginTableId)
+		delete(j.progress.DroppedPartialSyncTables, r.OriginTableId)
+		delete(j.progress.TablePartitionCommitSeqMap, r.OriginTableId)
 	}
 
 	return nil
@@ -3997,7 +4108,7 @@ func (j *Job) handleRenamePartition(binlog *festruct.TBinlog) error {
 	}
 
 	commitSeq := binlog.GetCommitSeq()
-	if j.IsBinlogCommitted(renamePartition.TableId, commitSeq) {
+	if j.IsRenamePartitionCommitted(renamePartition, commitSeq) {
 		return nil
 	}
 
@@ -4105,11 +4216,12 @@ func (j *Job) handleRecoverInfo(binlog *festruct.TBinlog) error {
 	}
 
 	commitSeq := binlog.GetCommitSeq()
-	if j.IsBinlogCommitted(recoverInfo.TableId, commitSeq) {
+	if j.IsRecoverInfoCommitted(recoverInfo, commitSeq) {
 		return nil
 	}
 
 	if recoverInfo.IsRecoverTable() {
+		j.ClearDroppedTableSentinelForRecover(recoverInfo.TableId)
 		var tableName string
 		if recoverInfo.NewTableName != "" {
 			tableName = recoverInfo.NewTableName
@@ -4275,8 +4387,33 @@ func (j *Job) handleBinlog(binlog *festruct.TBinlog) (error, bool) {
 
 // After the binlog is handled ...
 func (j *Job) afterHandleBinlog(commitSeq int64) {
-	if j.SyncType == DBSync && j.progress.TableCommitSeqMap != nil {
-		// when all table commit seq > commitSeq, it's true
+	changed := false
+	switch j.SyncType {
+	case DBSync:
+		// Migrate any legacy math.MaxInt64 sentinel persisted by older versions into
+		// DroppedPartialSyncTables so it never deadlocks exiting DBTablesIncrementalSync.
+		for tableId, tableCommitSeq := range j.progress.TableCommitSeqMap {
+			if tableCommitSeq == math.MaxInt64 {
+				if j.progress.DroppedPartialSyncTables == nil {
+					j.progress.DroppedPartialSyncTables = make(map[int64]int64)
+				}
+				j.progress.DroppedPartialSyncTables[tableId] = commitSeq
+				delete(j.progress.TableCommitSeqMap, tableId)
+				changed = true
+			}
+		}
+
+		if j.progress.SyncState != DBTablesIncrementalSync &&
+			len(j.progress.TableCommitSeqMap) == 0 &&
+			len(j.progress.PartitionCommitSeqMap) == 0 &&
+			len(j.progress.TablePartitionCommitSeqMap) == 0 {
+			if changed && j.progress.IsDone() && j.progress.db != nil {
+				j.progress.Persist()
+			}
+			return
+		}
+
+		// when all table/partition commit seq <= commitSeq, exit DBTablesIncrementalSync
 		reachSwitchToDBIncrementalSync := true
 		for _, tableCommitSeq := range j.progress.TableCommitSeqMap {
 			if tableCommitSeq > commitSeq {
@@ -4284,10 +4421,25 @@ func (j *Job) afterHandleBinlog(commitSeq int64) {
 				break
 			}
 		}
-		for _, partitionCommitSeq := range j.progress.PartitionCommitSeqMap {
-			if partitionCommitSeq > commitSeq {
-				reachSwitchToDBIncrementalSync = false
-				break
+		if reachSwitchToDBIncrementalSync {
+			for _, partitionCommitSeq := range j.progress.PartitionCommitSeqMap {
+				if partitionCommitSeq > commitSeq {
+					reachSwitchToDBIncrementalSync = false
+					break
+				}
+			}
+		}
+		if reachSwitchToDBIncrementalSync {
+			for _, partMap := range j.progress.TablePartitionCommitSeqMap {
+				for _, partitionCommitSeq := range partMap {
+					if partitionCommitSeq > commitSeq {
+						reachSwitchToDBIncrementalSync = false
+						break
+					}
+				}
+				if !reachSwitchToDBIncrementalSync {
+					break
+				}
 			}
 		}
 
@@ -4295,8 +4447,46 @@ func (j *Job) afterHandleBinlog(commitSeq int64) {
 			log.Infof("all table/partition commit seq reach the commit seq, switch to incremental sync, commit seq: %d", commitSeq)
 			j.progress.TableCommitSeqMap = nil
 			j.progress.PartitionCommitSeqMap = nil
-			j.progress.SyncState = DBIncrementalSync
+			j.progress.TablePartitionCommitSeqMap = nil
+			if j.progress.SyncState == DBTablesIncrementalSync {
+				j.progress.SyncState = DBIncrementalSync
+			}
+			changed = true
 		}
+	case TableSync:
+		if len(j.progress.PartitionCommitSeqMap) == 0 && len(j.progress.TablePartitionCommitSeqMap) == 0 {
+			return
+		}
+		allPartitionsReached := true
+		for _, partitionCommitSeq := range j.progress.PartitionCommitSeqMap {
+			if partitionCommitSeq > commitSeq {
+				allPartitionsReached = false
+				break
+			}
+		}
+		if allPartitionsReached {
+			for _, partMap := range j.progress.TablePartitionCommitSeqMap {
+				for _, partitionCommitSeq := range partMap {
+					if partitionCommitSeq > commitSeq {
+						allPartitionsReached = false
+						break
+					}
+				}
+				if !allPartitionsReached {
+					break
+				}
+			}
+		}
+		if allPartitionsReached {
+			log.Infof("all partition commit seq reach the commit seq, clear partition commit seq map, commit seq: %d", commitSeq)
+			j.progress.PartitionCommitSeqMap = nil
+			j.progress.TablePartitionCommitSeqMap = nil
+			changed = true
+		}
+	}
+
+	if changed && j.progress.IsDone() && j.progress.db != nil {
+		j.progress.Persist()
 	}
 }
 

@@ -18,6 +18,7 @@ type RecoverInfoHandle struct {
 
 func (h *RecoverInfoHandle) Handle(j *ccr.Job, commitSeq int64, recoverInfo *record.RecoverInfo) error {
 	if recoverInfo.IsRecoverTable() {
+		j.ClearDroppedTableSentinelForRecover(recoverInfo.TableId)
 		var tableName string
 		if recoverInfo.NewTableName != "" {
 			tableName = recoverInfo.NewTableName
