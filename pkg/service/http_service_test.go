@@ -18,12 +18,18 @@ package service
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/selectdb/ccr_syncer/pkg/ccr"
+	"github.com/selectdb/ccr_syncer/pkg/ccr/base"
+	"github.com/selectdb/ccr_syncer/pkg/rpc"
+	"github.com/selectdb/ccr_syncer/pkg/rpc/kitex_gen/frontendservice"
+	tstatus "github.com/selectdb/ccr_syncer/pkg/rpc/kitex_gen/status"
+	"github.com/selectdb/ccr_syncer/pkg/storage"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -179,4 +185,204 @@ func TestInvalidateBackendsCacheHandlerRequestBody(t *testing.T) {
 			}
 		})
 	}
+}
+
+type lagHandlerTestDB struct {
+	storage.DB
+	jobs       []string
+	infos      map[string]string
+	progresses map[string]string
+}
+
+func (db *lagHandlerTestDB) GetAllData() (map[string][]string, error) {
+	return map[string][]string{"jobs": db.jobs}, nil
+}
+
+func (db *lagHandlerTestDB) GetJobInfo(name string) (string, error) {
+	if info, ok := db.infos[name]; ok {
+		return info, nil
+	}
+	return "", errors.New("job not found")
+}
+
+func (db *lagHandlerTestDB) GetProgress(name string) (string, error) {
+	if progress, ok := db.progresses[name]; ok {
+		return progress, nil
+	}
+	return "", errors.New("progress not found")
+}
+
+type lagHandlerTestFeRPC struct {
+	rpc.IFeRpc
+	fn func(spec *base.Spec, commitSeq int64) (*frontendservice.TGetBinlogLagResult_, error)
+}
+
+func (fe *lagHandlerTestFeRPC) GetBinlogLag(spec *base.Spec, commitSeq int64) (*frontendservice.TGetBinlogLagResult_, error) {
+	return fe.fn(spec, commitSeq)
+}
+
+type lagHandlerTestRPCFactory struct {
+	fe rpc.IFeRpc
+}
+
+func (f *lagHandlerTestRPCFactory) NewFeRpc(*base.Spec) (rpc.IFeRpc, error) { return f.fe, nil }
+func (f *lagHandlerTestRPCFactory) NewBeRpc(*base.Backend) (rpc.IBeRpc, error) {
+	return nil, errors.New("unused")
+}
+
+func TestGetLagUsesPrevCommitSeqAndClampsCaughtUpInterval(t *testing.T) {
+	src := base.Spec{
+		Frontend: base.Frontend{Host: "fe-src", Port: "9030", ThriftPort: "9020"},
+		Database: "db1",
+		Table:    "t1",
+	}
+	jobJSON, err := json.Marshal(&ccr.Job{Name: "job1", State: ccr.JobRunning, SyncType: ccr.TableSync, Src: src})
+	require.NoError(t, err)
+
+	db := &lagHandlerTestDB{
+		jobs:       []string{"job1"},
+		infos:      map[string]string{"job1": string(jobJSON)},
+		progresses: map[string]string{},
+	}
+
+	var queriedSeqs []int64
+	var mockResp *frontendservice.TGetBinlogLagResult_
+	fe := &lagHandlerTestFeRPC{fn: func(_ *base.Spec, commitSeq int64) (*frontendservice.TGetBinlogLagResult_, error) {
+		queriedSeqs = append(queriedSeqs, commitSeq)
+		return mockResp, nil
+	}}
+	factory := &ccr.Factory{IRpcFactory: &lagHandlerTestRPCFactory{fe: fe}}
+	jm := ccr.NewJobManager(db, factory, "127.0.0.1:9190")
+	svc := NewHttpServer("127.0.0.1", 9190, db, jm)
+	svc.RegisterHandlers()
+
+	callGetLag := func() map[string]any {
+		resp := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/get_lag", strings.NewReader(`{"name":"job1"}`))
+		svc.mux.ServeHTTP(resp, req)
+		require.Equal(t, http.StatusOK, resp.Code)
+		var out map[string]any
+		require.NoError(t, json.NewDecoder(resp.Body).Decode(&out))
+		require.Equal(t, true, out["success"])
+		return out
+	}
+
+	int64Ptr := func(v int64) *int64 { return &v }
+
+	// Case 1: In-flight last binlog (PrevCommitSeq=101, CommitSeq=102).
+	// /get_lag must pass 101 to FE and compute positive time_interval_secs when timestamps are valid.
+	progInFlight, err := json.Marshal(&ccr.JobProgress{PrevCommitSeq: 101, CommitSeq: 102, SubSyncState: ccr.IngestBinlog})
+	require.NoError(t, err)
+	db.progresses["job1"] = string(progInFlight)
+	mockResp = &frontendservice.TGetBinlogLagResult_{
+		Status:               &tstatus.TStatus{StatusCode: tstatus.TStatusCode_OK},
+		Lag:                  int64Ptr(1),
+		FirstCommitSeq:       int64Ptr(90),
+		LastCommitSeq:        int64Ptr(102),
+		NextCommitSeq:        int64Ptr(102),
+		FirstBinlogTimestamp: int64Ptr(1735000000000),
+		NextBinlogTimestamp:  int64Ptr(1735000000000),
+		LastBinlogTimestamp:  int64Ptr(1735000005000),
+	}
+	out := callGetLag()
+	require.Equal(t, []int64{101}, queriedSeqs)
+	require.Equal(t, float64(1), out["lag"])
+	require.Equal(t, float64(5), out["time_interval_secs"])
+
+	// Case 2: Caught up (PrevCommitSeq=102, CommitSeq=102) with FE returning
+	// lag=0, next_binlog_timestamp=0 (placeholder) and a valid last_binlog_timestamp.
+	progDone, err := json.Marshal(&ccr.JobProgress{PrevCommitSeq: 102, CommitSeq: 102, SubSyncState: ccr.Done})
+	require.NoError(t, err)
+	db.progresses["job1"] = string(progDone)
+	mockResp = &frontendservice.TGetBinlogLagResult_{
+		Status:               &tstatus.TStatus{StatusCode: tstatus.TStatusCode_OK},
+		Lag:                  int64Ptr(0),
+		FirstCommitSeq:       int64Ptr(90),
+		LastCommitSeq:        int64Ptr(102),
+		NextCommitSeq:        int64Ptr(0),
+		FirstBinlogTimestamp: int64Ptr(1735000000000),
+		NextBinlogTimestamp:  int64Ptr(0),
+		LastBinlogTimestamp:  int64Ptr(1735000005000),
+	}
+	out = callGetLag()
+	require.Equal(t, []int64{101, 102}, queriedSeqs)
+	require.Equal(t, float64(0), out["lag"])
+	require.Equal(t, float64(0), out["time_interval_secs"])
+	require.Equal(t, "1970-01-01 08:00:00", out["next_binlog_timestamp"])
+
+	// Case 3: Caught up with FE returning next_binlog_timestamp=-1 (placeholder).
+	mockResp.NextBinlogTimestamp = int64Ptr(-1)
+	out = callGetLag()
+	require.Equal(t, float64(0), out["lag"])
+	require.Equal(t, float64(0), out["time_interval_secs"])
+	require.Equal(t, "1970-01-01 08:00:00", out["next_binlog_timestamp"])
+
+	// Case 4: Positive lag but placeholder next_binlog_timestamp=0 must not produce huge epoch difference.
+	mockResp.Lag = int64Ptr(2)
+	mockResp.NextBinlogTimestamp = int64Ptr(0)
+	out = callGetLag()
+	require.Equal(t, float64(2), out["lag"])
+	require.Equal(t, float64(0), out["time_interval_secs"])
+}
+
+func TestViewUsesPrevCommitSeq(t *testing.T) {
+	src := base.Spec{
+		Frontend: base.Frontend{Host: "fe-src", Port: "9030", ThriftPort: "9020"},
+		Database: "db1",
+		Table:    "t1",
+	}
+	jobJSON, err := json.Marshal(&ccr.Job{Name: "job_view", State: ccr.JobRunning, SyncType: ccr.TableSync, Src: src})
+	require.NoError(t, err)
+	progJSON, err := json.Marshal(&ccr.JobProgress{
+		SyncState:     ccr.TableIncrementalSync,
+		SubSyncState:  ccr.IngestBinlog,
+		PrevCommitSeq: 101,
+		CommitSeq:     102,
+	})
+	require.NoError(t, err)
+
+	db := &lagHandlerTestDB{
+		jobs:       []string{"job_view"},
+		infos:      map[string]string{"job_view": string(jobJSON)},
+		progresses: map[string]string{"job_view": string(progJSON)},
+	}
+
+	var queriedSeq int64 = -1
+	firstTs := int64(1735000000000)
+	lastTs := int64(1735000005000)
+	fe := &lagHandlerTestFeRPC{fn: func(_ *base.Spec, commitSeq int64) (*frontendservice.TGetBinlogLagResult_, error) {
+		queriedSeq = commitSeq
+		lag := int64(102 - commitSeq)
+		fTs, lTs := firstTs, lastTs
+		return &frontendservice.TGetBinlogLagResult_{
+			Status:               &tstatus.TStatus{StatusCode: tstatus.TStatusCode_OK},
+			Lag:                  &lag,
+			FirstBinlogTimestamp: &fTs,
+			LastBinlogTimestamp:  &lTs,
+		}, nil
+	}}
+	factory := &ccr.Factory{IRpcFactory: &lagHandlerTestRPCFactory{fe: fe}}
+	jm := ccr.NewJobManager(db, factory, "127.0.0.1:9190")
+	svc := NewHttpServer("127.0.0.1", 9190, db, jm)
+	svc.RegisterHandlers()
+
+	resp := httptest.NewRecorder()
+	svc.mux.ServeHTTP(resp, httptest.NewRequest(http.MethodGet, "/view?type=raw", nil))
+	require.Equal(t, http.StatusOK, resp.Code)
+	require.Equal(t, int64(101), queriedSeq)
+	lines := strings.Split(strings.TrimSpace(resp.Body.String()), "\n")
+	require.Len(t, lines, 2)
+	cols := strings.Split(lines[1], "\t")
+	require.Equal(t, "job_view", cols[0])
+	require.Equal(t, "1", cols[2])
+
+	// Placeholder timestamp 0 must clamp lag(secs) to 0 instead of subtracting epoch.
+	firstTs = 0
+	resp = httptest.NewRecorder()
+	svc.mux.ServeHTTP(resp, httptest.NewRequest(http.MethodGet, "/view?type=raw", nil))
+	require.Equal(t, http.StatusOK, resp.Code)
+	lines = strings.Split(strings.TrimSpace(resp.Body.String()), "\n")
+	require.Len(t, lines, 2)
+	cols = strings.Split(lines[1], "\t")
+	require.Equal(t, "0", cols[3])
 }

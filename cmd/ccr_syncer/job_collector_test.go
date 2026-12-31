@@ -24,6 +24,7 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/prometheus/common/expfmt"
 	"github.com/selectdb/ccr_syncer/pkg/ccr"
@@ -96,7 +97,7 @@ func TestJobCollectorUpdateMetrics(t *testing.T) {
 					require.NoError(t, err)
 					db := &jobCollectorTestDB{jobName: jobName, jobInfo: string(jobJSON)}
 					collector := NewJobCollector(db, "syncer", &ccr.Factory{IRpcFactory: rpcFactory})
-					progress := &ccr.JobProgress{CommitSeq: 100}
+					progress := &ccr.JobProgress{PrevCommitSeq: 100, CommitSeq: 100}
 					setProgress := func(state ccr.SyncState, subState ccr.SubSyncState) {
 						progress.SyncState = state
 						progress.SubSyncState = subState
@@ -108,7 +109,7 @@ func TestJobCollectorUpdateMetrics(t *testing.T) {
 					if existingMetrics {
 						setProgress(ccr.TableIncrementalSync, ccr.Done)
 						rpcFactory.EXPECT().NewFeRpc(gomock.Eq(&src)).Return(lagRPC, nil)
-						feRPC.EXPECT().GetBinlogLag(gomock.Eq(&src), progress.CommitSeq).
+						feRPC.EXPECT().GetBinlogLag(gomock.Eq(&src), progress.PrevCommitSeq).
 							Return(jobCollectorLagResponse(23, 7000), nil)
 						require.NoError(t, collector.updateMetrics())
 						require.Equal(t, map[string]float64{
@@ -135,7 +136,7 @@ func TestJobCollectorUpdateMetrics(t *testing.T) {
 								}
 							}
 						}
-						feRPC.EXPECT().GetBinlogLag(gomock.Eq(&src), progress.CommitSeq).
+						feRPC.EXPECT().GetBinlogLag(gomock.Eq(&src), progress.PrevCommitSeq).
 							Return(response, tc.rpcErr)
 					}
 					require.NoError(t, collector.updateMetrics())
@@ -229,6 +230,40 @@ func (fe *lagTestFeRPC) GetBinlogLag(spec *base.Spec, _ int64) (*frontendservice
 	return nil, errors.New("lag RPC failed")
 }
 
+type multiJobProgressDB struct {
+	storage.DB
+	jobs       []string
+	infos      map[string]string
+	progresses map[string]string
+}
+
+func (db *multiJobProgressDB) GetStampAndJobs(string) (int64, []string, error) {
+	return 0, db.jobs, nil
+}
+
+func (db *multiJobProgressDB) GetJobInfo(name string) (string, error) {
+	if info, ok := db.infos[name]; ok {
+		return info, nil
+	}
+	return "", errors.New("job info not found")
+}
+
+func (db *multiJobProgressDB) GetProgress(name string) (string, error) {
+	if progress, ok := db.progresses[name]; ok {
+		return progress, nil
+	}
+	return "", errors.New("job progress not found")
+}
+
+type callbackFeRPC struct {
+	rpc.IFeRpc
+	fn func(spec *base.Spec, commitSeq int64) (*frontendservice.TGetBinlogLagResult_, error)
+}
+
+func (fe *callbackFeRPC) GetBinlogLag(spec *base.Spec, commitSeq int64) (*frontendservice.TGetBinlogLagResult_, error) {
+	return fe.fn(spec, commitSeq)
+}
+
 type lagTestRPCFactory struct{ fe rpc.IFeRpc }
 
 func (f *lagTestRPCFactory) NewFeRpc(*base.Spec) (rpc.IFeRpc, error) { return f.fe, nil }
@@ -293,4 +328,258 @@ func TestJobCollectorCleansStalePrometheusMetricsAndHandlesNilStatus(t *testing.
 	db.listErr = errors.New("meta db down")
 	require.Error(t, collector.updateMetrics())
 	require.Equal(t, float64(3), jobCollectorMetrics(t, prefix+"keep")["ccr_job_running_lag_total"])
+}
+
+func TestJobCollectorUsesPrevCommitSeqForLagQuery(t *testing.T) {
+	jobName := fmt.Sprintf("prev_seq_job_%d", atomic.AddUint64(&jobCollectorTestSequence, 1))
+	src := base.Spec{Frontend: base.Frontend{Host: "fe-1", Port: "9030", ThriftPort: "9020"}, Database: "db1", Table: "t1", TableId: 10}
+	jobJSON, err := json.Marshal(&ccr.Job{Name: jobName, Id: "job-id-1", State: ccr.JobRunning, Src: src})
+	require.NoError(t, err)
+
+	db := &multiJobProgressDB{
+		jobs:       []string{jobName},
+		infos:      map[string]string{jobName: string(jobJSON)},
+		progresses: map[string]string{},
+	}
+
+	var queriedSeqs []int64
+	const latestSeq = int64(102)
+	var nextTsOverride, lastTsOverride int64
+	fe := &callbackFeRPC{fn: func(_ *base.Spec, prevSeq int64) (*frontendservice.TGetBinlogLagResult_, error) {
+		queriedSeqs = append(queriedSeqs, prevSeq)
+		lag := latestSeq - prevSeq
+		if lag < 0 {
+			lag = 0
+		}
+		var nextSeq int64
+		if lag > 0 {
+			nextSeq = prevSeq + 1
+		}
+		nextTs := nextTsOverride
+		lastTs := lastTsOverride
+		return &frontendservice.TGetBinlogLagResult_{
+			Status:              &tstatus.TStatus{StatusCode: tstatus.TStatusCode_OK},
+			Lag:                 &lag,
+			NextCommitSeq:       &nextSeq,
+			NextBinlogTimestamp: &nextTs,
+			LastBinlogTimestamp: &lastTs,
+		}, nil
+	}}
+
+	collector := NewJobCollector(db, "syncer", &ccr.Factory{IRpcFactory: &lagTestRPCFactory{fe: fe}})
+
+	// 1. In-flight last binlog: PrevCommitSeq=101, CommitSeq=102 -> FE must be queried with 101 (lag=1).
+	inFlight, err := json.Marshal(&ccr.JobProgress{
+		SyncState:     ccr.TableIncrementalSync,
+		SubSyncState:  ccr.IngestBinlog,
+		PrevCommitSeq: 101,
+		CommitSeq:     102,
+		SyncId:        1001,
+	})
+	require.NoError(t, err)
+	db.progresses[jobName] = string(inFlight)
+	nextTsOverride, lastTsOverride = 1735000000000, 1735000005000
+	require.NoError(t, collector.updateMetrics())
+	require.Equal(t, []int64{101}, queriedSeqs)
+	require.Equal(t, float64(1), jobCollectorMetrics(t, jobName)["ccr_job_running_lag_total"])
+	require.Equal(t, float64(5), jobCollectorMetrics(t, jobName)["ccr_job_running_lag_seconds"])
+
+	// 2. After commit Done(): PrevCommitSeq=102, CommitSeq=102 -> FE queried with 102 (lag=0).
+	// Also verify next_binlog_timestamp=0 placeholder yields lag_seconds=0 even when last_binlog_timestamp > 0.
+	doneProg, err := json.Marshal(&ccr.JobProgress{
+		SyncState:     ccr.TableIncrementalSync,
+		SubSyncState:  ccr.Done,
+		PrevCommitSeq: 102,
+		CommitSeq:     102,
+		SyncId:        1001,
+	})
+	require.NoError(t, err)
+	db.progresses[jobName] = string(doneProg)
+	nextTsOverride, lastTsOverride = 0, 1735000005000
+	require.NoError(t, collector.updateMetrics())
+	require.Equal(t, []int64{101, 102}, queriedSeqs)
+	require.Equal(t, float64(0), jobCollectorMetrics(t, jobName)["ccr_job_running_lag_total"])
+	require.Equal(t, float64(0), jobCollectorMetrics(t, jobName)["ccr_job_running_lag_seconds"])
+
+	// 3. Newly created job in initial full sync (PrevCommitSeq=0, CommitSeq=50) -> queried with 0.
+	// Also verify lag > 0 with placeholder next_binlog_timestamp=0 clamps lag_seconds to 0.
+	initProg, err := json.Marshal(&ccr.JobProgress{
+		SyncState:     ccr.TableFullSync,
+		SubSyncState:  ccr.PersistRestoreInfo,
+		PrevCommitSeq: 0,
+		CommitSeq:     50,
+		SyncId:        1001,
+	})
+	require.NoError(t, err)
+	db.progresses[jobName] = string(initProg)
+	nextTsOverride, lastTsOverride = 0, 1735000005000
+	require.NoError(t, collector.updateMetrics())
+	require.Equal(t, []int64{101, 102, 0}, queriedSeqs)
+	require.Equal(t, float64(0), jobCollectorMetrics(t, jobName)["ccr_job_running_lag_seconds"])
+}
+
+func TestJobCollectorBoundedConcurrencyAndSlowJobIsolation(t *testing.T) {
+	prefix := fmt.Sprintf("concurrent_collect_%d_", atomic.AddUint64(&jobCollectorTestSequence, 1))
+	const totalJobs = 6
+	const maxWorkers = 3
+
+	progressBytes, err := json.Marshal(&ccr.JobProgress{
+		SyncState:     ccr.TableIncrementalSync,
+		SubSyncState:  ccr.Done,
+		PrevCommitSeq: 50,
+		CommitSeq:     50,
+		SyncId:        100,
+	})
+	require.NoError(t, err)
+
+	db := &multiJobProgressDB{
+		jobs:       make([]string, 0, totalJobs),
+		infos:      make(map[string]string, totalJobs),
+		progresses: make(map[string]string, totalJobs),
+	}
+	for i := 0; i < totalJobs; i++ {
+		table := fmt.Sprintf("t%d", i)
+		if i == 0 {
+			table = "slow"
+		}
+		name := prefix + table
+		info, err := json.Marshal(&ccr.Job{
+			Name:  name,
+			State: ccr.JobRunning,
+			Src:   base.Spec{Frontend: base.Frontend{Host: "fe"}, Database: "db", Table: table},
+		})
+		require.NoError(t, err)
+		db.jobs = append(db.jobs, name)
+		db.infos[name] = string(info)
+		db.progresses[name] = string(progressBytes)
+	}
+
+	slowStarted := make(chan struct{})
+	releaseSlow := make(chan struct{})
+	fastDone := make(chan string, totalJobs)
+	var inFlight int32
+	var peakInFlight int32
+
+	fe := &callbackFeRPC{fn: func(spec *base.Spec, _ int64) (*frontendservice.TGetBinlogLagResult_, error) {
+		cur := atomic.AddInt32(&inFlight, 1)
+		for {
+			prev := atomic.LoadInt32(&peakInFlight)
+			if cur <= prev || atomic.CompareAndSwapInt32(&peakInFlight, prev, cur) {
+				break
+			}
+		}
+		defer atomic.AddInt32(&inFlight, -1)
+
+		if spec.Table == "slow" {
+			close(slowStarted)
+			<-releaseSlow
+			return jobCollectorLagResponse(9, 2000), nil
+		}
+		time.Sleep(15 * time.Millisecond)
+		fastDone <- spec.Table
+		return jobCollectorLagResponse(1, 1000), nil
+	}}
+
+	collector := NewJobCollector(db, "syncer", &ccr.Factory{IRpcFactory: &lagTestRPCFactory{fe: fe}})
+	collector.maxConcurrency = maxWorkers
+
+	roundDone := make(chan error, 1)
+	go func() {
+		roundDone <- collector.updateMetrics()
+	}()
+
+	select {
+	case <-slowStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("slow job did not start")
+	}
+
+	for i := 0; i < totalJobs-1; i++ {
+		select {
+		case <-fastDone:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("fast jobs blocked behind slow job: only %d/%d finished", i, totalJobs-1)
+		}
+	}
+
+	close(releaseSlow)
+	select {
+	case err := <-roundDone:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("updateMetrics did not complete after releasing slow job")
+	}
+
+	require.Greater(t, atomic.LoadInt32(&peakInFlight), int32(1))
+	require.LessOrEqual(t, atomic.LoadInt32(&peakInFlight), int32(maxWorkers))
+	require.Equal(t, float64(9), jobCollectorMetrics(t, prefix+"slow")["ccr_job_running_lag_total"])
+}
+
+func TestJobCollectorStopInterruptsQueuedWorkers(t *testing.T) {
+	prefix := fmt.Sprintf("stop_interrupt_%d_", atomic.AddUint64(&jobCollectorTestSequence, 1))
+	progressBytes, err := json.Marshal(&ccr.JobProgress{
+		SyncState:     ccr.TableIncrementalSync,
+		SubSyncState:  ccr.Done,
+		PrevCommitSeq: 10,
+		CommitSeq:     10,
+		SyncId:        100,
+	})
+	require.NoError(t, err)
+
+	db := &multiJobProgressDB{
+		jobs:       make([]string, 0, 5),
+		infos:      make(map[string]string, 5),
+		progresses: make(map[string]string, 5),
+	}
+	for i := 0; i < 5; i++ {
+		name := fmt.Sprintf("%sjob_%d", prefix, i)
+		info, err := json.Marshal(&ccr.Job{
+			Name:  name,
+			State: ccr.JobRunning,
+			Src:   base.Spec{Frontend: base.Frontend{Host: "fe"}, Database: "db", Table: fmt.Sprintf("t%d", i)},
+		})
+		require.NoError(t, err)
+		db.jobs = append(db.jobs, name)
+		db.infos[name] = string(info)
+		db.progresses[name] = string(progressBytes)
+	}
+
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var rpcCalls int32
+	fe := &callbackFeRPC{fn: func(*base.Spec, int64) (*frontendservice.TGetBinlogLagResult_, error) {
+		if atomic.AddInt32(&rpcCalls, 1) == 1 {
+			close(firstStarted)
+			<-releaseFirst
+		}
+		return jobCollectorLagResponse(1, 1000), nil
+	}}
+
+	collector := NewJobCollector(db, "syncer", &ccr.Factory{IRpcFactory: &lagTestRPCFactory{fe: fe}})
+	collector.maxConcurrency = 1
+
+	done := make(chan error, 1)
+	go func() {
+		done <- collector.updateMetrics()
+	}()
+
+	select {
+	case <-firstStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first job did not start")
+	}
+
+	collector.Stop()
+	// Repeated Stop must be idempotent.
+	collector.Stop()
+	close(releaseFirst)
+
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("updateMetrics did not return after Stop")
+	}
+
+	require.Equal(t, int32(1), atomic.LoadInt32(&rpcCalls), "queued jobs must not start after Stop")
 }
