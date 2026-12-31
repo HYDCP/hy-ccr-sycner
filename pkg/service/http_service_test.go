@@ -568,14 +568,24 @@ func TestViewUsesPrevCommitSeq(t *testing.T) {
 
 func TestJobLagsHandlerIsolatesRecreatedSameNameJob(t *testing.T) {
 	oldJob := &ccr.Job{
-		Name: "recreated",
-		Id:   "old-id",
-		Src:  base.Spec{Frontend: base.Frontend{Host: "fe-old"}, Database: "db_old", Table: "t_old", TableId: 10},
+		Name:       "recreated",
+		Id:         "old-id",
+		InstanceId: "inst-old",
+		Src:        base.Spec{Frontend: base.Frontend{Host: "fe-old"}, Database: "db_old", Table: "t_old", TableId: 10},
 	}
-	newJob := &ccr.Job{
-		Name: "recreated",
-		Id:   "new-id",
-		Src:  base.Spec{Frontend: base.Frontend{Host: "fe-new"}, Database: "db_new", Table: "t_new", TableId: 20},
+	newDiffSrcJob := &ccr.Job{
+		Name:       "recreated",
+		Id:         "new-id",
+		InstanceId: "inst-new",
+		Src:        base.Spec{Frontend: base.Frontend{Host: "fe-new"}, Database: "db_new", Table: "t_new", TableId: 20},
+	}
+	// Same source and even same InstanceId, but newly created before Job.Run
+	// initializes rawStatus.syncId (LagSyncId() == 0).
+	newSameSrcUninitJob := &ccr.Job{
+		Name:       "recreated",
+		Id:         "old-id",
+		InstanceId: "inst-old",
+		Src:        oldJob.Src,
 	}
 
 	jm := ccr.NewJobManager(nil, nil, "test-syncer")
@@ -598,26 +608,37 @@ func TestJobLagsHandlerIsolatesRecreatedSameNameJob(t *testing.T) {
 
 	svc := NewHttpServer("127.0.0.1", 9190, nil, jm)
 	svc.RegisterHandlers()
-	svc.jobLagsJobs = func() []*ccr.Job { return []*ccr.Job{newJob} }
 
-	resp := httptest.NewRecorder()
-	svc.mux.ServeHTTP(resp, httptest.NewRequest(http.MethodGet, "/job_lags", nil))
-	require.Equal(t, http.StatusOK, resp.Code)
+	for _, tc := range []struct {
+		name string
+		job  *ccr.Job
+	}{
+		{name: "different_source", job: newDiffSrcJob},
+		{name: "same_source_uninitialized_sync_id", job: newSameSrcUninitJob},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc.jobLagsJobs = func() []*ccr.Job { return []*ccr.Job{tc.job} }
 
-	var body map[string]any
-	require.NoError(t, json.NewDecoder(resp.Body).Decode(&body))
-	jobs := body["jobs"].([]any)
-	require.Len(t, jobs, 1)
-	entry := jobs[0].(map[string]any)
-	require.Equal(t, "recreated", entry["name"])
-	require.Nil(t, entry["lag"])
-	require.Nil(t, entry["commit_seq"])
-	require.Nil(t, entry["computed_at"])
-	require.Nil(t, entry["next_binlog_timestamp_ms"])
-	_, hasNext := entry["next_commit_seq"]
-	_, hasLastTs := entry["last_binlog_timestamp_ms"]
-	_, hasLagErr := entry["lag_error"]
-	require.False(t, hasNext)
-	require.False(t, hasLastTs)
-	require.False(t, hasLagErr)
+			resp := httptest.NewRecorder()
+			svc.mux.ServeHTTP(resp, httptest.NewRequest(http.MethodGet, "/job_lags", nil))
+			require.Equal(t, http.StatusOK, resp.Code)
+
+			var body map[string]any
+			require.NoError(t, json.NewDecoder(resp.Body).Decode(&body))
+			jobs := body["jobs"].([]any)
+			require.Len(t, jobs, 1)
+			entry := jobs[0].(map[string]any)
+			require.Equal(t, "recreated", entry["name"])
+			require.Nil(t, entry["lag"])
+			require.Nil(t, entry["commit_seq"])
+			require.Nil(t, entry["computed_at"])
+			require.Nil(t, entry["next_binlog_timestamp_ms"])
+			_, hasNext := entry["next_commit_seq"]
+			_, hasLastTs := entry["last_binlog_timestamp_ms"]
+			_, hasLagErr := entry["lag_error"]
+			require.False(t, hasNext)
+			require.False(t, hasLastTs)
+			require.False(t, hasLagErr)
+		})
+	}
 }

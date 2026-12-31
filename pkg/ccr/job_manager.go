@@ -44,18 +44,24 @@ type JobManager struct {
 	wg       sync.WaitGroup
 
 	// Lock-free copies for the monitoring endpoints, see job_lags.go.
-	jobsView    atomic.Pointer[[]*Job]
-	lagSnapshot atomic.Pointer[JobLagSnapshot]
+	jobsView       atomic.Pointer[[]*Job]
+	lagSnapshot    atomic.Pointer[JobLagSnapshot]
+	lagMu          sync.Mutex
+	lagMutationGen atomic.Uint64
+	jobMutationGen map[string]uint64
 }
 
 func NewJobManager(db storage.DB, factory *Factory, hostInfo string) *JobManager {
-	return &JobManager{
-		db:       db,
-		jobs:     make(map[string]*Job),
-		factory:  factory,
-		hostInfo: hostInfo,
-		stop:     make(chan struct{}),
+	jm := &JobManager{
+		db:             db,
+		jobs:           make(map[string]*Job),
+		factory:        factory,
+		hostInfo:       hostInfo,
+		stop:           make(chan struct{}),
+		jobMutationGen: make(map[string]uint64),
 	}
+	jm.lagMutationGen.Store(1)
+	return jm
 }
 
 func (jm *JobManager) GetFactory() *Factory {
@@ -86,6 +92,10 @@ func (jm *JobManager) AddJob(job *Job) error {
 	// Step 2: check job first run, mostly for dest/src fe db/table info
 	if err := job.FirstRun(); err != nil {
 		return err
+	}
+
+	if job.InstanceId == "" {
+		job.InstanceId = newJobInstanceId()
 	}
 
 	// Step 3: add job info to db

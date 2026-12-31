@@ -727,4 +727,212 @@ func TestJobCollectorSameNameRecreatedJobDoesNotInheritStaleLag(t *testing.T) {
 	require.Zero(t, noProgressFail.ComputedAt)
 	require.Zero(t, noProgressFail.Lag)
 	require.Contains(t, noProgressFail.Error, "job progress not found")
+
+	// Round 5: same-source recreation while progress is not yet written
+	// (same fingerprint, res.syncId == 0) must NOT inherit previous instance's lag.
+	db.infos[jobName] = string(oldJobJSON)
+	db.progresses[jobName] = string(oldProgressJSON)
+	fe.fn = func(*base.Spec, int64) (*frontendservice.TGetBinlogLagResult_, error) {
+		return jobCollectorLagResponse(18, 2000), nil
+	}
+	require.NoError(t, collector.updateMetrics())
+	require.Equal(t, int64(18), published[6].Jobs[jobName].Lag)
+	require.Equal(t, int64(1000), published[6].Jobs[jobName].SyncId)
+
+	delete(db.progresses, jobName)
+	require.NoError(t, collector.updateMetrics())
+	sameSrcNoProgressFail := published[7].Jobs[jobName]
+	require.Zero(t, sameSrcNoProgressFail.ComputedAt)
+	require.Zero(t, sameSrcNoProgressFail.Lag)
+	require.Zero(t, sameSrcNoProgressFail.CommitSeq)
+	require.Zero(t, sameSrcNoProgressFail.NextCommitSeq)
+	require.Contains(t, sameSrcNoProgressFail.Error, "job progress not found")
+
+	// Round 6: same-source recreation within the same second (colliding SyncId=1000)
+	// with a new InstanceId must NOT inherit previous instance's lag.
+	oldInstJSON, err := json.Marshal(&ccr.Job{Name: jobName, Id: "old-id", InstanceId: "inst-1", State: ccr.JobRunning, Src: oldSrc})
+	require.NoError(t, err)
+	newInstJSON, err := json.Marshal(&ccr.Job{Name: jobName, Id: "old-id", InstanceId: "inst-2", State: ccr.JobRunning, Src: oldSrc})
+	require.NoError(t, err)
+	db.infos[jobName] = string(oldInstJSON)
+	db.progresses[jobName] = string(oldProgressJSON)
+	require.NoError(t, collector.updateMetrics())
+	require.Equal(t, int64(18), published[8].Jobs[jobName].Lag)
+
+	db.infos[jobName] = string(newInstJSON)
+	fe.fn = func(*base.Spec, int64) (*frontendservice.TGetBinlogLagResult_, error) {
+		return nil, errors.New("same-second recreated lag failed")
+	}
+	require.NoError(t, collector.updateMetrics())
+	sameSecFail := published[9].Jobs[jobName]
+	require.Zero(t, sameSecFail.ComputedAt)
+	require.Zero(t, sameSecFail.Lag)
+	require.Zero(t, sameSecFail.CommitSeq)
+	require.Contains(t, sameSecFail.Error, "same-second recreated lag failed")
+}
+
+func TestJobCollectorStopInterruptsQueuedWorkers(t *testing.T) {
+	prefix := fmt.Sprintf("stop_interrupt_%d_", atomic.AddUint64(&jobCollectorTestSequence, 1))
+	progressBytes, err := json.Marshal(&ccr.JobProgress{
+		SyncState:     ccr.TableIncrementalSync,
+		SubSyncState:  ccr.Done,
+		PrevCommitSeq: 10,
+		CommitSeq:     10,
+		SyncId:        100,
+	})
+	require.NoError(t, err)
+
+	db := &multiJobProgressDB{
+		jobs:       make([]string, 0, 5),
+		infos:      make(map[string]string, 5),
+		progresses: make(map[string]string, 5),
+	}
+	for i := 0; i < 5; i++ {
+		name := fmt.Sprintf("%sjob_%d", prefix, i)
+		info, err := json.Marshal(&ccr.Job{
+			Name:  name,
+			State: ccr.JobRunning,
+			Src:   base.Spec{Frontend: base.Frontend{Host: "fe"}, Database: "db", Table: fmt.Sprintf("t%d", i)},
+		})
+		require.NoError(t, err)
+		db.jobs = append(db.jobs, name)
+		db.infos[name] = string(info)
+		db.progresses[name] = string(progressBytes)
+	}
+
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var rpcCalls int32
+	fe := &callbackFeRPC{fn: func(*base.Spec, int64) (*frontendservice.TGetBinlogLagResult_, error) {
+		if atomic.AddInt32(&rpcCalls, 1) == 1 {
+			close(firstStarted)
+			<-releaseFirst
+		}
+		return jobCollectorLagResponse(1, 1000), nil
+	}}
+
+	published := false
+	collector := NewJobCollector(db, "syncer", &ccr.Factory{IRpcFactory: &lagTestRPCFactory{fe: fe}},
+		func(*ccr.JobLagSnapshot) { published = true })
+	collector.maxConcurrency = 1
+
+	done := make(chan error, 1)
+	go func() {
+		done <- collector.updateMetrics()
+	}()
+
+	select {
+	case <-firstStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first job did not start")
+	}
+
+	collector.Stop()
+	// Repeated Stop must be idempotent.
+	collector.Stop()
+	close(releaseFirst)
+
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("updateMetrics did not return after Stop")
+	}
+
+	require.Equal(t, int32(1), atomic.LoadInt32(&rpcCalls), "queued jobs must not start after Stop")
+	require.False(t, published, "partial snapshot must not be published after Stop")
+}
+
+func TestJobCollectorInFlightRoundDoesNotResurrectEvictedJobLag(t *testing.T) {
+	prefix := fmt.Sprintf("inflight_evict_%d_", atomic.AddUint64(&jobCollectorTestSequence, 1))
+	evictedName := prefix + "evicted"
+	stableName := prefix + "stable"
+
+	evictedInfo, err := json.Marshal(&ccr.Job{
+		Name:       evictedName,
+		Id:         "evicted-id",
+		InstanceId: "inst-evicted-old",
+		State:      ccr.JobRunning,
+		Src:        base.Spec{Frontend: base.Frontend{Host: "fe"}, Database: "db", Table: "evicted"},
+	})
+	require.NoError(t, err)
+	stableInfo, err := json.Marshal(&ccr.Job{
+		Name:       stableName,
+		Id:         "stable-id",
+		InstanceId: "inst-stable",
+		State:      ccr.JobRunning,
+		Src:        base.Spec{Frontend: base.Frontend{Host: "fe"}, Database: "db", Table: "stable"},
+	})
+	require.NoError(t, err)
+	progBytes, err := json.Marshal(&ccr.JobProgress{
+		SyncState:     ccr.TableIncrementalSync,
+		SubSyncState:  ccr.Done,
+		PrevCommitSeq: 80,
+		CommitSeq:     80,
+		SyncId:        1000,
+	})
+	require.NoError(t, err)
+
+	db := &multiJobProgressDB{
+		jobs: []string{evictedName, stableName},
+		infos: map[string]string{
+			evictedName: string(evictedInfo),
+			stableName:  string(stableInfo),
+		},
+		progresses: map[string]string{
+			evictedName: string(progBytes),
+			stableName:  string(progBytes),
+		},
+	}
+
+	evictedStarted := make(chan struct{})
+	releaseEvicted := make(chan struct{})
+	fe := &callbackFeRPC{fn: func(spec *base.Spec, _ int64) (*frontendservice.TGetBinlogLagResult_, error) {
+		if spec.Table == "evicted" {
+			close(evictedStarted)
+			<-releaseEvicted
+			return jobCollectorLagResponse(77, 5000), nil
+		}
+		return jobCollectorLagResponse(5, 1000), nil
+	}}
+
+	var currentGen uint64 = 10
+	var published []*ccr.JobLagSnapshot
+	collector := NewJobCollector(db, "syncer", &ccr.Factory{IRpcFactory: &lagTestRPCFactory{fe: fe}},
+		func(snapshot *ccr.JobLagSnapshot) { published = append(published, snapshot) })
+	collector.SetMutationGen(func() uint64 { return atomic.LoadUint64(&currentGen) })
+	collector.maxConcurrency = 2
+
+	roundDone := make(chan error, 1)
+	go func() {
+		roundDone <- collector.updateMetrics()
+	}()
+
+	select {
+	case <-evictedStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("evicted job lag query did not start")
+	}
+
+	// Simulate RemoveJob/AddJob advancing the mutation generation while this round is in flight.
+	atomic.StoreUint64(&currentGen, 11)
+	close(releaseEvicted)
+
+	select {
+	case err := <-roundDone:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("collector round did not finish")
+	}
+
+	require.Len(t, published, 1)
+	require.Equal(t, uint64(10), published[0].BaseGen, "in-flight snapshot must carry pre-round generation")
+
+	// Next round starts after mutation and carries the newer generation.
+	fe.fn = func(*base.Spec, int64) (*frontendservice.TGetBinlogLagResult_, error) {
+		return jobCollectorLagResponse(5, 1000), nil
+	}
+	require.NoError(t, collector.updateMetrics())
+	require.Len(t, published, 2)
+	require.Equal(t, uint64(11), published[1].BaseGen)
 }

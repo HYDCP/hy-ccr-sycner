@@ -38,7 +38,12 @@ type JobCollector struct {
 	hostInfo       string
 	factory        *ccr.Factory
 	stop           chan struct{}
+	stopOnce       sync.Once
 	maxConcurrency int
+
+	// mutationGen optionally returns the JobManager mutation generation observed
+	// before each round starts so in-flight rounds never overwrite newer evictions.
+	mutationGen func() uint64
 
 	// publishLags receives the lag snapshot of every complete round, may be nil.
 	publishLags func(*ccr.JobLagSnapshot)
@@ -73,8 +78,26 @@ func (c *JobCollector) Collect() {
 	}
 }
 
+func (c *JobCollector) SetMutationGen(fn func() uint64) {
+	c.mutationGen = fn
+}
+
 func (c *JobCollector) Stop() {
-	close(c.stop)
+	c.stopOnce.Do(func() {
+		close(c.stop)
+	})
+}
+
+func (c *JobCollector) isStopped() bool {
+	if c.stop == nil {
+		return false
+	}
+	select {
+	case <-c.stop:
+		return true
+	default:
+		return false
+	}
 }
 
 type collectedJobResult struct {
@@ -89,6 +112,15 @@ type collectedJobResult struct {
 }
 
 func (c *JobCollector) updateMetrics() error {
+	if c.isStopped() {
+		return nil
+	}
+
+	var baseGen uint64
+	if c.mutationGen != nil {
+		baseGen = c.mutationGen()
+	}
+
 	_, jobs, err := c.db.GetStampAndJobs(c.hostInfo)
 	if err != nil {
 		return xerror.Wrapf(err, xerror.Normal, "get jobs by belong_to %s failed", c.hostInfo)
@@ -117,12 +149,28 @@ func (c *JobCollector) updateMetrics() error {
 		for i := 0; i < workers; i++ {
 			go func() {
 				defer wg.Done()
-				for idx := range jobIndices {
-					results[idx] = c.collectOneJob(jobs[idx])
+				for {
+					if c.isStopped() {
+						return
+					}
+					select {
+					case <-c.stop:
+						return
+					case idx, ok := <-jobIndices:
+						if !ok {
+							return
+						}
+						results[idx] = c.collectOneJob(jobs[idx])
+					}
 				}
 			}()
 		}
 		wg.Wait()
+	}
+
+	// Do not publish a partial snapshot if stopped mid-round.
+	if c.isStopped() {
+		return nil
 	}
 
 	// Build the whole snapshot of this round, then publish it at once. A job
@@ -149,6 +197,9 @@ func (c *JobCollector) updateMetrics() error {
 
 	runningJobNum := 0
 	for _, res := range results {
+		if res.jobName == "" {
+			continue
+		}
 		if res.running {
 			runningJobNum++
 		}
@@ -179,7 +230,11 @@ func (c *JobCollector) updateMetrics() error {
 		}
 	}
 
-	c.lastLags = &ccr.JobLagSnapshot{GeneratedAt: time.Now().UnixMilli(), Jobs: lags}
+	c.lastLags = &ccr.JobLagSnapshot{
+		GeneratedAt: time.Now().UnixMilli(),
+		BaseGen:     baseGen,
+		Jobs:        lags,
+	}
 	if c.publishLags != nil {
 		c.publishLags(c.lastLags)
 	}

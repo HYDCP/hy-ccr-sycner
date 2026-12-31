@@ -48,15 +48,15 @@ type JobLag struct {
 }
 
 // JobLagFingerprint returns a stable identity fingerprint derived from a job's
-// definition (Id, source and destination endpoints/db/table) for matching lag
-// snapshots without taking any lock. Returns "" when all identity fields are
-// empty (e.g. minimal unit-test fixtures).
+// definition (Id, InstanceId, source and destination endpoints/db/table) for
+// matching lag snapshots without taking any lock. Returns "" when all identity
+// fields are empty (e.g. minimal unit-test fixtures).
 func JobLagFingerprint(job *Job) string {
 	if job == nil {
 		return ""
 	}
 	srcTableId := job.lagSrcTableId()
-	if job.Id == "" &&
+	if job.Id == "" && job.InstanceId == "" &&
 		job.Src.Host == "" && job.Src.Port == "" && job.Src.ThriftPort == "" &&
 		job.Src.Cluster == "" && job.Src.Database == "" && job.Src.DbId == 0 &&
 		job.Src.Table == "" && srcTableId == 0 &&
@@ -65,21 +65,23 @@ func JobLagFingerprint(job *Job) string {
 		job.Dest.Table == "" {
 		return ""
 	}
-	return fmt.Sprintf("id=%s|src=%s:%s:%s/%s/%s(%d)/%s(%d)|dest=%s:%s:%s/%s/%s(%d)/%s",
-		job.Id,
+	return fmt.Sprintf("id=%s|inst=%s|src=%s:%s:%s/%s/%s(%d)/%s(%d)|dest=%s:%s:%s/%s/%s(%d)/%s",
+		job.Id, job.InstanceId,
 		job.Src.Host, job.Src.Port, job.Src.ThriftPort, job.Src.Cluster, job.Src.Database, job.Src.DbId, job.Src.Table, srcTableId,
 		job.Dest.Host, job.Dest.Port, job.Dest.ThriftPort, job.Dest.Cluster, job.Dest.Database, job.Dest.DbId, job.Dest.Table)
 }
 
 // MatchesJobLagIdentity reports whether a cached JobLag entry belongs to the
-// same job instance described by fingerprint and syncId. Empty fingerprint or
-// zero syncId is treated as unspecified so minimal fixtures and partially
-// initialized jobs remain compatible.
+// same job instance described by fingerprint and syncId. When the cached entry
+// carries an identity (non-empty JobFingerprint or non-zero SyncId), the caller
+// must match it exactly; an empty fingerprint or zero syncId never acts as a
+// wildcard, so newly recreated same-name jobs without progress/syncId yet will
+// not inherit or surface a previous instance's lag.
 func MatchesJobLagIdentity(lag JobLag, fingerprint string, syncId int64) bool {
-	if lag.JobFingerprint != "" && fingerprint != "" && lag.JobFingerprint != fingerprint {
+	if lag.JobFingerprint != "" && lag.JobFingerprint != fingerprint {
 		return false
 	}
-	if lag.SyncId != 0 && syncId != 0 && lag.SyncId != syncId {
+	if lag.SyncId != 0 && lag.SyncId != syncId {
 		return false
 	}
 	return true
@@ -89,7 +91,12 @@ func MatchesJobLagIdentity(lag JobLag, fingerprint string, syncId int64) bool {
 // a whole and must not be modified afterwards.
 type JobLagSnapshot struct {
 	GeneratedAt int64 // unix ms
-	Jobs        map[string]JobLag
+	// BaseGen is the JobManager lag mutation generation observed before this
+	// collector round started (0 when not tracked, e.g. in unit-test fixtures).
+	// PublishJobLagSnapshot skips any job mutated after BaseGen so an in-flight
+	// round cannot overwrite an eviction with a previous instance's lag.
+	BaseGen uint64
+	Jobs    map[string]JobLag
 }
 
 // JobLagEntry is one job of GET /job_lags. Time fields are unix epoch
@@ -159,8 +166,50 @@ func BuildJobLagEntries(jobs []*Job, snapshot *JobLagSnapshot) []JobLagEntry {
 	return entries
 }
 
+// LagMutationGen returns the current monotonic job add/remove generation
+// (>= 1) without acquiring jm.lock, so the collector can tag each round.
+func (jm *JobManager) LagMutationGen() uint64 {
+	if gen := jm.lagMutationGen.Load(); gen > 0 {
+		return gen
+	}
+	return 1
+}
+
 // PublishJobLagSnapshot replaces the lag snapshot read by JobLagSnapshot.
+// If snapshot.BaseGen > 0, entries for jobs mutated by AddJob/RemoveJob after
+// BaseGen are omitted so an in-flight collector round cannot resurrect evicted
+// lag data for a recreated job.
 func (jm *JobManager) PublishJobLagSnapshot(snapshot *JobLagSnapshot) {
+	jm.lagMu.Lock()
+	defer jm.lagMu.Unlock()
+
+	if snapshot == nil {
+		jm.lagSnapshot.Store(nil)
+		return
+	}
+	if snapshot.BaseGen > 0 && len(jm.jobMutationGen) > 0 && len(snapshot.Jobs) > 0 {
+		hasStale := false
+		for name := range snapshot.Jobs {
+			if jm.jobMutationGen[name] > snapshot.BaseGen {
+				hasStale = true
+				break
+			}
+		}
+		if hasStale {
+			filtered := make(map[string]JobLag, len(snapshot.Jobs))
+			for name, lag := range snapshot.Jobs {
+				if jm.jobMutationGen[name] > snapshot.BaseGen {
+					continue
+				}
+				filtered[name] = lag
+			}
+			snapshot = &JobLagSnapshot{
+				GeneratedAt: snapshot.GeneratedAt,
+				BaseGen:     snapshot.BaseGen,
+				Jobs:        filtered,
+			}
+		}
+	}
 	jm.lagSnapshot.Store(snapshot)
 }
 
@@ -169,33 +218,44 @@ func (jm *JobManager) JobLagSnapshot() *JobLagSnapshot {
 	return jm.lagSnapshot.Load()
 }
 
-// evictJobLag removes jobName from the published lag snapshot using
-// copy-on-write so a recreated job with the same name never surfaces a
-// previous instance's cached lag before the collector runs again.
+// evictJobLag records a mutation generation for jobName and removes jobName
+// from the published lag snapshot using copy-on-write so a recreated job with
+// the same name never surfaces a previous instance's cached lag before the
+// collector runs a new round.
 func (jm *JobManager) evictJobLag(jobName string) {
-	for {
-		old := jm.lagSnapshot.Load()
-		if old == nil {
-			return
-		}
-		if _, ok := old.Jobs[jobName]; !ok {
-			return
-		}
-		nextJobs := make(map[string]JobLag, len(old.Jobs)-1)
-		for name, lag := range old.Jobs {
-			if name == jobName {
-				continue
-			}
-			nextJobs[name] = lag
-		}
-		next := &JobLagSnapshot{
-			GeneratedAt: old.GeneratedAt,
-			Jobs:        nextJobs,
-		}
-		if jm.lagSnapshot.CompareAndSwap(old, next) {
-			return
-		}
+	jm.lagMu.Lock()
+	defer jm.lagMu.Unlock()
+
+	cur := jm.lagMutationGen.Load()
+	if cur == 0 {
+		cur = 1
 	}
+	gen := cur + 1
+	jm.lagMutationGen.Store(gen)
+	if jm.jobMutationGen == nil {
+		jm.jobMutationGen = make(map[string]uint64)
+	}
+	jm.jobMutationGen[jobName] = gen
+
+	old := jm.lagSnapshot.Load()
+	if old == nil {
+		return
+	}
+	if _, ok := old.Jobs[jobName]; !ok {
+		return
+	}
+	nextJobs := make(map[string]JobLag, len(old.Jobs)-1)
+	for name, lag := range old.Jobs {
+		if name == jobName {
+			continue
+		}
+		nextJobs[name] = lag
+	}
+	jm.lagSnapshot.Store(&JobLagSnapshot{
+		GeneratedAt: old.GeneratedAt,
+		BaseGen:     old.BaseGen,
+		Jobs:        nextJobs,
+	})
 }
 
 // JobsView returns the jobs of this node sorted by name, without taking the
