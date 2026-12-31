@@ -108,6 +108,7 @@ type ccrResync struct {
 	TableId          int64           `json:"table_id,omitempty"`
 	DestPartitionIds []int64         `json:"dest_partition_ids,omitempty"`
 	SrcPartitionIds  map[int64]int64 `json:"src_partition_ids,omitempty"`
+	WholeTable       bool            `json:"whole_table,omitempty"`
 	FullSyncInfo     string          `json:"full_sync_info,omitempty"`
 }
 
@@ -157,6 +158,9 @@ func planCcrResync(notContinuous []int64, sources []*festruct.TCcrPartitionSourc
 // got now, the resync is retried on the next tick.
 func ccrResyncSnapshotParams(resync *ccrResync, table string,
 	partitionName func(int64) (string, error)) (*PartialSnapshotParams, error) {
+	if resync.WholeTable {
+		return &PartialSnapshotParams{TableId: resync.TableId, TableName: table, Replace: true}, nil
+	}
 	names := make([]string, 0, len(resync.DestPartitionIds))
 	seen := make(map[string]bool, len(resync.DestPartitionIds))
 	var expectedPartitionIds map[string]int64
@@ -211,6 +215,8 @@ func mergeCcrResync(a, b *ccrResync) *ccrResync {
 	case a.TableId != b.TableId:
 		return &ccrResync{FullSyncInfo: fmt.Sprintf(
 			"the partitions to sync again are of more than one source table, %d and %d", a.TableId, b.TableId)}
+	case a.WholeTable || b.WholeTable:
+		return &ccrResync{TableId: a.TableId, WholeTable: true}
 	}
 	ids := append(append([]int64(nil), a.DestPartitionIds...), b.DestPartitionIds...)
 	var srcPartitionIds map[int64]int64
@@ -276,6 +282,47 @@ func (j *Job) planCcrUnknownResultResync(commitSeq, txnId int64, why string, tol
 			"sync because %s", txnId, commitSeq, why, resync.FullSyncInfo)
 	}
 	return resync
+}
+
+// planCcrUnknownResultResyncFromTableRecords plans a conservative resync when a transaction is
+// discovered already COMMITTED/VISIBLE during BeginTransaction (before ingestBinlog builds
+// CcrSources). Only non-txn-insert partitions that carry source state tokens (matching
+// addCcrPartitionSource) trigger a resync when -resync_not_continuous_partitions is enabled.
+func (j *Job) planCcrUnknownResultResyncFromTableRecords(commitSeq, txnId int64, why string,
+	isTxnInsert bool, tableRecords []*record.TableRecord) *ccrResync {
+	if !*resyncNotContinuousPartitions || isTxnInsert {
+		return nil
+	}
+
+	var srcTableIds []int64
+	for _, tableRecord := range tableRecords {
+		if tableRecord == nil {
+			continue
+		}
+		hasToken := false
+		for _, partitionRecord := range tableRecord.PartitionRecords {
+			if partitionRecord.Stid == 0 && partitionRecord.Token != "" && partitionRecord.PrevToken != "" {
+				hasToken = true
+				break
+			}
+		}
+		if hasToken {
+			srcTableIds = append(srcTableIds, tableRecord.Id)
+		}
+	}
+	srcTableIds = sortedDistinctIds(srcTableIds)
+	if len(srcTableIds) == 0 {
+		return nil
+	}
+	if len(srcTableIds) == 1 {
+		log.Warnf("the final result of the continuity of txn %d of commit seq %d is not known, %s, planned to sync "+
+			"again whole source table %d", txnId, commitSeq, why, srcTableIds[0])
+		return &ccrResync{TableId: srcTableIds[0], WholeTable: true}
+	}
+	info := fmt.Sprintf("the partitions with ccr state tokens to sync again are of more than one source table %v", srcTableIds)
+	log.Warnf("the final result of the continuity of txn %d of commit seq %d is not known, %s, planned to full "+
+		"sync because %s", txnId, commitSeq, why, info)
+	return &ccrResync{FullSyncInfo: info}
 }
 
 // planCcrCommitResync plans the resync of a transaction the commit of which was answered, and it is visible now: the

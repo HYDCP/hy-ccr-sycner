@@ -529,6 +529,7 @@ func (j *Job) executeRollbackPipeline() error {
 		i++
 	}
 	j.progress.NextSubCheckpoint(Done, nil)
+	j.progress.InMemoryData = nil
 	return nil
 }
 
@@ -786,41 +787,46 @@ func (j *Job) beginTxn(ctx *TxnContext) error {
 	}
 	log.Tracef("begin txn resp: %v", beginTxnResp)
 
+	handleAlreadyCommitted := func(existingTxnId int64, reason string) error {
+		data := j.progress.InMemoryData.(*PipelineInMemoryData)
+		if len(data.RunningTxnList) > 0 {
+			return xerror.Errorf(xerror.Normal,
+				"label [%s] for commit seq %d already committed/visible while earlier pipeline txns are still running",
+				label, ctx.CommitSeq)
+		}
+		if existingTxnId > 0 {
+			ctx.TxnId = existingTxnId
+		} else {
+			ctx.TxnId = -1
+		}
+		j.applyTxn(ctx)
+		resync := j.planCcrUnknownResultResyncFromTableRecords(ctx.CommitSeq, ctx.TxnId,
+			reason, ctx.IsTxnInsert, ctx.TableRecords)
+		if resync != nil {
+			j.progress.CcrResync = mergeCcrResync(j.progress.CcrResync, resync)
+			j.progress.DoneSubCheckpoint(Done, nil)
+			j.progress.InMemoryData = nil
+		} else {
+			j.progress.DoneSubCheckpoint(CommitPipeline, data)
+		}
+		// Advance TxnLink so subsequent txns do not block waiting on this skipped ingest.
+		ctx.Link.Done(func() {})
+		if err := j.lockBinlog(j.progress.PrevCommitSeq); err != nil {
+			return err
+		}
+		j.updateJobStatus()
+		return errTxnAlreadyCommitted
+	}
+
 	if beginTxnResp.GetStatus().GetStatusCode() != tstatus.TStatusCode_OK {
 		if beginTxnResp.GetStatus().GetStatusCode() == tstatus.TStatusCode_LABEL_ALREADY_EXISTS {
-			existingTxnId, alreadyCommitted, resolveErr := j.resolveExistingLabelTxn(label, beginTxnResp)
+			data := j.progress.InMemoryData.(*PipelineInMemoryData)
+			existingTxnId, alreadyCommitted, resolveErr := j.handleBeginLabelAlreadyExists(destRpc, label, beginTxnResp, data.RunningTxnList)
 			if resolveErr != nil {
 				return resolveErr
 			}
 			if alreadyCommitted {
-				data := j.progress.InMemoryData.(*PipelineInMemoryData)
-				if len(data.RunningTxnList) > 0 {
-					return xerror.Errorf(xerror.Normal,
-						"label [%s] for commit seq %d already committed/visible while earlier pipeline txns are still running",
-						label, ctx.CommitSeq)
-				}
-				if existingTxnId > 0 {
-					ctx.TxnId = existingTxnId
-				} else {
-					ctx.TxnId = -1
-				}
-				j.applyTxn(ctx)
-				resync := j.planCcrUnknownResultResync(ctx.CommitSeq, ctx.TxnId,
-					"the txn label already exists as committed/visible during begin", nil,
-					ccrSourcesToCommit(ctx.IsTxnInsert, ctx.CcrSources), ctx.TableRecords)
-				if resync != nil {
-					j.progress.CcrResync = mergeCcrResync(j.progress.CcrResync, resync)
-					j.progress.DoneSubCheckpoint(Done, nil)
-				} else {
-					j.progress.DoneSubCheckpoint(CommitPipeline, data)
-				}
-				// Advance TxnLink so subsequent txns do not block waiting on this skipped ingest.
-				ctx.Link.Done(func() {})
-				if err := j.lockBinlog(j.progress.PrevCommitSeq); err != nil {
-					return err
-				}
-				j.updateJobStatus()
-				return errTxnAlreadyCommitted
+				return handleAlreadyCommitted(existingTxnId, "the txn label already exists as committed/visible during begin")
 			}
 		}
 		if isTableNotFound(beginTxnResp.GetStatus()) && j.SyncType == DBSync {
@@ -836,6 +842,15 @@ func (j *Job) beginTxn(ctx *TxnContext) error {
 	txnId := beginTxnResp.GetTxnId()
 	if isTxnInsert {
 		destStids := beginTxnResp.GetSubTxnIds()
+		if len(destStids) != len(sourceStids) {
+			alreadyCommitted, handleErr := j.handleIncompleteTxnInsertBegin(destRpc, label, txnId, len(destStids), len(sourceStids))
+			if handleErr != nil {
+				return handleErr
+			}
+			if alreadyCommitted {
+				return handleAlreadyCommitted(txnId, "the txn insert label already exists as committed/visible during begin")
+			}
+		}
 		ctx.DestStids = destStids
 		log.Infof("begin txn %d, label: %s, db: %d, destStids: %v",
 			txnId, label, beginTxnResp.GetDbId(), destStids)

@@ -21,13 +21,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
 
 	"github.com/selectdb/ccr_syncer/pkg/ccr/base"
+	"github.com/selectdb/ccr_syncer/pkg/ccr/record"
 	"github.com/selectdb/ccr_syncer/pkg/rpc"
 	bestruct "github.com/selectdb/ccr_syncer/pkg/rpc/kitex_gen/backendservice"
 	festruct "github.com/selectdb/ccr_syncer/pkg/rpc/kitex_gen/frontendservice"
@@ -72,11 +75,12 @@ type recoveryStubRPC struct {
 	gotBinlogPrev []int64
 	begunLabels   []string
 
-	rollbackFn   func(txnId int64) (*festruct.TRollbackTxnResult_, error)
-	commitFn     func(txnId int64) (*festruct.TCommitTxnResult_, error)
-	beginFn      func(label string) (*festruct.TBeginTxnResult_, error)
-	getBinlogFn  func(prev int64) (*festruct.TGetBinlogResult_, error)
-	lockBinlogFn func(commitSeq int64) (*festruct.TLockBinlogResult_, error)
+	rollbackFn       func(txnId int64) (*festruct.TRollbackTxnResult_, error)
+	commitFn         func(txnId int64) (*festruct.TCommitTxnResult_, error)
+	beginFn          func(label string) (*festruct.TBeginTxnResult_, error)
+	beginTxnInsertFn func(label string, stidNum int64) (*festruct.TBeginTxnResult_, error)
+	getBinlogFn      func(prev int64) (*festruct.TGetBinlogResult_, error)
+	lockBinlogFn     func(commitSeq int64) (*festruct.TLockBinlogResult_, error)
 }
 
 func (r *recoveryStubRPC) NewFeRpc(*base.Spec) (rpc.IFeRpc, error)    { return r, nil }
@@ -118,6 +122,28 @@ func (r *recoveryStubRPC) BeginTransaction(_ *base.Spec, label string, _ []int64
 		Status: &tstatus.TStatus{StatusCode: tstatus.TStatusCode_OK},
 		TxnId:  &txnId,
 		DbId:   &dbId,
+	}, nil
+}
+
+func (r *recoveryStubRPC) BeginTransactionForTxnInsert(_ *base.Spec, label string, _ []int64, stidNum int64) (*festruct.TBeginTxnResult_, error) {
+	r.mu.Lock()
+	r.begunLabels = append(r.begunLabels, label)
+	fn := r.beginTxnInsertFn
+	r.mu.Unlock()
+	if fn != nil {
+		return fn(label, stidNum)
+	}
+	txnId := int64(900)
+	dbId := int64(1)
+	subTxnIds := make([]int64, stidNum)
+	for i := int64(0); i < stidNum; i++ {
+		subTxnIds[i] = txnId + i
+	}
+	return &festruct.TBeginTxnResult_{
+		Status:    &tstatus.TStatus{StatusCode: tstatus.TStatusCode_OK},
+		TxnId:     &txnId,
+		DbId:      &dbId,
+		SubTxnIds: subTxnIds,
 	}, nil
 }
 
@@ -203,6 +229,173 @@ func makeRecoveryUpsertBinlog(seq int64, label string) *festruct.TBinlog {
 	}
 }
 
+func makeRecoveryUpsertBinlogWithToken(seq int64, label string) *festruct.TBinlog {
+	kind := festruct.TBinlogType_UPSERT
+	payload := fmt.Sprintf(
+		`{"commitSeq":%d,"txnId":%d,"label":%q,"tableRecords":{"11":{"indexIds":[201],"partitionRecords":[{"partitionId":101,"range":"[1, 100)","version":%d,"ptk":"tok-prev","tk":"tok-cur"}]}}}`,
+		seq, 1000+seq, label, seq,
+	)
+	return &festruct.TBinlog{
+		Type:      &kind,
+		CommitSeq: &seq,
+		Data:      &payload,
+	}
+}
+
+// realFeLabelAlreadyUsedResp builds a TBeginTxnResult matching Doris 3.0.x FE
+// (LabelAlreadyUsedException.java + FrontendServiceImpl.java:1487-1490):
+// TxnId is unset, JobStatus is FINISHED/RUNNING/PRECOMMITTED, and ErrorMsgs
+// carries "relate to txn [<id>], status [<TXN_STATUS>].".
+func realFeLabelAlreadyUsedResp(label string, txnId int64, txnStatus string) *festruct.TBeginTxnResult_ {
+	var jobStatus string
+	switch txnStatus {
+	case "COMMITTED", "VISIBLE":
+		jobStatus = "FINISHED"
+	case "PRECOMMITTED":
+		jobStatus = "PRECOMMITTED"
+	default:
+		jobStatus = "RUNNING"
+	}
+	return &festruct.TBeginTxnResult_{
+		Status: &tstatus.TStatus{
+			StatusCode: tstatus.TStatusCode_LABEL_ALREADY_EXISTS,
+			ErrorMsgs: []string{
+				fmt.Sprintf("Label [%s] has already been used, relate to txn [%d], status [%s].", label, txnId, txnStatus),
+			},
+		},
+		JobStatus: &jobStatus,
+	}
+}
+
+var showTransactionByLabelQuery = regexp.MustCompile("^SHOW TRANSACTION FROM `[^`]*` WHERE label = '([^']+)'$")
+
+type fakeLabelMysql struct {
+	listener net.Listener
+	lookup   func(label string) (txnId int64, status string, found bool)
+
+	mu      sync.Mutex
+	queried map[string]int
+	conns   []net.Conn
+}
+
+func newFakeLabelMysql(t *testing.T, lookup func(label string) (int64, string, bool)) *fakeLabelMysql {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	m := &fakeLabelMysql{
+		listener: listener,
+		lookup:   lookup,
+		queried:  map[string]int{},
+	}
+	t.Cleanup(func() {
+		_ = listener.Close()
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		for _, conn := range m.conns {
+			_ = conn.Close()
+		}
+	})
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			m.mu.Lock()
+			m.conns = append(m.conns, conn)
+			m.mu.Unlock()
+			go m.serve(conn)
+		}
+	}()
+	return m
+}
+
+func (m *fakeLabelMysql) hostPort() (string, string) {
+	host, port, err := net.SplitHostPort(m.listener.Addr().String())
+	if err != nil {
+		panic(err)
+	}
+	return host, port
+}
+
+func (m *fakeLabelMysql) queryCount(label string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.queried[label]
+}
+
+func (m *fakeLabelMysql) serve(conn net.Conn) {
+	defer conn.Close()
+	okPacket := []byte{0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00}
+	eofPacket := []byte{0xfe, 0x00, 0x00, 0x02, 0x00}
+
+	handshake := []byte{10}
+	handshake = append(handshake, "5.7.99-fake\x00"...)
+	handshake = append(handshake, 1, 0, 0, 0)
+	handshake = append(handshake, "abcdefgh"...)
+	handshake = append(handshake, 0)
+	handshake = append(handshake, 0x00, 0x82)
+	handshake = append(handshake, 33, 0x02, 0x00)
+	handshake = append(handshake, 0x08, 0x00)
+	handshake = append(handshake, 21)
+	handshake = append(handshake, make([]byte, 10)...)
+	handshake = append(handshake, "ijklmnopqrst\x00"...)
+	handshake = append(handshake, "mysql_native_password\x00"...)
+	if writeMysqlPacket(conn, 0, handshake) != nil {
+		return
+	}
+	if _, err := readMysqlPacket(conn); err != nil {
+		return
+	}
+	if writeMysqlPacket(conn, 2, okPacket) != nil {
+		return
+	}
+
+	for {
+		command, err := readMysqlPacket(conn)
+		if err != nil || len(command) == 0 {
+			return
+		}
+		switch command[0] {
+		case 0x01:
+			return
+		case 0x03:
+			matches := showTransactionByLabelQuery.FindStringSubmatch(string(command[1:]))
+			if matches == nil {
+				message := "fake label mysql: unexpected query " + string(command[1:])
+				if writeMysqlPacket(conn, 1, append([]byte{0xff, 0x28, 0x04, '#', '4', '2', '0', '0', '0'}, message...)) != nil {
+					return
+				}
+				continue
+			}
+			label := matches[1]
+			m.mu.Lock()
+			m.queried[label]++
+			m.mu.Unlock()
+
+			txnId, status, found := m.lookup(label)
+			packets := [][]byte{
+				{2},
+				mysqlColumn("TransactionId"), mysqlColumn("TransactionStatus"),
+				eofPacket,
+			}
+			if found {
+				packets = append(packets, append(mysqlString(strconv.FormatInt(txnId, 10)), mysqlString(status)...))
+			}
+			packets = append(packets, eofPacket)
+			for i, packet := range packets {
+				if writeMysqlPacket(conn, byte(i+1), packet) != nil {
+					return
+				}
+			}
+		default:
+			if writeMysqlPacket(conn, 1, okPacket) != nil {
+				return
+			}
+		}
+	}
+}
+
 func TestPipelineRollbackPrefixConfirmation(t *testing.T) {
 	t.Run("both_rolled_back", func(t *testing.T) {
 		db := newRecoveryTestDB(t, TableSync, 100)
@@ -235,6 +428,25 @@ func TestPipelineRollbackPrefixConfirmation(t *testing.T) {
 		require.Equal(t, int64(100), p.PrevCommitSeq)
 		require.Equal(t, int64(100), p.CommitSeq)
 		require.Equal(t, Done, p.SubSyncState)
+	})
+
+	t.Run("executeRollbackPipeline_clears_InMemoryData_on_Done", func(t *testing.T) {
+		db := newRecoveryTestDB(t, TableSync, 100)
+		head := &TxnContext{CommitSeq: 101, TxnId: 701}
+		reloadRecoveryProgress(t, db).NextSubCheckpoint(RollbackPipeline, &PipelineInMemoryData{
+			RunningTxnList: []*TxnContext{head},
+		})
+		stub := &recoveryStubRPC{}
+		j := &Job{
+			Name:     "rec_job",
+			SyncType: TableSync,
+			db:       db,
+			progress: reloadRecoveryProgress(t, db),
+			factory:  &Factory{IRpcFactory: stub},
+		}
+		require.NoError(t, j.executeRollbackPipeline())
+		require.Equal(t, Done, j.progress.SubSyncState)
+		require.Nil(t, j.progress.InMemoryData, "executeRollbackPipeline must clear stale InMemoryData when reaching Done")
 	})
 
 	for _, tc := range []struct {
@@ -613,16 +825,7 @@ func TestDeterministicLabelAndLabelAlreadyExists(t *testing.T) {
 			},
 			beginFn: func(label string) (*festruct.TBeginTxnResult_, error) {
 				if regexp.MustCompile(`:101$`).MatchString(label) {
-					jobStatus := "VISIBLE"
-					existingId := int64(701)
-					return &festruct.TBeginTxnResult_{
-						Status: &tstatus.TStatus{
-							StatusCode: tstatus.TStatusCode_LABEL_ALREADY_EXISTS,
-							ErrorMsgs:  []string{fmt.Sprintf("Label [%s] has already been used, relate to txn [701]", label)},
-						},
-						TxnId:     &existingId,
-						JobStatus: &jobStatus,
-					}, nil
+					return realFeLabelAlreadyUsedResp(label, 701, "VISIBLE"), nil
 				}
 				txnId := int64(702)
 				dbId := int64(2)
@@ -669,18 +872,128 @@ func TestDeterministicLabelAndLabelAlreadyExists(t *testing.T) {
 		require.Equal(t, int64(702), p.PrevTxnId)
 	})
 
-	t.Run("pipeline_label_already_exists_prepare_returns_error", func(t *testing.T) {
+	t.Run("pipeline_label_already_exists_prepare_rolls_back_orphan_on_deterministic_label", func(t *testing.T) {
+		db := newRecoveryTestDB(t, TableSync, 100)
+		var firstAttempt atomic.Bool
+		firstAttempt.Store(true)
+		stub := &recoveryStubRPC{
+			beginFn: func(label string) (*festruct.TBeginTxnResult_, error) {
+				if firstAttempt.CompareAndSwap(true, false) {
+					return realFeLabelAlreadyUsedResp(label, 701, "PREPARE"), nil
+				}
+				txnId := int64(702)
+				dbId := int64(2)
+				return &festruct.TBeginTxnResult_{
+					Status: &tstatus.TStatus{StatusCode: tstatus.TStatusCode_OK},
+					TxnId:  &txnId,
+					DbId:   &dbId,
+				}, nil
+			},
+		}
+		j := &Job{
+			Name:     "rec_job",
+			SyncType: TableSync,
+			Src:      base.Spec{DbId: 1, TableId: 11, Table: "t1"},
+			Dest:     base.Spec{DbId: 2, TableId: 21, Table: "t1"},
+			db:       db,
+			progress: reloadRecoveryProgress(t, db),
+			factory:  &Factory{IRpcFactory: stub},
+		}
+		j.initializePipelineContext()
+		defer j.resetPipeline()
+		j.progress.NextSubVolatile(LaunchTransaction, &PipelineInMemoryData{})
+
+		// First attempt hits orphan PREPARE (e.g. after FE master failover lost request_id):
+		// rolls back 701 and returns a retryable error instead of stalling until FE timeout.
+		err := j.beginTxn(&TxnContext{CommitSeq: 101, DestTableIds: []int64{21}})
+		require.Error(t, err)
+		require.NotErrorIs(t, err, errTxnAlreadyCommitted)
+		require.Contains(t, err.Error(), "orphan PREPARE")
+		require.Equal(t, []int64{701}, stub.rolledBack)
+		require.Equal(t, int64(100), reloadRecoveryProgress(t, db).PrevCommitSeq)
+
+		// Second attempt succeeds cleanly with fresh txn 702.
+		ctx2 := &TxnContext{CommitSeq: 101, DestTableIds: []int64{21}}
+		require.NoError(t, j.beginTxn(ctx2))
+		require.Equal(t, int64(702), ctx2.TxnId)
+	})
+
+	t.Run("pipeline_label_already_exists_orphan_prepare_committed_during_rollback_advances", func(t *testing.T) {
 		db := newRecoveryTestDB(t, TableSync, 100)
 		stub := &recoveryStubRPC{
 			beginFn: func(label string) (*festruct.TBeginTxnResult_, error) {
-				jobStatus := "PREPARE"
-				return &festruct.TBeginTxnResult_{
+				return realFeLabelAlreadyUsedResp(label, 701, "PREPARE"), nil
+			},
+			rollbackFn: func(txnId int64) (*festruct.TRollbackTxnResult_, error) {
+				return &festruct.TRollbackTxnResult_{
 					Status: &tstatus.TStatus{
-						StatusCode: tstatus.TStatusCode_LABEL_ALREADY_EXISTS,
-						ErrorMsgs:  []string{fmt.Sprintf("Label [%s] has already been used, relate to txn [701]", label)},
+						StatusCode: tstatus.TStatusCode_INTERNAL_ERROR,
+						ErrorMsgs:  []string{fmt.Sprintf("transaction [%d] is already COMMITTED", txnId)},
 					},
-					JobStatus: &jobStatus,
 				}, nil
+			},
+		}
+		j := &Job{
+			Name:     "rec_job",
+			SyncType: TableSync,
+			Src:      base.Spec{DbId: 1, TableId: 11, Table: "t1"},
+			Dest:     base.Spec{DbId: 2, TableId: 21, Table: "t1"},
+			db:       db,
+			progress: reloadRecoveryProgress(t, db),
+			factory:  &Factory{IRpcFactory: stub},
+		}
+		j.initializePipelineContext()
+		defer j.resetPipeline()
+		j.progress.NextSubVolatile(LaunchTransaction, &PipelineInMemoryData{})
+
+		linkCh := make(chan any, 1)
+		ctx := &TxnContext{
+			CommitSeq:    101,
+			DestTableIds: []int64{21},
+			Link:         TxnLink{Prev: j.pipelineCtx.NextTxnLink, Next: linkCh},
+		}
+		err := j.beginTxn(ctx)
+		require.ErrorIs(t, err, errTxnAlreadyCommitted)
+		require.Equal(t, []int64{701}, stub.rolledBack)
+		saved := reloadRecoveryProgress(t, db)
+		require.Equal(t, int64(101), saved.PrevCommitSeq)
+		require.Equal(t, int64(701), saved.PrevTxnId)
+	})
+
+	t.Run("pipeline_label_already_exists_prepare_reuse_binlog_label_does_not_rollback", func(t *testing.T) {
+		db := newRecoveryTestDB(t, TableSync, 100)
+		stub := &recoveryStubRPC{
+			beginFn: func(label string) (*festruct.TBeginTxnResult_, error) {
+				return realFeLabelAlreadyUsedResp(label, 701, "PREPARE"), nil
+			},
+		}
+		j := &Job{
+			Name:     "rec_job",
+			SyncType: TableSync,
+			Src:      base.Spec{DbId: 1, TableId: 11, Table: "t1"},
+			Dest:     base.Spec{DbId: 2, TableId: 21, Table: "t1"},
+			Extra:    JobExtra{ReuseBinlogLabel: true},
+			db:       db,
+			progress: reloadRecoveryProgress(t, db),
+			factory:  &Factory{IRpcFactory: stub},
+		}
+		j.initializePipelineContext()
+		defer j.resetPipeline()
+		j.progress.NextSubVolatile(LaunchTransaction, &PipelineInMemoryData{})
+
+		err := j.beginTxn(&TxnContext{CommitSeq: 101, Label: "external-lbl-101", DestTableIds: []int64{21}})
+		require.Error(t, err)
+		require.NotErrorIs(t, err, errTxnAlreadyCommitted)
+		require.Contains(t, err.Error(), "PREPARE")
+		require.Empty(t, stub.rolledBack, "must not rollback PREPARE txn when ReuseBinlogLabel is enabled")
+		require.Equal(t, int64(100), reloadRecoveryProgress(t, db).PrevCommitSeq)
+	})
+
+	t.Run("pipeline_label_already_exists_precommitted_returns_error_without_rollback", func(t *testing.T) {
+		db := newRecoveryTestDB(t, TableSync, 100)
+		stub := &recoveryStubRPC{
+			beginFn: func(label string) (*festruct.TBeginTxnResult_, error) {
+				return realFeLabelAlreadyUsedResp(label, 701, "PRECOMMITTED"), nil
 			},
 		}
 		j := &Job{
@@ -698,23 +1011,15 @@ func TestDeterministicLabelAndLabelAlreadyExists(t *testing.T) {
 
 		err := j.beginTxn(&TxnContext{CommitSeq: 101, DestTableIds: []int64{21}})
 		require.Error(t, err)
-		require.NotErrorIs(t, err, errTxnAlreadyCommitted)
-		require.Contains(t, err.Error(), "PREPARE")
-		require.Equal(t, int64(100), reloadRecoveryProgress(t, db).PrevCommitSeq)
+		require.Contains(t, err.Error(), "PRECOMMITTED")
+		require.Empty(t, stub.rolledBack, "must not rollback PRECOMMITTED txn")
 	})
 
 	t.Run("pipeline_label_already_exists_with_running_txns_rejects_out_of_order", func(t *testing.T) {
 		db := newRecoveryTestDB(t, TableSync, 100)
 		stub := &recoveryStubRPC{
 			beginFn: func(label string) (*festruct.TBeginTxnResult_, error) {
-				jobStatus := "COMMITTED"
-				return &festruct.TBeginTxnResult_{
-					Status: &tstatus.TStatus{
-						StatusCode: tstatus.TStatusCode_LABEL_ALREADY_EXISTS,
-						ErrorMsgs:  []string{fmt.Sprintf("Label [%s] has already been used, relate to txn [702]", label)},
-					},
-					JobStatus: &jobStatus,
-				}, nil
+				return realFeLabelAlreadyUsedResp(label, 702, "COMMITTED"), nil
 			},
 		}
 		j := &Job{
@@ -745,14 +1050,7 @@ func TestDeterministicLabelAndLabelAlreadyExists(t *testing.T) {
 		p.StartHandle(101)
 		stub := &recoveryStubRPC{
 			beginFn: func(label string) (*festruct.TBeginTxnResult_, error) {
-				jobStatus := "COMMITTED"
-				return &festruct.TBeginTxnResult_{
-					Status: &tstatus.TStatus{
-						StatusCode: tstatus.TStatusCode_LABEL_ALREADY_EXISTS,
-						ErrorMsgs:  []string{fmt.Sprintf("Label [%s] has already been used, relate to txn [701]", label)},
-					},
-					JobStatus: &jobStatus,
-				}, nil
+				return realFeLabelAlreadyUsedResp(label, 701, "COMMITTED"), nil
 			},
 		}
 		j := &Job{
@@ -771,6 +1069,328 @@ func TestDeterministicLabelAndLabelAlreadyExists(t *testing.T) {
 		require.Equal(t, int64(101), saved.PrevCommitSeq)
 		require.Equal(t, int64(101), saved.CommitSeq)
 		require.Equal(t, int64(701), saved.PrevTxnId)
+	})
+
+	t.Run("serial_label_already_exists_orphan_prepare_rolls_back", func(t *testing.T) {
+		db := newRecoveryTestDB(t, TableSync, 100)
+		p := reloadRecoveryProgress(t, db)
+		p.StartHandle(101)
+		stub := &recoveryStubRPC{
+			beginFn: func(label string) (*festruct.TBeginTxnResult_, error) {
+				return realFeLabelAlreadyUsedResp(label, 701, "PREPARE"), nil
+			},
+		}
+		j := &Job{
+			Name:     "rec_job",
+			SyncType: TableSync,
+			Src:      base.Spec{DbId: 1, TableId: 11, Table: "t1"},
+			Dest:     base.Spec{DbId: 2, TableId: 21, Table: "t1"},
+			db:       db,
+			progress: p,
+			factory:  &Factory{IRpcFactory: stub},
+		}
+
+		err := j.handleUpsert(makeRecoveryUpsertBinlog(101, "src-lbl-101"))
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "orphan PREPARE")
+		require.Equal(t, []int64{701}, stub.rolledBack)
+		require.Equal(t, int64(100), reloadRecoveryProgress(t, db).PrevCommitSeq)
+	})
+
+	t.Run("resolveExistingLabelTxn_queries_show_transaction_for_coarse_finished_and_empty_job_status", func(t *testing.T) {
+		label := "ccrj:table:1:1_11:2_21:101"
+		fakeSQL := newFakeLabelMysql(t, func(qLabel string) (int64, string, bool) {
+			if qLabel == label {
+				return 777, "VISIBLE", true
+			}
+			return -1, "", false
+		})
+		host, port := fakeSQL.hostPort()
+
+		j := &Job{
+			Name:     "rec_job",
+			SyncType: TableSync,
+			Dest: base.Spec{
+				Frontend: base.Frontend{Host: host, Port: port},
+				User:     "root",
+				Database: "dest_db",
+			},
+		}
+
+		// Case 1: Cloud-style FINISHED without txnId or status [...] -> queries SHOW TRANSACTION.
+		finished := "FINISHED"
+		respCloudFinished := &festruct.TBeginTxnResult_{
+			Status: &tstatus.TStatus{
+				StatusCode: tstatus.TStatusCode_LABEL_ALREADY_EXISTS,
+				ErrorMsgs:  []string{fmt.Sprintf("Label [%s] has already been used.", label)},
+			},
+			JobStatus: &finished,
+		}
+		txnId, status, committed, err := j.resolveExistingLabelTxn(label, respCloudFinished)
+		require.NoError(t, err)
+		require.True(t, committed)
+		require.Equal(t, int64(777), txnId)
+		require.Equal(t, "VISIBLE", status)
+		require.Equal(t, 1, fakeSQL.queryCount(label))
+
+		// Case 2: FINISHED with txnId in ErrorMsgs but no status [...] -> still queries SHOW TRANSACTION.
+		respFinishedNoExactStatus := &festruct.TBeginTxnResult_{
+			Status: &tstatus.TStatus{
+				StatusCode: tstatus.TStatusCode_LABEL_ALREADY_EXISTS,
+				ErrorMsgs:  []string{fmt.Sprintf("Label [%s] has already been used, relate to txn [777].", label)},
+			},
+			JobStatus: &finished,
+		}
+		txnId, status, committed, err = j.resolveExistingLabelTxn(label, respFinishedNoExactStatus)
+		require.NoError(t, err)
+		require.True(t, committed)
+		require.Equal(t, int64(777), txnId)
+		require.Equal(t, "VISIBLE", status)
+		require.Equal(t, 2, fakeSQL.queryCount(label))
+
+		// Case 3: Empty / unset JobStatus -> queries SHOW TRANSACTION to resolve txnId and status.
+		respEmptyJobStatus := &festruct.TBeginTxnResult_{
+			Status: &tstatus.TStatus{
+				StatusCode: tstatus.TStatusCode_LABEL_ALREADY_EXISTS,
+				ErrorMsgs:  []string{fmt.Sprintf("Label [%s] has already been used.", label)},
+			},
+		}
+		txnId, status, committed, err = j.resolveExistingLabelTxn(label, respEmptyJobStatus)
+		require.NoError(t, err)
+		require.True(t, committed)
+		require.Equal(t, int64(777), txnId)
+		require.Equal(t, "VISIBLE", status)
+		require.Equal(t, 3, fakeSQL.queryCount(label))
+
+		// Case 4: Full local FE response (FINISHED + relate to txn [777], status [COMMITTED].) -> no extra SQL query needed.
+		txnId, status, committed, err = j.resolveExistingLabelTxn(label, realFeLabelAlreadyUsedResp(label, 777, "COMMITTED"))
+		require.NoError(t, err)
+		require.True(t, committed)
+		require.Equal(t, int64(777), txnId)
+		require.Equal(t, "COMMITTED", status)
+		require.Equal(t, 3, fakeSQL.queryCount(label))
+	})
+
+	t.Run("resolveExistingLabelTxn_empty_job_status_prepare_not_treated_as_committed", func(t *testing.T) {
+		label := "ccrj:table:1:1_11:2_21:102"
+		fakeSQL := newFakeLabelMysql(t, func(qLabel string) (int64, string, bool) {
+			if qLabel == label {
+				return 778, "PREPARE", true
+			}
+			return -1, "", false
+		})
+		host, port := fakeSQL.hostPort()
+
+		j := &Job{
+			Name:     "rec_job",
+			SyncType: TableSync,
+			Dest: base.Spec{
+				Frontend: base.Frontend{Host: host, Port: port},
+				User:     "root",
+				Database: "dest_db",
+			},
+		}
+		respEmpty := &festruct.TBeginTxnResult_{
+			Status: &tstatus.TStatus{
+				StatusCode: tstatus.TStatusCode_LABEL_ALREADY_EXISTS,
+				ErrorMsgs:  []string{fmt.Sprintf("Label [%s] has already been used.", label)},
+			},
+		}
+		txnId, status, committed, err := j.resolveExistingLabelTxn(label, respEmpty)
+		require.NoError(t, err)
+		require.False(t, committed)
+		require.Equal(t, int64(778), txnId)
+		require.Equal(t, "PREPARE", status)
+		require.Equal(t, 1, fakeSQL.queryCount(label))
+	})
+
+	t.Run("txn_insert_duplicated_request_missing_sub_txn_ids_rolls_back", func(t *testing.T) {
+		// Doris FE FrontendServiceImpl.beginTxn catches DuplicatedRequestException
+		// and sets only txnId (leaving SubTxnIds empty). Both pipeline and serial
+		// paths must detect the missing SubTxnIds, roll back the orphan PREPARE txn,
+		// and fail for a clean retry instead of ingesting with an empty stidMap.
+		t.Run("pipeline", func(t *testing.T) {
+			db := newRecoveryTestDB(t, TableSync, 100)
+			stub := &recoveryStubRPC{
+				beginTxnInsertFn: func(label string, stidNum int64) (*festruct.TBeginTxnResult_, error) {
+					txnId := int64(801)
+					return &festruct.TBeginTxnResult_{
+						Status: &tstatus.TStatus{StatusCode: tstatus.TStatusCode_OK},
+						TxnId:  &txnId,
+						// SubTxnIds intentionally nil (FE DuplicatedRequestException behavior)
+					}, nil
+				},
+			}
+			j := &Job{
+				Name:     "rec_job",
+				SyncType: TableSync,
+				Src:      base.Spec{DbId: 1, TableId: 11, Table: "t1"},
+				Dest:     base.Spec{DbId: 2, TableId: 21, Table: "t1"},
+				db:       db,
+				progress: reloadRecoveryProgress(t, db),
+				factory:  &Factory{IRpcFactory: stub},
+			}
+			j.initializePipelineContext()
+			defer j.resetPipeline()
+			j.progress.NextSubVolatile(LaunchTransaction, &PipelineInMemoryData{})
+
+			ctx := &TxnContext{
+				CommitSeq:    101,
+				IsTxnInsert:  true,
+				SourceStids:  []int64{1001, 1002},
+				DestTableIds: []int64{21},
+			}
+			err := j.beginTxn(ctx)
+			require.Error(t, err)
+			require.Contains(t, err.Error(), "sub txn ids")
+			require.Equal(t, []int64{801}, stub.rolledBack)
+			require.Empty(t, j.progress.InMemoryData.(*PipelineInMemoryData).RunningTxnList)
+		})
+
+		t.Run("serial", func(t *testing.T) {
+			origTxnInsert := featureTxnInsert
+			featureTxnInsert = true
+			t.Cleanup(func() { featureTxnInsert = origTxnInsert })
+
+			db := newRecoveryTestDB(t, TableSync, 100)
+			p := reloadRecoveryProgress(t, db)
+			p.StartHandle(101)
+			stub := &recoveryStubRPC{
+				beginTxnInsertFn: func(label string, stidNum int64) (*festruct.TBeginTxnResult_, error) {
+					txnId := int64(802)
+					return &festruct.TBeginTxnResult_{
+						Status: &tstatus.TStatus{StatusCode: tstatus.TStatusCode_OK},
+						TxnId:  &txnId,
+					}, nil
+				},
+			}
+			j := &Job{
+				Name:     "rec_job",
+				SyncType: TableSync,
+				Src:      base.Spec{DbId: 1, TableId: 11, Table: "t1"},
+				Dest:     base.Spec{DbId: 2, TableId: 21, Table: "t1"},
+				db:       db,
+				progress: p,
+				factory:  &Factory{IRpcFactory: stub},
+			}
+			kind := festruct.TBinlogType_UPSERT
+			seq := int64(101)
+			payload := `{"commitSeq":101,"txnId":1101,"label":"src-lbl-101","stids":[1001,1002],"tableRecords":{"11":{"indexIds":[201],"partitionRecords":[{"partitionId":101,"range":"[1, 100)","version":101,"stid":1001}]}}}`
+			err := j.handleUpsert(&festruct.TBinlog{Type: &kind, CommitSeq: &seq, Data: &payload})
+			require.Error(t, err)
+			require.Contains(t, err.Error(), "sub txn ids")
+			require.Equal(t, []int64{802}, stub.rolledBack)
+		})
+	})
+
+	t.Run("label_already_exists_with_resync_not_continuous_partitions_enabled", func(t *testing.T) {
+		t.Run("pipeline_single_table_plans_whole_table_resync_and_clears_in_memory_data", func(t *testing.T) {
+			withFlag(t, resyncNotContinuousPartitions, true)
+			db := newRecoveryTestDB(t, TableSync, 100)
+			stub := &recoveryStubRPC{
+				beginFn: func(label string) (*festruct.TBeginTxnResult_, error) {
+					return realFeLabelAlreadyUsedResp(label, 701, "VISIBLE"), nil
+				},
+			}
+			j := &Job{
+				Name:     "rec_job",
+				SyncType: TableSync,
+				Src:      base.Spec{DbId: 1, TableId: 11, Table: "t1"},
+				Dest:     base.Spec{DbId: 2, TableId: 21, Table: "t1"},
+				db:       db,
+				progress: reloadRecoveryProgress(t, db),
+				factory:  &Factory{IRpcFactory: stub},
+			}
+			j.initializePipelineContext()
+			defer j.resetPipeline()
+			j.progress.NextSubVolatile(LaunchTransaction, &PipelineInMemoryData{})
+
+			linkCh := make(chan any, 1)
+			ctx := &TxnContext{
+				CommitSeq:    101,
+				DestTableIds: []int64{21},
+				TableRecords: []*record.TableRecord{{
+					Id: 11,
+					PartitionRecords: []record.PartitionRecord{{
+						Id:        101,
+						Version:   101,
+						PrevToken: "tok-prev",
+						Token:     "tok-cur",
+					}},
+				}},
+				Link: TxnLink{Prev: j.pipelineCtx.NextTxnLink, Next: linkCh},
+			}
+
+			err := j.beginTxn(ctx)
+			require.ErrorIs(t, err, errTxnAlreadyCommitted)
+			require.Equal(t, Done, j.progress.SubSyncState)
+			require.Nil(t, j.progress.InMemoryData)
+
+			saved := reloadRecoveryProgress(t, db)
+			require.Equal(t, Done, saved.SubSyncState)
+			require.Equal(t, int64(101), saved.PrevCommitSeq)
+			require.Equal(t, int64(701), saved.PrevTxnId)
+			require.NotNil(t, saved.CcrResync)
+			require.Equal(t, int64(11), saved.CcrResync.TableId)
+			require.True(t, saved.CcrResync.WholeTable)
+			require.Empty(t, saved.CcrResync.FullSyncInfo)
+		})
+
+		t.Run("serial_single_table_plans_whole_table_resync", func(t *testing.T) {
+			withFlag(t, resyncNotContinuousPartitions, true)
+			db := newRecoveryTestDB(t, TableSync, 100)
+			p := reloadRecoveryProgress(t, db)
+			p.StartHandle(101)
+			stub := &recoveryStubRPC{
+				beginFn: func(label string) (*festruct.TBeginTxnResult_, error) {
+					return realFeLabelAlreadyUsedResp(label, 701, "COMMITTED"), nil
+				},
+			}
+			j := &Job{
+				Name:     "rec_job",
+				SyncType: TableSync,
+				Src:      base.Spec{DbId: 1, TableId: 11, Table: "t1"},
+				Dest:     base.Spec{DbId: 2, TableId: 21, Table: "t1"},
+				db:       db,
+				progress: p,
+				factory:  &Factory{IRpcFactory: stub},
+			}
+
+			require.NoError(t, j.handleUpsert(makeRecoveryUpsertBinlogWithToken(101, "src-lbl-101")))
+			saved := reloadRecoveryProgress(t, db)
+			require.Equal(t, Done, saved.SubSyncState)
+			require.Equal(t, int64(101), saved.PrevCommitSeq)
+			require.Equal(t, int64(701), saved.PrevTxnId)
+			require.NotNil(t, saved.CcrResync)
+			require.Equal(t, int64(11), saved.CcrResync.TableId)
+			require.True(t, saved.CcrResync.WholeTable)
+		})
+
+		t.Run("multi_table_with_tokens_plans_full_sync_and_no_token_or_txn_insert_plans_nil", func(t *testing.T) {
+			withFlag(t, resyncNotContinuousPartitions, true)
+			j := &Job{SyncType: DBSync}
+
+			twoTables := []*record.TableRecord{
+				{Id: 11, PartitionRecords: []record.PartitionRecord{{Id: 101, PrevToken: "p1", Token: "c1"}}},
+				{Id: 12, PartitionRecords: []record.PartitionRecord{{Id: 102, PrevToken: "p2", Token: "c2"}}},
+			}
+			resync := j.planCcrUnknownResultResyncFromTableRecords(101, 701, "test", false, twoTables)
+			require.NotNil(t, resync)
+			require.NotEmpty(t, resync.FullSyncInfo)
+
+			// txn_insert is not tracked by FE
+			require.Nil(t, j.planCcrUnknownResultResyncFromTableRecords(101, 701, "test", true, twoTables))
+
+			// partitions without tokens need no resync
+			noTokens := []*record.TableRecord{
+				{Id: 11, PartitionRecords: []record.PartitionRecord{{Id: 101}}},
+			}
+			require.Nil(t, j.planCcrUnknownResultResyncFromTableRecords(101, 701, "test", false, noTokens))
+
+			// flag disabled -> nil
+			withFlag(t, resyncNotContinuousPartitions, false)
+			require.Nil(t, j.planCcrUnknownResultResyncFromTableRecords(101, 701, "test", false, twoTables))
+		})
 	})
 }
 

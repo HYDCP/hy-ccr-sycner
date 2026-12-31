@@ -2346,7 +2346,7 @@ func (j *Job) handleUpsert(binlog *festruct.TBinlog) error {
 
 		if beginTxnResp.GetStatus().GetStatusCode() != tstatus.TStatusCode_OK {
 			if beginTxnResp.GetStatus().GetStatusCode() == tstatus.TStatusCode_LABEL_ALREADY_EXISTS {
-				existingTxnId, alreadyCommitted, resolveErr := j.resolveExistingLabelTxn(label, beginTxnResp)
+				existingTxnId, alreadyCommitted, resolveErr := j.handleBeginLabelAlreadyExists(destRpc, label, beginTxnResp, nil)
 				if resolveErr != nil {
 					return resolveErr
 				}
@@ -2357,9 +2357,9 @@ func (j *Job) handleUpsert(binlog *festruct.TBinlog) error {
 						inMemoryData.TxnId = -1
 					}
 					if j.progress.CcrResync == nil {
-						j.progress.CcrResync = j.planCcrUnknownResultResync(inMemoryData.CommitSeq, inMemoryData.TxnId,
-							"the txn label already exists as committed/visible during begin", nil,
-							ccrSourcesToCommit(inMemoryData.IsTxnInsert, inMemoryData.CcrSources), inMemoryData.TableRecords)
+						j.progress.CcrResync = j.planCcrUnknownResultResyncFromTableRecords(inMemoryData.CommitSeq, inMemoryData.TxnId,
+							"the txn label already exists as committed/visible during begin",
+							inMemoryData.IsTxnInsert, inMemoryData.TableRecords)
 					}
 					committed()
 					return nil
@@ -2378,6 +2378,26 @@ func (j *Job) handleUpsert(binlog *festruct.TBinlog) error {
 		txnId := beginTxnResp.GetTxnId()
 		if isTxnInsert {
 			destStids := beginTxnResp.GetSubTxnIds()
+			if len(destStids) != len(sourceStids) {
+				alreadyCommitted, handleErr := j.handleIncompleteTxnInsertBegin(destRpc, label, txnId, len(destStids), len(sourceStids))
+				if handleErr != nil {
+					return handleErr
+				}
+				if alreadyCommitted {
+					if txnId > 0 {
+						inMemoryData.TxnId = txnId
+					} else {
+						inMemoryData.TxnId = -1
+					}
+					if j.progress.CcrResync == nil {
+						j.progress.CcrResync = j.planCcrUnknownResultResyncFromTableRecords(inMemoryData.CommitSeq, inMemoryData.TxnId,
+							"the txn insert label already exists as committed/visible during begin",
+							inMemoryData.IsTxnInsert, inMemoryData.TableRecords)
+					}
+					committed()
+					return nil
+				}
+			}
 			inMemoryData.DestStids = destStids
 			log.Infof("begin txn %d, label: %s, db: %d, destStids: %v",
 				txnId, label, beginTxnResp.GetDbId(), destStids)
@@ -5911,7 +5931,10 @@ func (j *Job) consumeInterruptSignals() {
 	}
 }
 
-var labelAlreadyExistsTxnIdRe = regexp.MustCompile(`relate to txn \[(\d+)\]`)
+var (
+	labelAlreadyExistsTxnIdRe  = regexp.MustCompile(`relate to txn \[(\d+)\]`)
+	labelAlreadyExistsStatusRe = regexp.MustCompile(`status \[([A-Za-z_]+)\]`)
+)
 
 func parseLabelAlreadyExistsTxnId(resp *festruct.TBeginTxnResult_) int64 {
 	if resp.IsSetTxnId() && resp.GetTxnId() > 0 {
@@ -5927,6 +5950,15 @@ func parseLabelAlreadyExistsTxnId(resp *festruct.TBeginTxnResult_) int64 {
 	return -1
 }
 
+func parseLabelAlreadyExistsStatus(resp *festruct.TBeginTxnResult_) string {
+	for _, msg := range resp.GetStatus().GetErrorMsgs() {
+		if matches := labelAlreadyExistsStatusRe.FindStringSubmatch(msg); len(matches) == 2 {
+			return strings.ToUpper(strings.TrimSpace(matches[1]))
+		}
+	}
+	return ""
+}
+
 func isTransactionStatusCommitted(status string) bool {
 	switch strings.ToUpper(strings.TrimSpace(status)) {
 	case "COMMITTED", "VISIBLE":
@@ -5936,34 +5968,145 @@ func isTransactionStatusCommitted(status string) bool {
 	}
 }
 
+func isTransactionStatusPrepare(status string) bool {
+	return strings.ToUpper(strings.TrimSpace(status)) == "PREPARE"
+}
+
+// isCoarseLabelJobStatus reports whether status is a coarse-grained FE job_status
+// ("FINISHED" / "RUNNING") from LabelAlreadyUsedException rather than an exact
+// TransactionStatus ("COMMITTED" / "VISIBLE" / "PREPARE" / "PRECOMMITTED").
+func isCoarseLabelJobStatus(status string) bool {
+	switch strings.ToUpper(strings.TrimSpace(status)) {
+	case "FINISHED", "RUNNING":
+		return true
+	default:
+		return false
+	}
+}
+
 // resolveExistingLabelTxn inspects a LABEL_ALREADY_EXISTS response from BeginTransaction.
-// It returns (txnId, committed, err); committed is true only when the existing transaction
-// for this label is confirmed COMMITTED or VISIBLE on the target FE.
-func (j *Job) resolveExistingLabelTxn(label string, resp *festruct.TBeginTxnResult_) (int64, bool, error) {
+// Doris FE (LabelAlreadyUsedException / FrontendServiceImpl.beginTxn) returns coarse
+// JobStatus ("FINISHED" / "RUNNING" / "PRECOMMITTED") without setting TxnId, and in
+// non-cloud mode puts "relate to txn [<id>], status [<COMMITTED|VISIBLE|PREPARE|...>]."
+// in Status.ErrorMsgs. When txnId <= 0, JobStatus is empty, or only coarse status
+// (such as "FINISHED" / "RUNNING") is available, it queries SHOW TRANSACTION by label
+// to obtain the authoritative txnId and exact TransactionStatus.
+func (j *Job) resolveExistingLabelTxn(label string, resp *festruct.TBeginTxnResult_) (int64, string, bool, error) {
 	txnId := parseLabelAlreadyExistsTxnId(resp)
-	jobStatus := strings.TrimSpace(resp.GetJobStatus())
-	if jobStatus == "" {
+	jobStatus := strings.ToUpper(strings.TrimSpace(resp.GetJobStatus()))
+	txnStatus := parseLabelAlreadyExistsStatus(resp)
+	if txnStatus == "" {
+		txnStatus = jobStatus
+	}
+
+	if txnId <= 0 || txnStatus == "" || isCoarseLabelJobStatus(txnStatus) {
 		queriedTxnId, queriedStatus, err := j.Dest.GetTransactionStatusByLabel(label)
 		if err != nil {
-			return txnId, false, xerror.Wrapf(err, xerror.Normal,
-				"begin txn label [%s] already exists (txnId: %d), query existing txn status failed, status: %v",
-				label, txnId, resp.GetStatus())
+			return txnId, txnStatus, false, xerror.Wrapf(err, xerror.Normal,
+				"begin txn label [%s] already exists (txnId: %d, jobStatus: %s, status: %s), query existing txn status failed, feStatus: %v",
+				label, txnId, jobStatus, txnStatus, resp.GetStatus())
 		}
 		if queriedTxnId > 0 {
 			txnId = queriedTxnId
 		}
-		jobStatus = strings.TrimSpace(queriedStatus)
+		if qs := strings.ToUpper(strings.TrimSpace(queriedStatus)); qs != "" {
+			txnStatus = qs
+		}
 	}
 
-	if isTransactionStatusCommitted(jobStatus) {
-		log.Infof("begin txn label [%s] already exists with status %s (txnId: %d), treat as committed",
-			label, jobStatus, txnId)
-		return txnId, true, nil
+	if isTransactionStatusCommitted(txnStatus) {
+		log.Infof("begin txn label [%s] already exists with status %s (jobStatus: %s, txnId: %d), treat as committed",
+			label, txnStatus, jobStatus, txnId)
+		return txnId, txnStatus, true, nil
 	}
 
-	return txnId, false, xerror.Errorf(xerror.Normal,
-		"begin txn failed, label [%s] already exists with status %s (txnId: %d), status: %v",
-		label, jobStatus, txnId, resp.GetStatus())
+	return txnId, txnStatus, false, nil
+}
+
+// handleBeginLabelAlreadyExists resolves LABEL_ALREADY_EXISTS and, for deterministic
+// CCR labels (!ReuseBinlogLabel), rolls back an orphan PREPARE transaction (e.g. when
+// FE master failover dropped the in-memory request_id used for idempotent re-entry)
+// instead of stalling until stream_load_default_timeout_second expires.
+func (j *Job) handleBeginLabelAlreadyExists(destRpc rpc.IFeRpc, label string, resp *festruct.TBeginTxnResult_, runningTxns []*TxnContext) (int64, bool, error) {
+	existingTxnId, txnStatus, alreadyCommitted, err := j.resolveExistingLabelTxn(label, resp)
+	if err != nil {
+		return existingTxnId, false, err
+	}
+	if alreadyCommitted {
+		return existingTxnId, true, nil
+	}
+
+	if !j.Extra.ReuseBinlogLabel && existingTxnId > 0 && isTransactionStatusPrepare(txnStatus) {
+		for _, running := range runningTxns {
+			if running != nil && running.TxnId == existingTxnId {
+				return existingTxnId, false, xerror.Errorf(xerror.Normal,
+					"begin txn failed, label [%s] already exists with status %s (txnId: %d) still tracked in running pipeline txns, status: %v",
+					label, txnStatus, existingTxnId, resp.GetStatus())
+			}
+		}
+
+		rbResp, rbErr := destRpc.RollbackTransaction(&j.Dest, existingTxnId)
+		if rbErr != nil {
+			return existingTxnId, false, xerror.Wrapf(rbErr, xerror.Normal,
+				"begin txn label [%s] hit orphan PREPARE txn %d, rollback failed", label, existingTxnId)
+		}
+		if rbResp.GetStatus().GetStatusCode() != tstatus.TStatusCode_OK {
+			if isTxnCommitted(rbResp.GetStatus()) {
+				log.Infof("orphan PREPARE txn %d for label [%s] was already committed/visible during rollback, treat as committed",
+					existingTxnId, label)
+				return existingTxnId, true, nil
+			}
+			if !isTxnAborted(rbResp.GetStatus()) && !isTxnNotFound(rbResp.GetStatus()) {
+				return existingTxnId, false, xerror.Errorf(xerror.Normal,
+					"begin txn label [%s] hit orphan PREPARE txn %d, rollback failed with status: %v",
+					label, existingTxnId, rbResp.GetStatus())
+			}
+		}
+		log.Warnf("begin txn label [%s] hit orphan PREPARE txn %d (jobStatus: %s), rolled back so next retry can begin cleanly",
+			label, existingTxnId, strings.TrimSpace(resp.GetJobStatus()))
+		return existingTxnId, false, xerror.Errorf(xerror.Normal,
+			"begin txn label [%s] hit orphan PREPARE txn %d, rolled back orphan txn to retry",
+			label, existingTxnId)
+	}
+
+	return existingTxnId, false, xerror.Errorf(xerror.Normal,
+		"begin txn failed, label [%s] already exists with status %s (jobStatus: %s, txnId: %d), status: %v",
+		label, txnStatus, strings.TrimSpace(resp.GetJobStatus()), existingTxnId, resp.GetStatus())
+}
+
+// handleIncompleteTxnInsertBegin handles the Doris FE contract gap where a duplicated
+// BeginTransactionForTxnInsert request (matching request_id) catches DuplicatedRequestException
+// and returns OK + txnId without SubTxnIds. Rolling back the orphan PREPARE txn allows
+// the next retry to create a fresh txn with a complete SubTxnIds list.
+func (j *Job) handleIncompleteTxnInsertBegin(destRpc rpc.IFeRpc, label string, txnId int64, gotStids, expectedStids int) (bool, error) {
+	if txnId <= 0 {
+		return false, xerror.Errorf(xerror.Normal,
+			"begin txn insert for label [%s] returned %d sub txn ids (expected %d) without valid txnId",
+			label, gotStids, expectedStids)
+	}
+	rbResp, rbErr := destRpc.RollbackTransaction(&j.Dest, txnId)
+	if rbErr != nil {
+		return false, xerror.Wrapf(rbErr, xerror.Normal,
+			"begin txn insert %d for label [%s] returned %d sub txn ids (expected %d), rollback failed",
+			txnId, label, gotStids, expectedStids)
+	}
+	if rbResp.GetStatus().GetStatusCode() != tstatus.TStatusCode_OK {
+		if isTxnCommitted(rbResp.GetStatus()) {
+			log.Infof("txn insert %d for label [%s] was already committed/visible during incomplete-begin rollback, treat as committed",
+				txnId, label)
+			return true, nil
+		}
+		if !isTxnAborted(rbResp.GetStatus()) && !isTxnNotFound(rbResp.GetStatus()) {
+			return false, xerror.Errorf(xerror.Normal,
+				"begin txn insert %d for label [%s] returned %d sub txn ids (expected %d), rollback failed with status: %v",
+				txnId, label, gotStids, expectedStids, rbResp.GetStatus())
+		}
+	}
+	log.Warnf("begin txn insert %d for label [%s] returned %d sub txn ids (expected %d), rolled back orphan txn to retry",
+		txnId, label, gotStids, expectedStids)
+	return false, xerror.Errorf(xerror.Normal,
+		"begin txn insert %d for label [%s] returned %d sub txn ids (expected %d), rolled back orphan txn to retry",
+		txnId, label, gotStids, expectedStids)
 }
 
 func isTxnCommitted(status *tstatus.TStatus) bool {

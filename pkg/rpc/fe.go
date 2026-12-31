@@ -18,6 +18,8 @@ package rpc
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"flag"
 	"fmt"
@@ -613,6 +615,30 @@ func (rpc *singleFeClient) Address() string {
 //	    10: optional Types.TUniqueId request_id
 //	    11: optional string token
 //	}
+//
+// beginTxnRequestId derives a deterministic TUniqueId from target cluster/db and label.
+// Doris FE (DatabaseTransactionMgr.beginTransaction / CloudGlobalTransactionMgr) checks
+// request_id for PREPARE/PRECOMMITTED transactions with the same label and returns the
+// existing txnId via DuplicatedRequestException instead of LABEL_ALREADY_EXISTS.
+func beginTxnRequestId(spec *base.Spec, label string) *festruct_types.TUniqueId {
+	h := sha256.New()
+	h.Write([]byte("ccr-syncer-begin-txn\x00"))
+	if spec != nil {
+		h.Write([]byte(spec.Cluster))
+		h.Write([]byte{0})
+		h.Write([]byte(spec.Database))
+		h.Write([]byte{0})
+	}
+	h.Write([]byte(label))
+	sum := h.Sum(nil)
+	hi := int64(binary.BigEndian.Uint64(sum[0:8]))
+	lo := int64(binary.BigEndian.Uint64(sum[8:16]))
+	if hi == 0 && lo == 0 {
+		lo = 1
+	}
+	return &festruct_types.TUniqueId{Hi: hi, Lo: lo}
+}
+
 func (rpc *singleFeClient) BeginTransaction(spec *base.Spec, label string, tableIds []int64) (*festruct.TBeginTxnResult_, error) {
 	log.Tracef("Call BeginTransaction, addr: %s, spec: %s, label: %s, tableIds: %v", rpc.Address(), spec, label, tableIds)
 
@@ -620,7 +646,8 @@ func (rpc *singleFeClient) BeginTransaction(spec *base.Spec, label string, table
 
 	client := rpc.client
 	req := &festruct.TBeginTxnRequest{
-		Label: &label,
+		Label:     &label,
+		RequestId: beginTxnRequestId(spec, label),
 	}
 	setAuthInfo(req, spec)
 	req.TableIds = tableIds
@@ -640,7 +667,8 @@ func (rpc *singleFeClient) BeginTransactionForTxnInsert(spec *base.Spec, label s
 
 	client := rpc.client
 	req := &festruct.TBeginTxnRequest{
-		Label: &label,
+		Label:     &label,
+		RequestId: beginTxnRequestId(spec, label),
 	}
 	setAuthInfo(req, spec)
 	req.TableIds = tableIds

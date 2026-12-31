@@ -127,6 +127,29 @@ func TestMergeCcrResync(t *testing.T) {
 		t.Errorf("expect a full sync for two tables, got %+v", got)
 	}
 
+	// WholeTable resync merges with partition resync of the same table as WholeTable,
+	// and falls back to full sync when combined with another table.
+	whole := &ccrResync{TableId: resyncSrcTableId, WholeTable: true}
+	if got := mergeCcrResync(whole, partialResync(3001)); !reflect.DeepEqual(got, whole) {
+		t.Errorf("expect whole table resync %+v, got %+v", whole, got)
+	}
+	if got := mergeCcrResync(partialResync(3001), whole); !reflect.DeepEqual(got, whole) {
+		t.Errorf("expect whole table resync %+v, got %+v", whole, got)
+	}
+	if got := mergeCcrResync(whole, other); got == nil || got.FullSyncInfo == "" {
+		t.Errorf("expect full sync for whole table + other table, got %+v", got)
+	}
+	params, err := ccrResyncSnapshotParams(whole, "t1", func(int64) (string, error) {
+		t.Fatalf("partitionName must not be called for WholeTable resync")
+		return "", nil
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if params.TableId != resyncSrcTableId || params.TableName != "t1" || !params.Replace || len(params.Partitions) != 0 {
+		t.Errorf("unexpected whole table snapshot params: %+v", params)
+	}
+
 	// The merged resyncs are not changed.
 	a, b := partialResync(3002, 3001), partialResync(3003)
 	mergeCcrResync(a, b)

@@ -18,14 +18,17 @@
 package rpc
 
 import (
+	"context"
 	"errors"
 	"net"
 	"sync/atomic"
 	"testing"
 
+	"github.com/cloudwego/kitex/client/callopt"
 	"github.com/cloudwego/kitex/pkg/kerrors"
 	"github.com/selectdb/ccr_syncer/pkg/ccr/base"
 	festruct "github.com/selectdb/ccr_syncer/pkg/rpc/kitex_gen/frontendservice"
+	feservice "github.com/selectdb/ccr_syncer/pkg/rpc/kitex_gen/frontendservice/frontendservice"
 	tstatus "github.com/selectdb/ccr_syncer/pkg/rpc/kitex_gen/status"
 	festruct_types "github.com/selectdb/ccr_syncer/pkg/rpc/kitex_gen/types"
 	"github.com/selectdb/ccr_syncer/pkg/xerror"
@@ -372,5 +375,70 @@ func TestNonIdempotentWriteRpcRedirectsOnNotMasterAndPreSendErrors(t *testing.T)
 					atomic.LoadInt32(&deadFe.calls), atomic.LoadInt32(&liveFe.calls))
 			}
 		})
+	}
+}
+
+type captureBeginTxnClient struct {
+	feservice.Client
+	reqs []*festruct.TBeginTxnRequest
+}
+
+func (c *captureBeginTxnClient) BeginTxn(_ context.Context, req *festruct.TBeginTxnRequest, _ ...callopt.Option) (*festruct.TBeginTxnResult_, error) {
+	c.reqs = append(c.reqs, req)
+	txnId := int64(901)
+	return &festruct.TBeginTxnResult_{
+		Status: &tstatus.TStatus{StatusCode: tstatus.TStatusCode_OK},
+		TxnId:  &txnId,
+	}, nil
+}
+
+func TestBeginTransactionSetsDeterministicRequestId(t *testing.T) {
+	specA := &base.Spec{Cluster: "c1", Database: "db1", User: "root"}
+	specB := &base.Spec{Cluster: "c1", Database: "db2", User: "root"}
+
+	id1 := beginTxnRequestId(specA, "ccrj:table:1:1_11:2_21:101")
+	id2 := beginTxnRequestId(specA, "ccrj:table:1:1_11:2_21:101")
+	if id1.Hi != id2.Hi || id1.Lo != id2.Lo {
+		t.Fatalf("expected deterministic request_id, got %+v vs %+v", id1, id2)
+	}
+	if id1.Hi == 0 && id1.Lo == 0 {
+		t.Fatalf("expected non-zero request_id")
+	}
+
+	idDiffLabel := beginTxnRequestId(specA, "ccrj:table:1:1_11:2_21:102")
+	if id1.Hi == idDiffLabel.Hi && id1.Lo == idDiffLabel.Lo {
+		t.Fatalf("expected different request_id for different label")
+	}
+	idDiffDb := beginTxnRequestId(specB, "ccrj:table:1:1_11:2_21:101")
+	if id1.Hi == idDiffDb.Hi && id1.Lo == idDiffDb.Lo {
+		t.Fatalf("expected different request_id for different db")
+	}
+
+	capClient := &captureBeginTxnClient{}
+	single := &singleFeClient{addr: "127.0.0.1:9020", client: capClient}
+
+	_, err := single.BeginTransaction(specA, "ccrj:table:1:1_11:2_21:101", []int64{21})
+	if err != nil {
+		t.Fatalf("BeginTransaction unexpected error: %+v", err)
+	}
+	_, err = single.BeginTransaction(specA, "ccrj:table:1:1_11:2_21:101", []int64{21})
+	if err != nil {
+		t.Fatalf("BeginTransaction retry unexpected error: %+v", err)
+	}
+	_, err = single.BeginTransactionForTxnInsert(specA, "ccrj:table:1:1_11:2_21:101", []int64{21}, 2)
+	if err != nil {
+		t.Fatalf("BeginTransactionForTxnInsert unexpected error: %+v", err)
+	}
+
+	if len(capClient.reqs) != 3 {
+		t.Fatalf("expected 3 captured requests, got %d", len(capClient.reqs))
+	}
+	for i, req := range capClient.reqs {
+		if req.RequestId == nil {
+			t.Fatalf("req[%d] missing RequestId", i)
+		}
+		if req.RequestId.Hi != id1.Hi || req.RequestId.Lo != id1.Lo {
+			t.Fatalf("req[%d] RequestId mismatch: got %+v, want %+v", i, req.RequestId, id1)
+		}
 	}
 }
