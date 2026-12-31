@@ -1,3 +1,5 @@
+#!/bin/bash
+
 set -eo pipefail
 
 curdir="$(cd "$(dirname "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
@@ -27,7 +29,7 @@ Options:
     --pprof <arg>               use pprof or not, arg is one of [true|false], default value is false
     --pprof_port <arg>          the port of pprof
     --connect_timeout <arg>     arg like 15s, default is 10s
-    --rpc_timeout <arg>         arg like 10s, default is 3s
+    --rpc_timeout <arg>         arg like 10s, default is 30s
     --backends_cache_ttl <arg>  BE list cache ttl, default is 0s (manual mode: refreshed only on first use,
                                 POST /invalidate_backends_cache or restart); arg like 60s refreshes it from FE
                                 every 60s; negative value is rejected
@@ -246,6 +248,7 @@ else
         "-db_port=${DB_PORT}" \
         "-db_user=${DB_USER}" \
         "-db_password=${DB_PASSWORD}" \
+        "-db_name=${DB_NAME}" \
         "-config_file=${CONFIG_FILE}" \
         "-host=${HOST}" \
         "-port=${PORT}" \
@@ -254,6 +257,7 @@ else
         "-connect_timeout=${CONNECT_TIMEOUT}" \
         "-rpc_timeout=${RPC_TIMEOUT}" \
         "-backends_cache_ttl=${BACKENDS_CACHE_TTL}" \
-        "-log_level=${LOG_LEVEL}" | tee -a "${LOG_DIR}"
+        "-log_level=${LOG_LEVEL}" \
+        "$@" | tee -a "${LOG_DIR}"
 fi
 

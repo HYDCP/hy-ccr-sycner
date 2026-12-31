@@ -193,3 +193,104 @@ func jobCollectorMetrics(t *testing.T, jobName string) map[string]float64 {
 	}
 	return values
 }
+
+type lagTestDB struct {
+	storage.DB
+	jobs     []string
+	listErr  error
+	infos    map[string]string
+	progress string
+}
+
+func (db *lagTestDB) GetStampAndJobs(string) (int64, []string, error) {
+	return 0, db.jobs, db.listErr
+}
+
+func (db *lagTestDB) GetJobInfo(name string) (string, error) {
+	if info, ok := db.infos[name]; ok {
+		return info, nil
+	}
+	return "", errors.New("job info not found")
+}
+
+func (db *lagTestDB) GetProgress(string) (string, error) {
+	return db.progress, nil
+}
+
+type lagTestFeRPC struct {
+	rpc.IFeRpc
+	lags map[string]*frontendservice.TGetBinlogLagResult_
+}
+
+func (fe *lagTestFeRPC) GetBinlogLag(spec *base.Spec, _ int64) (*frontendservice.TGetBinlogLagResult_, error) {
+	if resp, ok := fe.lags[spec.Table]; ok {
+		return resp, nil
+	}
+	return nil, errors.New("lag RPC failed")
+}
+
+type lagTestRPCFactory struct{ fe rpc.IFeRpc }
+
+func (f *lagTestRPCFactory) NewFeRpc(*base.Spec) (rpc.IFeRpc, error) { return f.fe, nil }
+func (f *lagTestRPCFactory) NewBeRpc(*base.Backend) (rpc.IBeRpc, error) {
+	return nil, errors.New("unused")
+}
+
+func TestJobCollectorCleansStalePrometheusMetricsAndHandlesNilStatus(t *testing.T) {
+	prefix := fmt.Sprintf("stale_metrics_%d_", atomic.AddUint64(&jobCollectorTestSequence, 1))
+	jobInfo := func(name string) string {
+		data, err := json.Marshal(&ccr.Job{Name: prefix + name, State: ccr.JobRunning, Src: base.Spec{Table: name}})
+		require.NoError(t, err)
+		return string(data)
+	}
+	progress, err := json.Marshal(&ccr.JobProgress{SyncState: ccr.TableIncrementalSync, SubSyncState: ccr.Done, CommitSeq: 100})
+	require.NoError(t, err)
+
+	db := &lagTestDB{
+		jobs: []string{prefix + "keep", prefix + "evicted", prefix + "nil_status", prefix + "nil_resp"},
+		infos: map[string]string{
+			prefix + "keep":       jobInfo("keep"),
+			prefix + "evicted":    jobInfo("evicted"),
+			prefix + "nil_status": jobInfo("nil_status"),
+			prefix + "nil_resp":   jobInfo("nil_resp"),
+		},
+		progress: string(progress),
+	}
+	fe := &lagTestFeRPC{lags: map[string]*frontendservice.TGetBinlogLagResult_{
+		"keep":       jobCollectorLagResponse(3, 1000),
+		"evicted":    jobCollectorLagResponse(8, 4000),
+		"nil_status": {},  // nil Status must not panic or fabricate lag=0
+		"nil_resp":   nil, // nil response must not panic or fabricate lag=0
+	}}
+	collector := NewJobCollector(db, "syncer", &ccr.Factory{IRpcFactory: &lagTestRPCFactory{fe: fe}})
+
+	t.Cleanup(func() {
+		xmetrics.DeleteJobMetrics(prefix + "keep")
+		xmetrics.DeleteJobMetrics(prefix + "evicted")
+		xmetrics.DeleteJobMetrics(prefix + "nil_status")
+		xmetrics.DeleteJobMetrics(prefix + "nil_resp")
+	})
+
+	require.NotPanics(t, func() {
+		require.NoError(t, collector.updateMetrics())
+	})
+	require.NotContains(t, jobCollectorMetrics(t, prefix+"nil_status"), "ccr_job_running_lag_total")
+	require.NotContains(t, jobCollectorMetrics(t, prefix+"nil_resp"), "ccr_job_running_lag_total")
+	require.Equal(t, float64(ccr.TableIncrementalSync), jobCollectorMetrics(t, prefix+"nil_resp")["ccr_job_running_sync_state"])
+	require.Equal(t, float64(8), jobCollectorMetrics(t, prefix+"evicted")["ccr_job_running_lag_total"])
+	require.Equal(t, float64(3), jobCollectorMetrics(t, prefix+"keep")["ccr_job_running_lag_total"])
+
+	// Round 2: evicted job is removed/migrated away. Its Prometheus series must be deleted.
+	db.jobs = []string{prefix + "keep"}
+	require.NoError(t, collector.updateMetrics())
+
+	require.Empty(t, jobCollectorMetrics(t, prefix+"evicted"), "evicted job metrics must be cleaned up")
+	require.Empty(t, jobCollectorMetrics(t, prefix+"nil_status"), "removed job metrics must be cleaned up")
+	require.Empty(t, jobCollectorMetrics(t, prefix+"nil_resp"), "removed nil_resp job metrics must be cleaned up")
+	require.Equal(t, float64(3), jobCollectorMetrics(t, prefix+"keep")["ccr_job_running_lag_total"])
+
+	// Round 3: DB list failure must not falsely delete active job metrics.
+	db.listErr = errors.New("meta db down")
+	require.Error(t, collector.updateMetrics())
+	require.Equal(t, float64(3), jobCollectorMetrics(t, prefix+"keep")["ccr_job_running_lag_total"])
+}

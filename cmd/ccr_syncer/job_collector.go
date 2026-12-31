@@ -35,6 +35,7 @@ type JobCollector struct {
 	hostInfo string
 	factory  *ccr.Factory
 	stop     chan struct{}
+	lastJobs map[string]struct{}
 }
 
 func NewJobCollector(db storage.DB, hostInfo string, factory *ccr.Factory) *JobCollector {
@@ -76,7 +77,9 @@ func (c *JobCollector) updateMetrics() error {
 	log.Debugf("JobCollector fetched %d jobs for hostInfo: %s", len(jobs), c.hostInfo)
 
 	runningJobNum := 0
+	currentJobs := make(map[string]struct{}, len(jobs))
 	for _, jobName := range jobs {
+		currentJobs[jobName] = struct{}{}
 		jobInfo, err := loadJobInfo(jobName, c.db)
 		if err != nil {
 			log.Warnf("load job %s info failed: %+v", jobName, err)
@@ -107,6 +110,14 @@ func (c *JobCollector) updateMetrics() error {
 		xmetrics.UpdateJobLag(jobName, lag, interval)
 	}
 	xmetrics.UpdateJobNum(runningJobNum)
+
+	// Clean up Prometheus series for jobs that were deleted or migrated off this syncer.
+	for prevJobName := range c.lastJobs {
+		if _, stillPresent := currentJobs[prevJobName]; !stillPresent {
+			xmetrics.DeleteJobMetrics(prevJobName)
+		}
+	}
+	c.lastJobs = currentJobs
 
 	return nil
 }
@@ -152,9 +163,17 @@ func (c *JobCollector) getJobLag(spec *base.Spec, commitSeq int64) (int64, float
 		return 0, 0, xerror.Wrapf(err, xerror.Normal, "rpc get bin log failed")
 	}
 
-	if status := resp.GetStatus(); status.GetStatusCode() != tstatus.TStatusCode_OK {
-		return 0, 0, xerror.Errorf(xerror.Normal, "get binlog lag failed, status: %s",
-			utils.FirstOr(status.GetErrorMsgs(), status.GetStatusCode().String()))
+	if resp == nil {
+		return 0, 0, xerror.Errorf(xerror.Normal, "get binlog lag failed, status: empty response")
+	}
+
+	status := resp.GetStatus()
+	if status == nil || status.GetStatusCode() != tstatus.TStatusCode_OK {
+		statusMsg := "empty status"
+		if status != nil {
+			statusMsg = utils.FirstOr(status.GetErrorMsgs(), status.GetStatusCode().String())
+		}
+		return 0, 0, xerror.Errorf(xerror.Normal, "get binlog lag failed, status: %s", statusMsg)
 	}
 
 	lag := resp.GetLag()

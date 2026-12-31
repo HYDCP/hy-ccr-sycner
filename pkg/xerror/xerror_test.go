@@ -108,7 +108,7 @@ func TestIs(t *testing.T) {
 	assert.True(t, xerr.IsRecoverable())
 	assert.Equal(t, xerr.Category(), Meta)
 	// t.Logf("xerr: %s", xerr.Error())
-	assert.Equal(t, errBackendNotFound.Error(), errBackendNotFound.Error())
+	assert.Equal(t, errBackendNotFound.Error(), xerr.Error())
 }
 
 func TestPanic(t *testing.T) {
