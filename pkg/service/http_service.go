@@ -324,7 +324,7 @@ func (s *HttpService) getLagHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	commitSeq := jobProgress.CommitSeq
+	commitSeq := jobProgress.SyncedCommitSeq()
 	resp, err := feRpc.GetBinlogLag(srcSpec, commitSeq)
 	if err != nil {
 		log.Warnf("rpc get binlog failed: %+v", err)
@@ -359,25 +359,35 @@ func (s *HttpService) getLagHandler(w http.ResponseWriter, r *http.Request) {
 	firstCommitSeq := resp.GetFirstCommitSeq()
 	lastCommitSeq := resp.GetLastCommitSeq()
 	nextCommitSeq := resp.GetNextCommitSeq()
+	nextTs := resp.GetNextBinlogTimestamp()
+	lastTs := resp.GetLastBinlogTimestamp()
+	firstTs := resp.GetFirstBinlogTimestamp()
 	var nextBinlogTimestamp, lastBinlogTimestamp, firstBinlogTimestamp string
 
-	if ts := resp.GetNextBinlogTimestamp(); ts != -1 {
-		nextBinlogTimestamp = ConvertTimestampToString(ts)
+	const placeholderBinlogTimestamp = "1970-01-01 08:00:00"
+	if nextTs > 0 {
+		nextBinlogTimestamp = ConvertTimestampToString(nextTs)
 	} else {
-		nextBinlogTimestamp = "1970-01-01 08:00:00"
+		nextBinlogTimestamp = placeholderBinlogTimestamp
 	}
-	if ts := resp.GetLastBinlogTimestamp(); ts != -1 {
-		lastBinlogTimestamp = ConvertTimestampToString(ts)
+	if lastTs > 0 {
+		lastBinlogTimestamp = ConvertTimestampToString(lastTs)
 	} else {
-		lastBinlogTimestamp = "1970-01-01 08:00:00"
+		lastBinlogTimestamp = placeholderBinlogTimestamp
 	}
-	if ts := resp.GetFirstBinlogTimestamp(); ts != -1 {
-		firstBinlogTimestamp = ConvertTimestampToString(ts)
+	if firstTs > 0 {
+		firstBinlogTimestamp = ConvertTimestampToString(firstTs)
 	} else {
-		firstBinlogTimestamp = "1970-01-01 08:00:00"
+		firstBinlogTimestamp = placeholderBinlogTimestamp
 	}
 
-	timeInterval := CalculateTimeDifferenceInSeconds(lastBinlogTimestamp, nextBinlogTimestamp)
+	var timeInterval float64
+	if lag > 0 && nextTs > 0 && lastTs > 0 {
+		timeInterval = CalculateTimeDifferenceInSeconds(lastBinlogTimestamp, nextBinlogTimestamp)
+		if timeInterval < 0 {
+			timeInterval = 0
+		}
+	}
 
 	lagResult = &result{
 		defaultResult:        newSuccessResult(),
@@ -737,7 +747,7 @@ func (s *HttpService) showJobStateHandler(w http.ResponseWriter, r *http.Request
 			return
 		}
 
-		commitSeq := jobProgress.CommitSeq
+		commitSeq := jobProgress.SyncedCommitSeq()
 		resp, err := feRpc.GetBinlogLag(srcSpec, commitSeq)
 		if err != nil {
 			log.Warnf("rpc get binlog failed: %+v", err)
