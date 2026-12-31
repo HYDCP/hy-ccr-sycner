@@ -147,6 +147,7 @@ func TestGetLagRejectsNonOkAndNilFeStatus(t *testing.T) {
 
 	addJob("job_disabled", "t_disabled")
 	addJob("job_nil_status", "t_nil_status")
+	addJob("job_nil_resp", "t_nil_resp")
 	addJob("job_ok", "t_ok")
 
 	rpcStub := &stubLagRpcFactory{
@@ -158,6 +159,7 @@ func TestGetLagRejectsNonOkAndNilFeStatus(t *testing.T) {
 				},
 			},
 			"t_nil_status": {},
+			"t_nil_resp":   nil,
 			"t_ok": {
 				Status:               &tstatus.TStatus{StatusCode: tstatus.TStatusCode_OK},
 				Lag:                  int64Ptr(7),
@@ -201,7 +203,21 @@ func TestGetLagRejectsNonOkAndNilFeStatus(t *testing.T) {
 	require.False(t, nilResp.Success)
 	require.NotEmpty(t, nilResp.ErrorMsg)
 
-	// 3. OK status returns real lag.
+	// 3. Nil response (nil, nil from RPC) must return success=false without panicking.
+	recNilResp := httptest.NewRecorder()
+	require.NotPanics(t, func() {
+		srv.getLagHandler(recNilResp, httptest.NewRequest(http.MethodPost, "/get_lag", bytes.NewBufferString(`{"name":"job_nil_resp"}`)))
+	})
+	require.Equal(t, http.StatusOK, recNilResp.Code)
+	var nilBodyResp struct {
+		Success  bool   `json:"success"`
+		ErrorMsg string `json:"error_msg"`
+	}
+	require.NoError(t, json.Unmarshal(recNilResp.Body.Bytes(), &nilBodyResp))
+	require.False(t, nilBodyResp.Success)
+	require.Contains(t, nilBodyResp.ErrorMsg, "empty response")
+
+	// 4. OK status returns real lag.
 	recOK := httptest.NewRecorder()
 	srv.getLagHandler(recOK, httptest.NewRequest(http.MethodPost, "/get_lag", bytes.NewBufferString(`{"name":"job_ok"}`)))
 	require.Equal(t, http.StatusOK, recOK.Code)
@@ -239,6 +255,7 @@ func TestViewReusesFactoryFixesLagSecsAndEscapesOutputs(t *testing.T) {
 	addJob("job_backlog", "t_backlog", xssReason)
 	addJob("job_caught_up", "t_caught_up", "normal")
 	addJob("job_fe_err", "t_fe_err", "err_job")
+	addJob("job_nil_resp", "t_nil_resp", "nil_resp_job")
 
 	rpcStub := &stubLagRpcFactory{
 		responses: map[string]*festruct.TGetBinlogLagResult_{
@@ -262,6 +279,7 @@ func TestViewReusesFactoryFixesLagSecsAndEscapesOutputs(t *testing.T) {
 					ErrorMsgs:  []string{"binlog disabled"},
 				},
 			},
+			"t_nil_resp": nil,
 		},
 	}
 
@@ -269,12 +287,14 @@ func TestViewReusesFactoryFixesLagSecsAndEscapesOutputs(t *testing.T) {
 	jm := ccr.NewJobManager(db, factory, hostInfo)
 	srv := NewHttpServer("127.0.0.1", 19194, db, jm)
 
-	// 1. type=json: valid JSON despite quotes/XSS in FullSyncReason, accurate LagSec, -1 on FE error.
+	// 1. type=json: valid JSON despite quotes/XSS in FullSyncReason, accurate LagSec, -1 on FE error or nil resp.
 	recJSON := httptest.NewRecorder()
-	srv.showJobStateHandler(recJSON, httptest.NewRequest(http.MethodGet, "/view?type=json", nil))
+	require.NotPanics(t, func() {
+		srv.showJobStateHandler(recJSON, httptest.NewRequest(http.MethodGet, "/view?type=json", nil))
+	})
 	require.Equal(t, http.StatusOK, recJSON.Code)
 	require.Equal(t, "application/json", recJSON.Header().Get("Content-Type"))
-	require.Equal(t, int32(3), rpcStub.newFeCalls.Load(), "/view must obtain FeRpc through JobManager factory")
+	require.Equal(t, int32(4), rpcStub.newFeCalls.Load(), "/view must obtain FeRpc through JobManager factory")
 
 	var viewResp struct {
 		Success bool `json:"success"`
@@ -287,7 +307,7 @@ func TestViewReusesFactoryFixesLagSecsAndEscapesOutputs(t *testing.T) {
 	}
 	require.NoError(t, json.Unmarshal(recJSON.Body.Bytes(), &viewResp))
 	require.True(t, viewResp.Success)
-	require.Len(t, viewResp.Jobs, 3)
+	require.Len(t, viewResp.Jobs, 4)
 
 	byName := make(map[string]struct {
 		lag, lagSec, reason string
@@ -306,6 +326,9 @@ func TestViewReusesFactoryFixesLagSecsAndEscapesOutputs(t *testing.T) {
 
 	require.Equal(t, "-1", byName["job_fe_err"].lag)
 	require.Equal(t, "-1", byName["job_fe_err"].lagSec)
+
+	require.Equal(t, "-1", byName["job_nil_resp"].lag)
+	require.Equal(t, "-1", byName["job_nil_resp"].lagSec)
 
 	// 2. type=html: escapes HTML special characters to prevent XSS.
 	recHTML := httptest.NewRecorder()

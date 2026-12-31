@@ -342,8 +342,16 @@ func (s *HttpService) getLagHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if resp == nil {
+		log.Warnf("get binlog lag failed, job: %s, empty response", request.Name)
+		lagResult = &result{
+			defaultResult: newErrorResult("get binlog lag failed: empty response"),
+		}
+		return
+	}
+
 	status := resp.GetStatus()
-	if resp == nil || status == nil || status.GetStatusCode() != tstatus.TStatusCode_OK {
+	if status == nil || status.GetStatusCode() != tstatus.TStatusCode_OK {
 		errMsg := "get binlog lag failed: empty status"
 		if status != nil {
 			errMsg = utils.FirstOr(status.GetErrorMsgs(), status.GetStatusCode().String())
@@ -782,21 +790,19 @@ func (s *HttpService) showJobStateHandler(w http.ResponseWriter, r *http.Request
 			return
 		}
 
-		status := resp.GetStatus()
+		var status *tstatus.TStatus
+		if resp != nil {
+			status = resp.GetStatus()
+		}
 		lagStatusOK := resp != nil && status != nil && status.GetStatusCode() == tstatus.TStatusCode_OK
 		if !lagStatusOK {
 			log.Warnf("get binlog lag failed, job: %s, status: %v", jobName, status)
 		}
 
-		lag := resp.GetLag()
 		if lagStatusOK {
+			lag := resp.GetLag()
 			line = append(line, fmt.Sprintf("%v", lag))
-		} else {
-			// Keep the column numeric, -1 means the lag is unavailable.
-			line = append(line, "-1")
-		}
-		// lag(secs): time span between the oldest unsynced binlog and the latest binlog.
-		if lagStatusOK {
+			// lag(secs): time span between the oldest unsynced binlog and the latest binlog.
 			var lagSecs float64
 			nextTsMs := resp.GetNextBinlogTimestamp()
 			lastTsMs := resp.GetLastBinlogTimestamp()
@@ -805,7 +811,8 @@ func (s *HttpService) showJobStateHandler(w http.ResponseWriter, r *http.Request
 			}
 			line = append(line, strconv.FormatFloat(lagSecs, 'f', -1, 64))
 		} else {
-			line = append(line, "-1")
+			// Keep the columns numeric, -1 means the lag is unavailable.
+			line = append(line, "-1", "-1")
 		}
 
 		// sync state

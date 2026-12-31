@@ -896,7 +896,7 @@ func (j *Job) partialSync() error {
 			return err
 		}
 
-		log.Debugf("partial sync job info size: %d, bytes: %.128s", len(jobInfoBytes), string(jobInfoBytes))
+		log.Debugf("partial sync job info size: %d", len(jobInfoBytes))
 		snapshotResp.SetJobInfo(jobInfoBytes)
 
 		j.progress.NextSubVolatile(RestoreSnapshot, inMemoryData)
@@ -1464,7 +1464,7 @@ func (j *Job) fullSyncWithPermit() error {
 		if err != nil {
 			return err
 		}
-		log.Debugf("fullsync job info size: %d, bytes: %.128s", len(jobInfoBytes), string(jobInfoBytes))
+		log.Debugf("fullsync job info size: %d", len(jobInfoBytes))
 		snapshotResp.SetJobInfo(jobInfoBytes)
 
 		j.progress.NextSubVolatile(RestoreSnapshot, inMemoryData)

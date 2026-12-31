@@ -352,18 +352,20 @@ func TestJobCollectorCleansStalePrometheusMetricsAndHandlesNilStatus(t *testing.
 	require.NoError(t, err)
 
 	db := &lagTestDB{
-		jobs: []string{prefix + "keep", prefix + "evicted", prefix + "nil_status"},
+		jobs: []string{prefix + "keep", prefix + "evicted", prefix + "nil_status", prefix + "nil_resp"},
 		infos: map[string]string{
 			prefix + "keep":       jobInfo("keep"),
 			prefix + "evicted":    jobInfo("evicted"),
 			prefix + "nil_status": jobInfo("nil_status"),
+			prefix + "nil_resp":   jobInfo("nil_resp"),
 		},
 		progress: string(progress),
 	}
 	fe := &lagTestFeRPC{lags: map[string]*frontendservice.TGetBinlogLagResult_{
 		"keep":       jobCollectorLagResponse(3, 1000),
 		"evicted":    jobCollectorLagResponse(8, 4000),
-		"nil_status": {}, // nil Status must not panic or fabricate lag=0
+		"nil_status": {},  // nil Status must not panic or fabricate lag=0
+		"nil_resp":   nil, // nil response must not panic or fabricate lag=0
 	}}
 	var published []*ccr.JobLagSnapshot
 	collector := NewJobCollector(db, "syncer", &ccr.Factory{IRpcFactory: &lagTestRPCFactory{fe: fe}},
@@ -373,6 +375,7 @@ func TestJobCollectorCleansStalePrometheusMetricsAndHandlesNilStatus(t *testing.
 		xmetrics.DeleteJobMetrics(prefix + "keep")
 		xmetrics.DeleteJobMetrics(prefix + "evicted")
 		xmetrics.DeleteJobMetrics(prefix + "nil_status")
+		xmetrics.DeleteJobMetrics(prefix + "nil_resp")
 	})
 
 	require.NotPanics(t, func() {
@@ -381,6 +384,8 @@ func TestJobCollectorCleansStalePrometheusMetricsAndHandlesNilStatus(t *testing.
 	require.Len(t, published, 1)
 	require.Contains(t, published[0].Jobs[prefix+"nil_status"].Error, "empty status")
 	require.NotContains(t, jobCollectorMetrics(t, prefix+"nil_status"), "ccr_job_running_lag_total")
+	require.Contains(t, published[0].Jobs[prefix+"nil_resp"].Error, "empty response")
+	require.NotContains(t, jobCollectorMetrics(t, prefix+"nil_resp"), "ccr_job_running_lag_total")
 	require.Equal(t, float64(8), jobCollectorMetrics(t, prefix+"evicted")["ccr_job_running_lag_total"])
 	require.Equal(t, float64(3), jobCollectorMetrics(t, prefix+"keep")["ccr_job_running_lag_total"])
 
@@ -390,5 +395,6 @@ func TestJobCollectorCleansStalePrometheusMetricsAndHandlesNilStatus(t *testing.
 
 	require.Empty(t, jobCollectorMetrics(t, prefix+"evicted"), "evicted job metrics must be cleaned up")
 	require.Empty(t, jobCollectorMetrics(t, prefix+"nil_status"), "removed job metrics must be cleaned up")
+	require.Empty(t, jobCollectorMetrics(t, prefix+"nil_resp"), "removed nil_resp job metrics must be cleaned up")
 	require.Equal(t, float64(3), jobCollectorMetrics(t, prefix+"keep")["ccr_job_running_lag_total"])
 }

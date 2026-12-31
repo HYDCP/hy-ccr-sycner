@@ -16,11 +16,24 @@
 // under the License
 package base
 
+import "fmt"
+
 type NetworkAddr struct {
 	Ip   string `json:"ip"`
 	Port uint16 `json:"port"`
 }
+
 type ExtraInfo struct {
 	BeNetworkMap map[int64]NetworkAddr `json:"be_network_map"`
 	Token        string                `json:"token"`
+}
+
+// String masks Token so formatting ExtraInfo by value, pointer, or inside
+// composite structs/maps (e.g. trace logs or marshal errors) never leaks it.
+func (e ExtraInfo) String() string {
+	token := ""
+	if e.Token != "" {
+		token = "******"
+	}
+	return fmt.Sprintf("{BeNetworkMap:%v Token:%s}", e.BeNetworkMap, token)
 }

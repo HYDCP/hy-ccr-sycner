@@ -164,14 +164,15 @@ for name in "${PID_FILES[@]}"; do
         fi
 
         # kill pid process and check it
-        if kill "-${signum}" "${pid}" >/dev/null 2>&1; then
+        cur_signum="${signum}"
+        if kill "-${cur_signum}" "${pid}" >/dev/null 2>&1; then
             waited=0
             while true; do
                 if kill -0 "${pid}" >/dev/null 2>&1; then
-                    if [[ "${signum}" -eq 15 ]] && [[ "${waited}" -ge "${GRACE_TIMEOUT}" ]]; then
+                    if [[ "${cur_signum}" -eq 15 ]] && [[ "${waited}" -ge "${GRACE_TIMEOUT}" ]]; then
                         echo "WARN: syncer pid ${pid} did not stop within ${GRACE_TIMEOUT}s after SIGTERM, sending SIGKILL"
                         kill -9 "${pid}" >/dev/null 2>&1 || true
-                        signum=9
+                        cur_signum=9
                     fi
                     echo "waiting syncer to stop, pid: ${pid}"
                     sleep 2

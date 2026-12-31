@@ -212,8 +212,8 @@ func (jm *JobManager) runJob(job *Job) {
 				jm.lock.Lock()
 				delete(jm.jobs, job.Name)
 				jm.refreshJobsViewLocked()
-				jm.lock.Unlock()
 				xmetrics.DeleteJobMetrics(job.Name)
+				jm.lock.Unlock()
 				log.Infof("job [%s] goroutine exited, removed from map", job.Name)
 			}
 

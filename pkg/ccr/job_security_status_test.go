@@ -18,6 +18,7 @@ package ccr
 
 import (
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -26,6 +27,7 @@ import (
 	"github.com/selectdb/ccr_syncer/pkg/ccr/base"
 	"github.com/selectdb/ccr_syncer/pkg/rpc"
 	"github.com/selectdb/ccr_syncer/pkg/storage"
+	log "github.com/sirupsen/logrus"
 	logtest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/require"
 )
@@ -74,6 +76,57 @@ func TestGenExtraInfoOmitsMasterTokenFromLogs(t *testing.T) {
 		}
 	}
 	require.True(t, tokenLogged, "expected gen extra info log entry")
+}
+
+func TestAddExtraInfoTraceLogAndErrorMaskMasterToken(t *testing.T) {
+	const secretToken = "SUPER_SECRET_TRACE_TOKEN_54321"
+
+	job := &Job{
+		Name: "trace_token_test_job",
+		srcMeta: &masterTokenTestMeta{
+			token: secretToken,
+			backends: []*base.Backend{
+				{Id: 2001, Host: "10.0.0.20", HttpPort: 8040},
+			},
+		},
+	}
+
+	prevLevel := log.GetLevel()
+	log.SetLevel(log.TraceLevel)
+	defer log.SetLevel(prevLevel)
+
+	hook := logtest.NewGlobal()
+	defer hook.Reset()
+
+	jobInfoBytes, err := job.addExtraInfo([]byte(`{"job_id":123}`))
+	require.NoError(t, err)
+
+	// Returned JSON payload must retain the real masterToken for Doris FE/BE RPC.
+	var payload struct {
+		JobID     int64          `json:"job_id"`
+		ExtraInfo base.ExtraInfo `json:"extra_info"`
+	}
+	require.NoError(t, json.Unmarshal(jobInfoBytes, &payload))
+	require.Equal(t, int64(123), payload.JobID)
+	require.Equal(t, secretToken, payload.ExtraInfo.Token)
+
+	var traceLogged bool
+	for _, entry := range hook.AllEntries() {
+		require.NotContains(t, entry.Message, secretToken, "log entry leaked master token at level %s: %s", entry.Level, entry.Message)
+		if entry.Level == log.TraceLevel && strings.Contains(entry.Message, "snapshot extra info:") {
+			traceLogged = true
+			require.Contains(t, entry.Message, "Token:******")
+		}
+	}
+	require.True(t, traceLogged, "expected snapshot extra info trace log entry")
+
+	// Formatting jobInfoMap (used in marshal error reporting) must also mask Token.
+	errFormatted := fmt.Sprintf("marshal jobInfo failed, jobInfo: %v", map[string]interface{}{
+		"job_id":     123,
+		"extra_info": &payload.ExtraInfo,
+	})
+	require.NotContains(t, errFormatted, secretToken)
+	require.Contains(t, errFormatted, "Token:******")
 }
 
 func TestRecoveredPausedJobInitializesRawStatus(t *testing.T) {

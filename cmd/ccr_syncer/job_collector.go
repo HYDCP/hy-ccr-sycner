@@ -203,8 +203,12 @@ func (c *JobCollector) getJobLag(spec *base.Spec, commitSeq int64) (jobLagSample
 		return jobLagSample{}, xerror.Wrapf(err, xerror.Normal, "rpc get bin log failed")
 	}
 
+	if resp == nil {
+		return jobLagSample{}, xerror.Errorf(xerror.Normal, "get binlog lag failed, status: empty response")
+	}
+
 	status := resp.GetStatus()
-	if resp == nil || status == nil || status.GetStatusCode() != tstatus.TStatusCode_OK {
+	if status == nil || status.GetStatusCode() != tstatus.TStatusCode_OK {
 		statusMsg := "empty status"
 		if status != nil {
 			statusMsg = utils.FirstOr(status.GetErrorMsgs(), status.GetStatusCode().String())
