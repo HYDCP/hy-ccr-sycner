@@ -22,6 +22,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"html"
 	"io"
 	"net/http"
 	"reflect"
@@ -32,7 +33,6 @@ import (
 
 	"github.com/selectdb/ccr_syncer/pkg/ccr"
 	"github.com/selectdb/ccr_syncer/pkg/ccr/base"
-	"github.com/selectdb/ccr_syncer/pkg/rpc"
 	tstatus "github.com/selectdb/ccr_syncer/pkg/rpc/kitex_gen/status"
 	"github.com/selectdb/ccr_syncer/pkg/storage"
 	"github.com/selectdb/ccr_syncer/pkg/utils"
@@ -334,8 +334,20 @@ func (s *HttpService) getLagHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if status := resp.GetStatus(); status.GetStatusCode() != tstatus.TStatusCode_OK {
-		errMsg := utils.FirstOr(status.GetErrorMsgs(), status.GetStatusCode().String())
+	if resp == nil {
+		log.Warnf("get binlog lag failed, job: %s, empty response", request.Name)
+		lagResult = &result{
+			defaultResult: newErrorResult("get binlog lag failed: empty response"),
+		}
+		return
+	}
+
+	status := resp.GetStatus()
+	if status == nil || status.GetStatusCode() != tstatus.TStatusCode_OK {
+		errMsg := "get binlog lag failed: empty status"
+		if status != nil {
+			errMsg = utils.FirstOr(status.GetErrorMsgs(), status.GetStatusCode().String())
+		}
 		log.Warnf("get binlog lag failed, job: %s, status: %v", request.Name, status)
 		lagResult = &result{
 			defaultResult: newErrorResult(errMsg),
@@ -713,7 +725,12 @@ func (s *HttpService) showJobStateHandler(w http.ResponseWriter, r *http.Request
 			jobProgress.PersistData = ""
 		}
 		srcSpec := &job.Src
-		feRpc, err := rpc.NewFeRpc(srcSpec)
+		if s.jobManager == nil || s.jobManager.GetFactory() == nil {
+			log.Warnf("new fe rpc failed: rpc factory is nil")
+			result = "rpc factory is not initialized"
+			return
+		}
+		feRpc, err := s.jobManager.GetFactory().NewFeRpc(srcSpec)
 		if err != nil {
 			log.Warnf("new fe rpc failed: %+v", err)
 			result = err.Error()
@@ -728,40 +745,29 @@ func (s *HttpService) showJobStateHandler(w http.ResponseWriter, r *http.Request
 			return
 		}
 
-		status := resp.GetStatus()
-		lagStatusOK := status.GetStatusCode() == tstatus.TStatusCode_OK
+		var status *tstatus.TStatus
+		if resp != nil {
+			status = resp.GetStatus()
+		}
+		lagStatusOK := resp != nil && status != nil && status.GetStatusCode() == tstatus.TStatusCode_OK
 		if !lagStatusOK {
 			log.Warnf("get binlog lag failed, job: %s, status: %v", jobName, status)
 		}
 
-		lag := resp.GetLag()
 		if lagStatusOK {
+			lag := resp.GetLag()
 			line = append(line, fmt.Sprintf("%v", lag))
+			// lag(secs): time span between the oldest unsynced binlog and the latest binlog.
+			var lagSecs float64
+			nextTsMs := resp.GetNextBinlogTimestamp()
+			lastTsMs := resp.GetLastBinlogTimestamp()
+			if lag > 0 && nextTsMs > 0 && lastTsMs > nextTsMs {
+				lagSecs = float64(lastTsMs-nextTsMs) / 1000.0
+			}
+			line = append(line, strconv.FormatFloat(lagSecs, 'f', -1, 64))
 		} else {
-			// Keep the column numeric, -1 means the lag is unavailable.
-			line = append(line, "-1")
-		}
-		// lag(secs)
-		var lastBinlogTimestamp, firstBinlogTimestamp string
-
-		if ts := resp.GetLastBinlogTimestamp(); ts != -1 {
-			lastBinlogTimestamp = ConvertTimestampToString(ts)
-		} else {
-			lastBinlogTimestamp = "1970-01-01 08:00:00"
-		}
-		if ts := resp.GetFirstBinlogTimestamp(); ts != -1 {
-			firstBinlogTimestamp = ConvertTimestampToString(ts)
-		} else {
-			firstBinlogTimestamp = "1970-01-01 08:00:00"
-		}
-
-		totalTime := CalculateTimeDifferenceInSeconds(lastBinlogTimestamp, firstBinlogTimestamp)
-		if lagStatusOK && totalTime > 0 {
-			line = append(line, fmt.Sprintf("%v", lag/int64(totalTime)))
-		} else if lagStatusOK {
-			line = append(line, fmt.Sprintf("%v", 0))
-		} else {
-			line = append(line, "-1")
+			// Keep the columns numeric, -1 means the lag is unavailable.
+			line = append(line, "-1", "-1")
 		}
 
 		// sync state
@@ -787,13 +793,22 @@ func (s *HttpService) showJobStateHandler(w http.ResponseWriter, r *http.Request
 	var sb strings.Builder
 	switch r.URL.RawQuery {
 	case "type=html":
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		sb.WriteString("<!DOCTYPE html>\n")
 		sb.WriteString("<html>\n<head>\n<title>Jobs State</title>\n</head>\n<body>\n")
 		sb.WriteString("<table border='1' style='border-collapse: collapse;'>\n")
-		sb.WriteString("<tr><th>" + strings.Join(header, "</th><th>") + "</th></tr>\n")
+		escapedHeader := make([]string, len(header))
+		for i, col := range header {
+			escapedHeader[i] = html.EscapeString(col)
+		}
+		sb.WriteString("<tr><th>" + strings.Join(escapedHeader, "</th><th>") + "</th></tr>\n")
 
 		for _, states := range data {
-			sb.WriteString("<tr><td>" + strings.Join(states, "</td><td>") + "</td></tr>\n")
+			escaped := make([]string, len(states))
+			for i, cell := range states {
+				escaped[i] = html.EscapeString(cell)
+			}
+			sb.WriteString("<tr><td>" + strings.Join(escaped, "</td><td>") + "</td></tr>\n")
 		}
 
 		sb.WriteString("</table>\n</body>\n</html>\n")
@@ -813,31 +828,52 @@ func (s *HttpService) showJobStateHandler(w http.ResponseWriter, r *http.Request
 			sb.WriteString(strings.Join(states, "\t") + "\n")
 		}
 	case "type=json":
-		// raw type output would using json
-		sb.WriteString("{\"success\":true,\"jobs\":[")
-		rowNumber := len(data)
-		for _, states := range data {
-			rowNumber = rowNumber - 1
-			sb.WriteString("{")
-			sb.WriteString("\"jobName\":\"" + states[0] + "\",")
-			sb.WriteString("\"type\":\"" + states[1] + "\",")
-			sb.WriteString("\"lag\":\"" + states[2] + "\",")
-			sb.WriteString("\"lagSec\":\"" + states[3] + "\",")
-			sb.WriteString("\"syncState\":\"" + states[4] + "\",")
-			sb.WriteString("\"subSyncState\":\"" + states[5] + "\",")
-			sb.WriteString("\"lastFullSyncTime\":\"" + states[6] + "\",")
-			sb.WriteString("\"lastFullSyncReason\":\"" + states[7] + "\",")
-			sb.WriteString("\"isHostMapping\":\"" + states[8] + "\",")
-			sb.WriteString("\"otherArgs\":\"" + states[9] + "\"")
-			sb.WriteString("}")
-			if rowNumber > 0 {
-				sb.WriteString(",")
-			}
+		w.Header().Set("Content-Type", "application/json")
+		type viewJobItem struct {
+			JobName            string `json:"jobName"`
+			Type               string `json:"type"`
+			Lag                string `json:"lag"`
+			LagSec             string `json:"lagSec"`
+			SyncState          string `json:"syncState"`
+			SubSyncState       string `json:"subSyncState"`
+			LastFullSyncTime   string `json:"lastFullSyncTime"`
+			LastFullSyncReason string `json:"lastFullSyncReason"`
+			IsHostMapping      string `json:"isHostMapping"`
+			OtherArgs          string `json:"otherArgs"`
 		}
-		sb.WriteString("]}")
+		type viewJsonResp struct {
+			Success bool          `json:"success"`
+			Jobs    []viewJobItem `json:"jobs"`
+		}
+		items := make([]viewJobItem, 0, len(data))
+		for _, states := range data {
+			items = append(items, viewJobItem{
+				JobName:            states[0],
+				Type:               states[1],
+				Lag:                states[2],
+				LagSec:             states[3],
+				SyncState:          states[4],
+				SubSyncState:       states[5],
+				LastFullSyncTime:   states[6],
+				LastFullSyncReason: states[7],
+				IsHostMapping:      states[8],
+				OtherArgs:          states[9],
+			})
+		}
+		encoded, err := json.Marshal(&viewJsonResp{
+			Success: true,
+			Jobs:    items,
+		})
+		if err != nil {
+			log.Warnf("marshal view jobs failed: %+v", err)
+			result = err.Error()
+			return
+		}
+		sb.Write(encoded)
 	default:
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		log.Warnf("show job state with unknow type: %+v", r.URL.RawQuery)
-		result = fmt.Sprintf("show job state with unknow type: %+v", r.URL.RawQuery)
+		result = fmt.Sprintf("show job state with unknow type: %s", html.EscapeString(r.URL.RawQuery))
 		return
 	}
 	result = sb.String()
@@ -953,10 +989,18 @@ func (s *HttpService) jobDetailHandler(w http.ResponseWriter, r *http.Request) {
 			defaultResult: newErrorResult(err.Error()),
 		}
 	} else {
+		redactSpecPassword(&jobDetail.Src)
+		redactSpecPassword(&jobDetail.Dest)
 		jobResult = &result{
 			defaultResult: newSuccessResult(),
 			JobDetail:     &jobDetail,
 		}
+	}
+}
+
+func redactSpecPassword(spec *base.Spec) {
+	if spec != nil && spec.Password != "" {
+		spec.Password = "******"
 	}
 }
 

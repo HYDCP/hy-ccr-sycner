@@ -30,22 +30,19 @@ import (
 
 // commit_seq flag default 0
 var (
-	commitSeq int64
-	db        string
-	table     string
+	commitSeq   int64
+	numAcquired int64
+	db          string
+	table       string
 )
 
 func init_flags() {
 	flag.Int64Var(&commitSeq, "commit_seq", 0, "commit_seq")
+	flag.Int64Var(&numAcquired, "num_acquired", 1, "num_acquired")
 	flag.StringVar(&db, "db", "ccr", "db")
 	flag.StringVar(&table, "table", "src_1", "table")
 
 	flag.Parse()
-}
-
-func init() {
-	init_flags()
-	u.InitLog()
 }
 
 func test_get_binlog(spec *base.Spec) {
@@ -55,8 +52,8 @@ func test_get_binlog(spec *base.Spec) {
 		panic(err)
 	}
 	t_spec := *spec
-	resp, err := rpc.GetBinlog(&t_spec, commitSeq)
-	// resp, err := rpc.GetBinlog(spec, commitSeq)
+	resp, err := rpc.GetBinlog(&t_spec, commitSeq, numAcquired)
+	// resp, err := rpc.GetBinlog(spec, commitSeq, numAcquired)
 	if err != nil {
 		panic(err)
 	}
@@ -65,6 +62,10 @@ func test_get_binlog(spec *base.Spec) {
 		log.Infof("binlog: %v", binlog)
 	}
 	log.Infof("resp binlogs: %v", resp.GetBinlogs())
+	if len(resp.GetBinlogs()) == 0 {
+		log.Infof("no binlogs returned")
+		return
+	}
 
 	binlog := resp.GetBinlogs()[0]
 	jsonData := binlog.GetData()
@@ -108,6 +109,9 @@ func test_get_binlog(spec *base.Spec) {
 }
 
 func main() {
+	init_flags()
+	u.InitLog()
+
 	src := &base.Spec{
 		Frontend: base.Frontend{
 			Host:       "localhost",

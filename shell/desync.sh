@@ -13,7 +13,7 @@ usage() {
 
 # parse cli args
 host="127.0.0.1"
-port="9030"
+port="9190"
 job=""
 while getopts ":h:p:j:" opt; do
     case $opt in
