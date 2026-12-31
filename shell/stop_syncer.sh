@@ -24,10 +24,13 @@ usage() {
     echo "
 Usage: $0 <options>
   Optional options:
-    [no option]         stop all Syncers which pid files in current dir
+    [no option]         stop all Syncers which pid files in current dir (graceful SIGTERM with timeout fallback)
     --pid_dir           specify the path of pid files
     --files             specify pid files corresponding to Syncers that need to be stopped
     --host & --port     specify host and port corresponding to the Syncer which need to be stopped
+    --grace             stop Syncer gracefully with SIGTERM (default behavior)
+    --force             force stop Syncer immediately with SIGKILL
+    --timeout <secs>    graceful stop timeout in seconds before falling back to SIGKILL (default: 30)
   Eg.
     sh stop_syncer.sh --files \"a.pid b.pid c.pid\"
         stop Syncers a, b, c which pid files in current dir
@@ -46,16 +49,21 @@ Usage: $0 <options>
 
 OPTS="$(getopt \
     -n "$0" \
-    -o '' \
     -o 'h' \
     -l 'help' \
     -l 'pid_dir:' \
     -l 'files:' \
     -l 'host:' \
     -l 'port:' \
+    -l 'grace' \
+    -l 'force' \
+    -l 'timeout:' \
     -- "$@")"
 
 eval set -- "${OPTS}"
+
+FORCE=0
+GRACE_TIMEOUT=30
 
 while true; do
     case "$1" in
@@ -75,6 +83,18 @@ while true; do
         PORT=$2
         shift 2
         ;;
+    --grace)
+        FORCE=0
+        shift
+        ;;
+    --force)
+        FORCE=1
+        shift
+        ;;
+    --timeout)
+        GRACE_TIMEOUT=$2
+        shift 2
+        ;;
     -h)
         usage
         ;;
@@ -89,6 +109,11 @@ while true; do
 done
 export PID_DIR
 
+if ! [[ "${GRACE_TIMEOUT}" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: invalid --timeout value: ${GRACE_TIMEOUT}"
+    exit 1
+fi
+
 SINGLE_FILENAME=""
 if [[ -n "${HOST}" ]] && [[ -n "${PORT}" ]]; then
     SINGLE_FILENAME="${HOST}_${PORT}"
@@ -100,16 +125,20 @@ elif [[ -n "${SINGLE_FILENAME}" ]]; then
     PID_FILES+=("${SINGLE_FILENAME}.pid")
 else
     for file in "$PID_DIR"/*.pid; do
-        PID_FILES+=($(basename "$file"))
+        [[ -e "$file" ]] || continue
+        PID_FILES+=("$(basename "$file")")
     done
 fi
 
-signum=9
-if [[ "$1" = "--grace" ]]; then
+signum=15
+if [[ "${FORCE}" -eq 1 ]]; then
+    signum=9
+fi
+if [[ "${1:-}" = "--grace" ]]; then
     signum=15
 fi
 
-for name in ${PID_FILES[@]}; do
+for name in "${PID_FILES[@]}"; do
     pidfile="${PID_DIR}/${name}"
 
     if [[ -f "${pidfile}" ]]; then
@@ -123,23 +152,31 @@ for name in ${PID_FILES[@]}; do
 
         # check if pid process exist
         if ! kill -0 "${pid}" 2>&1; then
-            echo "ERROR: be process ${pid} does not exist."
+            echo "ERROR: syncer process ${pid} does not exist."
             exit 1
         fi
 
         pidcomm="$(basename "$(ps -p "${pid}" -o comm=)")"
-        # check if pid process is backend process
+        # check if pid process is syncer process
         if [[ "ccr_syncer" != "${pidcomm}" ]]; then
             echo "ERROR: pid process may not be syncer. "
             exit 1
         fi
 
         # kill pid process and check it
-        if kill "-${signum}" "${pid}" >/dev/null 2>&1; then
+        cur_signum="${signum}"
+        if kill "-${cur_signum}" "${pid}" >/dev/null 2>&1; then
+            waited=0
             while true; do
                 if kill -0 "${pid}" >/dev/null 2>&1; then
-                    echo "waiting be to stop, pid: ${pid}"
+                    if [[ "${cur_signum}" -eq 15 ]] && [[ "${waited}" -ge "${GRACE_TIMEOUT}" ]]; then
+                        echo "WARN: syncer pid ${pid} did not stop within ${GRACE_TIMEOUT}s after SIGTERM, sending SIGKILL"
+                        kill -9 "${pid}" >/dev/null 2>&1 || true
+                        cur_signum=9
+                    fi
+                    echo "waiting syncer to stop, pid: ${pid}"
                     sleep 2
+                    waited=$((waited + 2))
                 else
                     echo "stop ${pidcomm}, and remove pid file. "
                     if [[ -f "${pidfile}" ]]; then rm "${pidfile}"; fi

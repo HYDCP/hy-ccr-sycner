@@ -186,6 +186,22 @@ func UpdateJobNum(num int) {
 	runningJobGauge.Set(float64(num))
 }
 
+// DeleteJobMetrics removes all per-job Prometheus metric series for jobName so
+// deleted or migrated jobs do not leave stale label values behind.
+func DeleteJobMetrics(jobName string) {
+	labels := prometheus.Labels{"name": jobName}
+	errorCounters.DeletePartialMatch(labels)
+	binlogGauges.Delete(labels)
+	handleBinlogCounters.Delete(labels)
+	handleBinlogHistograms.Delete(labels)
+	runningJobSyncStateGauges.Delete(labels)
+	runningJobSubSyncStateGauges.Delete(labels)
+	runningJobLagGauges.Delete(labels)
+	runningJobLagSecondsGauges.Delete(labels)
+	jobProgressPersistCounters.Delete(labels)
+	jobProgressPersistHistograms.Delete(labels)
+}
+
 func RecordHandlingBinlog(jobName string, commitSeq int64) func() {
 	binlogGauges.With(prometheus.Labels{"name": jobName}).Set(float64(commitSeq))
 	handleBinlogCounters.With(prometheus.Labels{"name": jobName}).Inc()

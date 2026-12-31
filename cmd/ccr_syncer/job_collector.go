@@ -136,6 +136,15 @@ func (c *JobCollector) updateMetrics() error {
 	}
 	xmetrics.UpdateJobNum(runningJobNum)
 
+	// Clean up Prometheus series for jobs that were deleted or migrated off this syncer.
+	if c.lastLags != nil {
+		for prevJobName := range c.lastLags.Jobs {
+			if _, stillPresent := lags[prevJobName]; !stillPresent {
+				xmetrics.DeleteJobMetrics(prevJobName)
+			}
+		}
+	}
+
 	c.lastLags = &ccr.JobLagSnapshot{GeneratedAt: time.Now().UnixMilli(), Jobs: lags}
 	if c.publishLags != nil {
 		c.publishLags(c.lastLags)
@@ -194,9 +203,17 @@ func (c *JobCollector) getJobLag(spec *base.Spec, commitSeq int64) (jobLagSample
 		return jobLagSample{}, xerror.Wrapf(err, xerror.Normal, "rpc get bin log failed")
 	}
 
-	if status := resp.GetStatus(); status.GetStatusCode() != tstatus.TStatusCode_OK {
-		return jobLagSample{}, xerror.Errorf(xerror.Normal, "get binlog lag failed, status: %s",
-			utils.FirstOr(status.GetErrorMsgs(), status.GetStatusCode().String()))
+	if resp == nil {
+		return jobLagSample{}, xerror.Errorf(xerror.Normal, "get binlog lag failed, status: empty response")
+	}
+
+	status := resp.GetStatus()
+	if status == nil || status.GetStatusCode() != tstatus.TStatusCode_OK {
+		statusMsg := "empty status"
+		if status != nil {
+			statusMsg = utils.FirstOr(status.GetErrorMsgs(), status.GetStatusCode().String())
+		}
+		return jobLagSample{}, xerror.Errorf(xerror.Normal, "get binlog lag failed, status: %s", statusMsg)
 	}
 
 	lag := resp.GetLag()

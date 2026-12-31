@@ -338,7 +338,9 @@ func NewJobFromService(name string, ctx context.Context) (*Job, error) {
 		job.SyncType = DBSync
 	} else {
 		job.SyncType = TableSync
+		atomic.StoreInt32(&job.rawStatus.progressState, int32(TableFullSync))
 	}
+	atomic.StoreInt32(&job.rawStatus.state, int32(job.State))
 
 	job.jobFactory = NewJobFactory()
 
@@ -379,6 +381,10 @@ func NewJobFromJson(jsonData string, db storage.DB, factory *Factory) (*Job, err
 	job.jobFactory = NewJobFactory()
 	job.concurrencyManager = rpc.NewConcurrencyManager()
 	job.Extra.InterruptCh = make(chan any, 1)
+	atomic.StoreInt32(&job.rawStatus.state, int32(job.State))
+	if job.SyncType == TableSync {
+		atomic.StoreInt32(&job.rawStatus.progressState, int32(TableFullSync))
+	}
 	return &job, nil
 }
 
@@ -411,13 +417,20 @@ func (j *Job) valid() error {
 	return nil
 }
 
+func maskSecret(secret string) string {
+	if secret == "" {
+		return ""
+	}
+	return "******"
+}
+
 func (j *Job) genExtraInfo() (*base.ExtraInfo, error) {
 	meta := j.srcMeta
 	masterToken, err := meta.GetMasterToken(j.factory)
 	if err != nil {
 		return nil, err
 	}
-	log.Infof("gen extra info with master token %s", masterToken)
+	log.Infof("gen extra info with master token %s", maskSecret(masterToken))
 
 	backends, err := meta.GetBackends()
 	if err != nil {
@@ -887,7 +900,7 @@ func (j *Job) partialSync() error {
 			return err
 		}
 
-		log.Debugf("partial sync job info size: %d, bytes: %.128s", len(jobInfoBytes), string(jobInfoBytes))
+		log.Debugf("partial sync job info size: %d", len(jobInfoBytes))
 		snapshotResp.SetJobInfo(jobInfoBytes)
 
 		j.progress.NextSubVolatile(RestoreSnapshot, inMemoryData)
@@ -1457,7 +1470,7 @@ func (j *Job) fullSyncWithPermit() error {
 		if err != nil {
 			return err
 		}
-		log.Debugf("fullsync job info size: %d, bytes: %.128s", len(jobInfoBytes), string(jobInfoBytes))
+		log.Debugf("fullsync job info size: %d", len(jobInfoBytes))
 		snapshotResp.SetJobInfo(jobInfoBytes)
 
 		j.progress.NextSubVolatile(RestoreSnapshot, inMemoryData)
@@ -5344,6 +5357,21 @@ func (j *Job) Run() error {
 	// Initialize context for cancellation
 	j.ctx, j.cancel = context.WithCancel(context.Background())
 
+	if err := j.initProgress(); err != nil {
+		return err
+	}
+
+	// Hack: for drop table
+	if j.SyncType == DBSync {
+		j.srcMeta.ClearTablesCache()
+		j.destMeta.ClearTablesCache()
+	}
+
+	j.run()
+	return nil
+}
+
+func (j *Job) initProgress() error {
 	// retry 3 times to check IsProgressExist
 	var isProgressExist bool
 	var err error
@@ -5359,26 +5387,31 @@ func (j *Job) Run() error {
 	}
 
 	if isProgressExist {
-		if err := j.recoverJobProgress(); err != nil {
+		j.lock.Lock()
+		err = j.recoverJobProgress()
+		if err == nil {
+			j.updateJobStatus()
+		}
+		j.lock.Unlock()
+		if err != nil {
 			log.Errorf("recover job %s progress failed: %+v", j.Name, err)
 			return err
 		}
 	} else {
+		j.lock.Lock()
 		j.progress = NewJobProgress(j.Name, j.SyncType, j.db)
 		j.progress.isDeleted = &j.isDeleted // Set reference to job's isDeleted flag
 		info := fmt.Sprintf("new job, job: %s, sync type: %v", j.Name, j.SyncType)
-		if err := j.NewSnapshot(0, info); err != nil {
+		err = j.NewSnapshot(0, info)
+		if err == nil {
+			j.updateJobStatus()
+		}
+		j.lock.Unlock()
+		if err != nil {
 			return err
 		}
 	}
 
-	// Hack: for drop table
-	if j.SyncType == DBSync {
-		j.srcMeta.ClearTablesCache()
-		j.destMeta.ClearTablesCache()
-	}
-
-	j.run()
 	return nil
 }
 
@@ -5689,9 +5722,9 @@ type RawJobStatus struct {
 }
 
 func (j *Job) updateJobStatus() {
-	atomic.StoreInt64(&j.rawStatus.commitSeq, j.progress.PrevCommitSeq)
 	atomic.StoreInt32(&j.rawStatus.state, int32(j.State))
 	if j.progress != nil {
+		atomic.StoreInt64(&j.rawStatus.commitSeq, j.progress.PrevCommitSeq)
 		atomic.StoreInt32(&j.rawStatus.progressState, int32(j.progress.SyncState))
 		j.errStats.observeCommitSeq(j.progress.PrevCommitSeq, time.Now())
 	}

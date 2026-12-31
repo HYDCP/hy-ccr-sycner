@@ -135,7 +135,7 @@ func parseConfigFile() error {
 		// Log only after the flag is set: a misspelled password key does not
 		// contain "password" and would be logged in clear text.
 		logValue := value
-		if strings.Contains(key, "password") {
+		if strings.Contains(strings.ToLower(key), "password") {
 			logValue = "******"
 		}
 		log.Infof("force set config %s=%s", key, logValue)
@@ -195,7 +195,7 @@ func main() {
 	case "postgresql":
 		db, err = storage.NewPostgresqlDB(syncer.Db_host, syncer.Db_port, syncer.Db_user, syncer.Db_password, syncer.Db_name)
 	default:
-		err = xerror.Wrap(err, xerror.Normal, "new meta db failed.")
+		err = xerror.Errorf(xerror.Normal, "unsupported meta db_type: %s", syncer.Db_type)
 	}
 	if err != nil {
 		log.Fatalf("new meta db error: %+v", err)
