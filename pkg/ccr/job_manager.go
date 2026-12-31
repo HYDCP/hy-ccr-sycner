@@ -44,18 +44,24 @@ type JobManager struct {
 	wg       sync.WaitGroup
 
 	// Lock-free copies for the monitoring endpoints, see job_lags.go.
-	jobsView    atomic.Pointer[[]*Job]
-	lagSnapshot atomic.Pointer[JobLagSnapshot]
+	jobsView       atomic.Pointer[[]*Job]
+	lagSnapshot    atomic.Pointer[JobLagSnapshot]
+	lagMu          sync.Mutex
+	lagMutationGen atomic.Uint64
+	jobMutationGen map[string]uint64
 }
 
 func NewJobManager(db storage.DB, factory *Factory, hostInfo string) *JobManager {
-	return &JobManager{
-		db:       db,
-		jobs:     make(map[string]*Job),
-		factory:  factory,
-		hostInfo: hostInfo,
-		stop:     make(chan struct{}),
+	jm := &JobManager{
+		db:             db,
+		jobs:           make(map[string]*Job),
+		factory:        factory,
+		hostInfo:       hostInfo,
+		stop:           make(chan struct{}),
+		jobMutationGen: make(map[string]uint64),
 	}
+	jm.lagMutationGen.Store(1)
+	return jm
 }
 
 func (jm *JobManager) GetFactory() *Factory {
@@ -88,6 +94,10 @@ func (jm *JobManager) AddJob(job *Job) error {
 		return err
 	}
 
+	if job.InstanceId == "" {
+		job.InstanceId = newJobInstanceId()
+	}
+
 	// Step 3: add job info to db
 	data, err := json.Marshal(job)
 	if err != nil {
@@ -99,6 +109,7 @@ func (jm *JobManager) AddJob(job *Job) error {
 
 	// Step 4: run job
 	jm.jobs[job.Name] = job
+	jm.evictJobLag(job.Name)
 	jm.refreshJobsViewLocked()
 	jm.runJob(job)
 
@@ -153,6 +164,7 @@ func (jm *JobManager) RemoveJob(name string) error {
 
 	// Step 1: Mark job as deleted and interrupt running operations
 	job.Delete()
+	jm.evictJobLag(name)
 
 	// Step 2: Remove from database (only once, maybeDeleted no longer does this)
 	if err := jm.db.RemoveJob(name); err != nil {
@@ -211,6 +223,7 @@ func (jm *JobManager) runJob(job *Job) {
 			if job.IsDeleted() {
 				jm.lock.Lock()
 				delete(jm.jobs, job.Name)
+				jm.evictJobLag(job.Name)
 				jm.refreshJobsViewLocked()
 				xmetrics.DeleteJobMetrics(job.Name)
 				jm.lock.Unlock()

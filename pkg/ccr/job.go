@@ -216,17 +216,18 @@ type JobExtra struct {
 }
 
 type Job struct {
-	Name     string      `json:"name"`
-	Id       string      `json:"id"`
-	SyncType SyncType    `json:"sync_type"`
-	Src      base.Spec   `json:"src"`
-	ISrc     base.Specer `json:"-"`
-	srcMeta  Metaer      `json:"-"`
-	Dest     base.Spec   `json:"dest"`
-	IDest    base.Specer `json:"-"`
-	destMeta Metaer      `json:"-"`
-	State    JobState    `json:"state"`
-	Extra    JobExtra    `json:"extra"`
+	Name       string      `json:"name"`
+	Id         string      `json:"id"`
+	InstanceId string      `json:"instance_id,omitempty"`
+	SyncType   SyncType    `json:"sync_type"`
+	Src        base.Spec   `json:"src"`
+	ISrc       base.Specer `json:"-"`
+	srcMeta    Metaer      `json:"-"`
+	Dest       base.Spec   `json:"dest"`
+	IDest      base.Specer `json:"-"`
+	destMeta   Metaer      `json:"-"`
+	State      JobState    `json:"state"`
+	Extra      JobExtra    `json:"extra"`
 
 	factory *Factory `json:"-"`
 
@@ -281,6 +282,12 @@ type JobContext struct {
 	ReplicationNum int
 }
 
+var jobInstanceSeq uint64
+
+func newJobInstanceId() string {
+	return fmt.Sprintf("%d-%d", time.Now().UnixNano(), atomic.AddUint64(&jobInstanceSeq, 1))
+}
+
 // new job
 func NewJobFromService(name string, ctx context.Context) (*Job, error) {
 	jobContext, ok := ctx.(*JobContext)
@@ -293,15 +300,16 @@ func NewJobFromService(name string, ctx context.Context) (*Job, error) {
 	dest := jobContext.Dest
 	id := getJobId(name, src, dest)
 	job := &Job{
-		Name:     name,
-		Id:       id,
-		Src:      src,
-		ISrc:     factory.NewSpecer(&src),
-		srcMeta:  factory.NewMeta(&jobContext.Src),
-		Dest:     dest,
-		IDest:    factory.NewSpecer(&dest),
-		destMeta: factory.NewMeta(&jobContext.Dest),
-		State:    JobRunning,
+		Name:       name,
+		Id:         id,
+		InstanceId: newJobInstanceId(),
+		Src:        src,
+		ISrc:       factory.NewSpecer(&src),
+		srcMeta:    factory.NewMeta(&jobContext.Src),
+		Dest:       dest,
+		IDest:      factory.NewSpecer(&dest),
+		destMeta:   factory.NewMeta(&jobContext.Dest),
+		State:      JobRunning,
 
 		Extra: JobExtra{
 			allowTableExists: jobContext.AllowTableExists,
@@ -368,6 +376,7 @@ func NewJobFromJson(jsonData string, db storage.DB, factory *Factory) (*Job, err
 	if len(job.Id) == 0 {
 		job.Id = getJobId(job.Name, job.Src, job.Dest)
 	}
+	atomic.StoreInt64(&job.rawStatus.srcTableId, job.Src.TableId)
 
 	// recover all not json fields
 	job.factory = factory
@@ -5017,6 +5026,7 @@ func (j *Job) recoverJobProgress() error {
 	} else {
 		j.progress = progress
 		j.progress.isDeleted = &j.isDeleted // Set reference to job's isDeleted flag
+		atomic.StoreInt64(&j.rawStatus.syncId, j.progress.SyncId)
 		return nil
 	}
 }
@@ -5224,6 +5234,7 @@ func (j *Job) NewSnapshot(commitSeq int64, fullSyncInfo string) error {
 	// error of startCcrResync
 	j.progress.CcrResync = nil
 	j.progress.SyncId += 1
+	atomic.StoreInt64(&j.rawStatus.syncId, j.progress.SyncId)
 	switch j.SyncType {
 	case TableSync:
 		j.progress.NextWithPersist(commitSeq, TableFullSync, BeginCreateSnapshot, "")
@@ -5254,6 +5265,7 @@ func (j *Job) NewSnapshot(commitSeq int64, fullSyncInfo string) error {
 // retries persisting the new table id and refuses to advance to PersistRestoreInfo until it
 // is stored (restarting at PersistRestoreInfo would skip GetSnapshotInfo).
 func (j *Job) ResetSrcTableIdAndNewSnapshot(tableId int64, commitSeq int64, fullSyncInfo string) error {
+	atomic.StoreInt64(&j.rawStatus.srcTableId, tableId)
 	j.Src.TableId = tableId
 	j.srcTableIdPersistPending = true
 	if err := j.NewSnapshot(commitSeq, fullSyncInfo); err != nil {
@@ -5321,6 +5333,7 @@ func (j *Job) newPartialSnapshotWithMeta(tableId int64, table string, partitions
 	j.progress.PartialSyncData = syncData
 	j.progress.TableAliases = nil
 	j.progress.SyncId += 1
+	atomic.StoreInt64(&j.rawStatus.syncId, j.progress.SyncId)
 	if replace {
 		alias := TableAlias(table)
 		j.progress.TableAliases = make(map[string]string)
@@ -5401,6 +5414,7 @@ func (j *Job) initProgress() error {
 		j.lock.Lock()
 		j.progress = NewJobProgress(j.Name, j.SyncType, j.db)
 		j.progress.isDeleted = &j.isDeleted // Set reference to job's isDeleted flag
+		atomic.StoreInt64(&j.rawStatus.syncId, j.progress.SyncId)
 		info := fmt.Sprintf("new job, job: %s, sync type: %v", j.Name, j.SyncType)
 		err = j.NewSnapshot(0, info)
 		if err == nil {
@@ -5640,6 +5654,7 @@ func (j *Job) FirstRun() error {
 		if srcTableId, err := j.srcMeta.GetTableId(j.Src.Table); err != nil {
 			return err
 		} else {
+			atomic.StoreInt64(&j.rawStatus.srcTableId, srcTableId)
 			j.Src.TableId = srcTableId
 		}
 	}
@@ -5719,6 +5734,8 @@ type RawJobStatus struct {
 	state         int32
 	progressState int32
 	commitSeq     int64
+	syncId        int64
+	srcTableId    int64
 }
 
 func (j *Job) updateJobStatus() {
@@ -5726,8 +5743,28 @@ func (j *Job) updateJobStatus() {
 	if j.progress != nil {
 		atomic.StoreInt64(&j.rawStatus.commitSeq, j.progress.PrevCommitSeq)
 		atomic.StoreInt32(&j.rawStatus.progressState, int32(j.progress.SyncState))
+		atomic.StoreInt64(&j.rawStatus.syncId, j.progress.SyncId)
 		j.errStats.observeCommitSeq(j.progress.PrevCommitSeq, time.Now())
 	}
+}
+
+// LagSyncId returns the latest observed progress SyncId for lock-free lag
+// snapshot identity matching (0 when not yet initialized).
+func (j *Job) LagSyncId() int64 {
+	if j == nil {
+		return 0
+	}
+	return atomic.LoadInt64(&j.rawStatus.syncId)
+}
+
+func (j *Job) lagSrcTableId() int64 {
+	if j == nil {
+		return 0
+	}
+	if id := atomic.LoadInt64(&j.rawStatus.srcTableId); id != 0 {
+		return id
+	}
+	return j.Src.TableId
 }
 
 type JobStatus struct {

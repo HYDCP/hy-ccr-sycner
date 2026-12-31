@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -440,5 +441,77 @@ func TestBeginTransactionSetsDeterministicRequestId(t *testing.T) {
 		if req.RequestId.Hi != id1.Hi || req.RequestId.Lo != id1.Lo {
 			t.Fatalf("req[%d] RequestId mismatch: got %+v, want %+v", i, req.RequestId, id1)
 		}
+	}
+}
+
+type concurrentFeClient struct {
+	IFeRpc
+	addr         string
+	getBinlogLag func() (*festruct.TGetBinlogLagResult_, error)
+}
+
+func (c *concurrentFeClient) Address() string { return c.addr }
+
+func (c *concurrentFeClient) GetBinlogLag(*base.Spec, int64) (*festruct.TGetBinlogLagResult_, error) {
+	return c.getBinlogLag()
+}
+
+// Concurrent callers sharing one FeRpc (e.g. JobCollector worker pool) must not
+// race when a call redirects to a new master via updateMasterClient.
+func TestFeRpcConcurrentCallsDuringMasterRedirect(t *testing.T) {
+	var redirectCalls int32
+	master := &concurrentFeClient{
+		addr: "master:9020",
+		getBinlogLag: func() (*festruct.TGetBinlogLagResult_, error) {
+			lag := int64(1)
+			return &festruct.TGetBinlogLagResult_{
+				Status: &tstatus.TStatus{StatusCode: tstatus.TStatusCode_OK},
+				Lag:    &lag,
+			}, nil
+		},
+	}
+	follower := &concurrentFeClient{
+		addr: "follower:9020",
+		getBinlogLag: func() (*festruct.TGetBinlogLagResult_, error) {
+			atomic.AddInt32(&redirectCalls, 1)
+			return &festruct.TGetBinlogLagResult_{
+				Status:        &tstatus.TStatus{StatusCode: tstatus.TStatusCode_NOT_MASTER},
+				MasterAddress: &festruct_types.TNetworkAddress{Hostname: "master", Port: 9020},
+			}, nil
+		},
+	}
+
+	feRpc := newTestFeRpc(follower, master)
+
+	const workers = 8
+	var wg sync.WaitGroup
+	errs := make(chan error, workers*10)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 10; j++ {
+				resp, err := feRpc.GetBinlogLag(&base.Spec{}, 1)
+				if err != nil {
+					errs <- err
+					return
+				}
+				if resp.GetStatus().GetStatusCode() != tstatus.TStatusCode_OK {
+					errs <- errors.New(resp.GetStatus().GetStatusCode().String())
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent GetBinlogLag failed: %+v", err)
+	}
+	if feRpc.getMasterClient().Address() != master.Address() {
+		t.Fatalf("expect master client switched to %s, got: %s", master.Address(), feRpc.getMasterClient().Address())
+	}
+	if atomic.LoadInt32(&redirectCalls) == 0 {
+		t.Fatalf("expected at least one redirect call from follower")
 	}
 }
