@@ -268,6 +268,27 @@ func NewJobProgress(jobName string, syncType SyncType, db storage.DB) *JobProgre
 	}
 }
 
+// UnmarshalJSON defaults missing prev_txn_id (e.g. legacy progress JSON) to -1
+// instead of Go's zero value 0, preventing WaitTransactionDone from querying txn 0.
+func (j *JobProgress) UnmarshalJSON(data []byte) error {
+	type jobProgressAlias JobProgress
+	aux := &struct {
+		PrevTxnId *int64 `json:"prev_txn_id"`
+		*jobProgressAlias
+	}{
+		jobProgressAlias: (*jobProgressAlias)(j),
+	}
+	if err := json.Unmarshal(data, aux); err != nil {
+		return err
+	}
+	if aux.PrevTxnId == nil {
+		j.PrevTxnId = -1
+	} else {
+		j.PrevTxnId = *aux.PrevTxnId
+	}
+	return nil
+}
+
 // create JobProgress from json data
 func NewJobProgressFromJson(jobName string, db storage.DB) (*JobProgress, error) {
 	// get progress from db, retry 3 times
