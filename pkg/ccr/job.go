@@ -677,12 +677,22 @@ func (j *Job) handlePartialSyncTableNotFound() error {
 			return err
 		} else if found && existingId != 0 && existingId != oldDestTableId {
 			if otherSrcId, managed := j.findManagedSrcTableByDestId(existingId); managed {
-				j.addPendingDropDestTable(oldDestTableId, oldDestTableName)
-				j.addPendingDropDestTable(existingId, existingName)
-				info := fmt.Sprintf("force full sync, since renamed table %d (%s -> %s) conflicts with managed target table %s (dest id %d, src id %d)",
-					tableId, table, newTableName, existingName, existingId, otherSrcId)
-				log.Warnf("%s", info)
-				return j.NewSnapshot(j.progress.CommitSeq, info)
+				if matched, err := j.matchesManagedDestTable(otherSrcId, existingId, existingName); err != nil {
+					return err
+				} else if matched {
+					if err := j.recordPendingDropDestTableForPartial(tableId, oldDestTableId); err != nil {
+						return err
+					}
+					if err := j.recordPendingDropDestTableBySrcId(otherSrcId); err != nil {
+						return err
+					}
+					info := fmt.Sprintf("force full sync, since renamed table %d (%s -> %s) conflicts with managed target table %s (dest id %d, src id %d)",
+						tableId, table, newTableName, existingName, existingId, otherSrcId)
+					log.Warnf("%s", info)
+					return j.NewSnapshot(j.progress.CommitSeq, info)
+				}
+				log.Warnf("job %s refuse to treat dest table %s (id %d) as managed src table %d during partial rename: expected managed name %q",
+					j.Name, existingName, existingId, otherSrcId, j.progress.TableNameMapping[otherSrcId])
 			}
 			// A full sync can keep the old target after removing its active mapping.
 			// Do not carry this approval forward: the target may change during restore.
@@ -854,13 +864,12 @@ func (j *Job) partialSync() error {
 				log.Infof("force full sync, because %s", info)
 				return j.ResetSrcTableIdAndNewSnapshot(backupObject.Id, j.progress.CommitSeq, info)
 			}
-			if err := j.recordPendingDropDestTableBySrcId(tableId); err != nil {
+			if err := j.recordPendingDropDestTableForPartial(tableId, oldDestTableId); err != nil {
 				return err
 			}
 			if err := j.recordPendingDropDestTableBySrcId(backupObject.Id); err != nil {
 				return err
 			}
-			j.addPendingDropDestTable(oldDestTableId, oldDestTableName)
 			info = fmt.Sprintf("partial sync table `%s` id not match, table id %d, backup object id %d",
 				table, tableId, backupObject.Id)
 			log.Warnf("force full sync, because %s", info)
@@ -1101,13 +1110,25 @@ func (j *Job) partialSync() error {
 						}
 						if !belongsToThisTable {
 							if otherSrcId, managed := j.findManagedSrcTableByDestId(existingId); managed {
-								j.addPendingDropDestTable(oldDestTableId, oldDestTableName)
-								j.addPendingDropDestTable(existingId, existingName)
-								j.addPendingDropDestTable(aliasId, aliasActualName)
-								info := fmt.Sprintf("force full sync, since partial sync table %d (%s) conflicts with managed target table %s (dest id %d, src id %d) at PersistRestoreInfo",
-									tableId, targetName, existingName, existingId, otherSrcId)
-								log.Warnf("%s", info)
-								return j.NewSnapshot(j.progress.CommitSeq, info)
+								if matched, err := j.matchesManagedDestTable(otherSrcId, existingId, existingName); err != nil {
+									return err
+								} else if matched {
+									if err := j.recordPendingDropDestTableForPartial(tableId, oldDestTableId); err != nil {
+										return err
+									}
+									if err := j.recordPendingDropDestTableBySrcId(otherSrcId); err != nil {
+										return err
+									}
+									if err := j.recordPendingDropDestTable(aliasId, alias, fmt.Sprintf("partial sync alias for table %d", tableId)); err != nil {
+										return err
+									}
+									info := fmt.Sprintf("force full sync, since partial sync table %d (%s) conflicts with managed target table %s (dest id %d, src id %d) at PersistRestoreInfo",
+										tableId, targetName, existingName, existingId, otherSrcId)
+									log.Warnf("%s", info)
+									return j.NewSnapshot(j.progress.CommitSeq, info)
+								}
+								log.Warnf("job %s refuse to treat dest table %s (id %d) as managed src table %d at partial PersistRestoreInfo: expected managed name %q",
+									j.Name, existingName, existingId, otherSrcId, j.progress.TableNameMapping[otherSrcId])
 							}
 							expectedID := j.progress.TableMapping[tableId]
 							if expectedID == 0 {
@@ -1844,53 +1865,8 @@ func (j *Job) fullSyncWithPermit() error {
 				}
 			}
 
-			if len(j.progress.PendingDropDestTables) > 0 {
-				for _, pending := range j.progress.PendingDropDestTables {
-					if pending.DestTableId <= 0 {
-						continue
-					}
-					if _, active := activeDestIds[pending.DestTableId]; active {
-						continue
-					}
-					// DROP is name-based. Re-read the live ID, name and type together
-					// before each drop, including retries after a lost reply.
-					tables, err := j.destMeta.GetTables()
-					if err != nil {
-						return err
-					}
-					actual, exists := tables[pending.DestTableId]
-					if !exists {
-						continue
-					}
-					if actual == nil || actual.Id != pending.DestTableId || actual.Name == "" {
-						return xerror.Errorf(xerror.Normal, "invalid metadata for pending drop of dest id %d", pending.DestTableId)
-					}
-					pendingNameMatches, err := j.destTableNameMatches(actual.Name, pending.DestTableName)
-					if err != nil {
-						return err
-					}
-					if !pendingNameMatches {
-						log.Warnf("skip dropping pending obsolete dest table id %d after full sync: actual name %q differs from recorded %q",
-							pending.DestTableId, actual.Name, pending.DestTableName)
-						continue
-					}
-					switch actual.Type {
-					case record.TableTypeView:
-						err = j.IDest.DropView(actual.Name)
-					case record.TableTypeOlap:
-						err = j.IDest.DropTable(actual.Name, false)
-					default:
-						return xerror.Errorf(xerror.Normal, "refuse to drop obsolete dest object %s (id %d) of unknown type %q",
-							actual.Name, actual.Id, actual.Type)
-					}
-					if err != nil {
-						return xerror.Wrapf(err, xerror.Normal, "drop obsolete managed dest %s %s (id %d)", actual.Type, actual.Name, actual.Id)
-					}
-					log.Infof("fullsync dropped obsolete managed dest %s %s (id %d) after fallback full sync",
-						actual.Type, actual.Name, actual.Id)
-					j.destMeta.ClearTablesCache()
-				}
-				j.progress.PendingDropDestTables = nil
+			if err := j.cleanupPendingDropDestTablesAfterFullSync(activeDestIds); err != nil {
+				return err
 			}
 
 			if err := j.pruneRetainedManagedDestTablesAfterFullSync(activeDestIds); err != nil {
@@ -2910,9 +2886,48 @@ func (j *Job) destTableNameMatches(actualName, expectedName string) (bool, error
 	return j.isDestTableNameCaseInsensitive()
 }
 
-func (j *Job) addPendingDropDestTable(destTableId int64, destTableName string) {
+func destNamesEqual(a, b string, caseInsensitive bool) bool {
+	if a == b {
+		return true
+	}
+	return caseInsensitive && strings.EqualFold(a, b)
+}
+
+func findConflictingDestTableByName(tables map[int64]*TableMeta, excludeId int64, name string, caseInsensitive bool) (int64, string, bool) {
+	for id, tbl := range tables {
+		if tbl == nil || id == excludeId || tbl.Name == "" {
+			continue
+		}
+		if destNamesEqual(tbl.Name, name, caseInsensitive) {
+			return id, tbl.Name, true
+		}
+	}
+	return 0, "", false
+}
+
+func (j *Job) matchesManagedDestTable(srcTableId, destTableId int64, liveName string) (bool, error) {
+	if srcTableId <= 0 || destTableId <= 0 || liveName == "" {
+		return false, nil
+	}
+	if j.progress.TableMapping[srcTableId] != destTableId {
+		return false, nil
+	}
+	expectedName := j.progress.TableNameMapping[srcTableId]
+	if expectedName == "" {
+		return false, nil
+	}
+	return j.destTableNameMatches(liveName, expectedName)
+}
+
+func (j *Job) addPendingDropDestTableWithType(destTableId int64, destTableName, destTableType string) {
 	if destTableId <= 0 || destTableName == "" {
 		return
+	}
+	if destTableType != "" {
+		if j.progress.PendingDropDestTableTypes == nil {
+			j.progress.PendingDropDestTableTypes = make(map[int64]string)
+		}
+		j.progress.PendingDropDestTableTypes[destTableId] = destTableType
 	}
 	for i := range j.progress.PendingDropDestTables {
 		if j.progress.PendingDropDestTables[i].DestTableId == destTableId {
@@ -2924,6 +2939,56 @@ func (j *Job) addPendingDropDestTable(destTableId int64, destTableName string) {
 		DestTableId:   destTableId,
 		DestTableName: destTableName,
 	})
+}
+
+// recordPendingDropDestTable verifies the live destination object's (id, name, type)
+// against the last managed expectedName before queueing it for post-full-sync cleanup.
+// If expectedName is unknown or the target object was externally renamed away from its
+// managed name (or collides with another ID), it is left out of PendingDropDestTables
+// and logged for manual inspection rather than risking dropping a preserved object.
+func (j *Job) recordPendingDropDestTable(destTableId int64, expectedName, reason string) error {
+	if destTableId <= 0 {
+		return nil
+	}
+	if expectedName == "" {
+		log.Warnf("job %s skip queueing pending drop for dest table id %d (%s): missing recorded managed name",
+			j.Name, destTableId, reason)
+		return nil
+	}
+	caseInsensitive, err := j.isDestTableNameCaseInsensitive()
+	if err != nil {
+		return err
+	}
+	tables, err := j.destMeta.GetTables()
+	if err != nil {
+		return err
+	}
+	actual, exists := tables[destTableId]
+	if !exists {
+		return nil
+	}
+	if actual == nil || actual.Id != destTableId || actual.Name == "" {
+		log.Warnf("job %s skip queueing pending drop for dest table id %d (%s): invalid live metadata",
+			j.Name, destTableId, reason)
+		return nil
+	}
+	if !destNamesEqual(actual.Name, expectedName, caseInsensitive) {
+		log.Warnf("job %s skip queueing pending drop for dest table id %d (%s): live name %q differs from expected managed name %q",
+			j.Name, destTableId, reason, actual.Name, expectedName)
+		return nil
+	}
+	if otherId, otherName, conflict := findConflictingDestTableByName(tables, destTableId, actual.Name, caseInsensitive); conflict {
+		log.Warnf("job %s skip queueing pending drop for dest table %q (id %d, %s): live name collides with dest object %q (id %d)",
+			j.Name, actual.Name, destTableId, reason, otherName, otherId)
+		return nil
+	}
+	if actual.Type != "" && actual.Type != record.TableTypeOlap && actual.Type != record.TableTypeView {
+		log.Warnf("job %s skip queueing pending drop for dest object %q (id %d, %s): unsupported object type %q",
+			j.Name, actual.Name, destTableId, reason, actual.Type)
+		return nil
+	}
+	j.addPendingDropDestTableWithType(destTableId, actual.Name, actual.Type)
+	return nil
 }
 
 // Capture names before the new snapshot overwrites TableNameMapping. An ID
@@ -2981,11 +3046,132 @@ func (j *Job) recordPendingDropDestTableBySrcId(srcTableId int64) error {
 	if !ok || destTableId <= 0 {
 		return nil
 	}
-	actualName, err := j.destMeta.GetTableNameById(destTableId)
+	expectedName := j.progress.TableNameMapping[srcTableId]
+	return j.recordPendingDropDestTable(destTableId, expectedName, fmt.Sprintf("src table %d", srcTableId))
+}
+
+func (j *Job) recordPendingDropDestTableForPartial(srcTableId, oldDestTableId int64) error {
+	if err := j.recordPendingDropDestTableBySrcId(srcTableId); err != nil {
+		return err
+	}
+	if oldDestTableId > 0 && oldDestTableId != j.progress.TableMapping[srcTableId] {
+		retainedName := j.progress.RetainedManagedDestTables[oldDestTableId]
+		return j.recordPendingDropDestTable(oldDestTableId, retainedName, fmt.Sprintf("partial old dest table for src %d", srcTableId))
+	}
+	return nil
+}
+
+// verifyPendingDropDestTable re-reads live destination metadata immediately before
+// issuing DROP and verifies (id, name, type) consistency and name uniqueness.
+func (j *Job) verifyPendingDropDestTable(pending PendingDropDestTable, expectedType string, activeDestIds map[int64]struct{}, caseInsensitive bool) (*TableMeta, bool, error) {
+	// DROP is name-based. Re-read the live ID, name and type together
+	// immediately before each drop, including retries after a lost reply.
+	tables, err := j.destMeta.GetTables()
+	if err != nil {
+		return nil, false, err
+	}
+	actual, exists := tables[pending.DestTableId]
+	if !exists {
+		if otherId, otherName, replaced := findConflictingDestTableByName(tables, pending.DestTableId, pending.DestTableName, caseInsensitive); replaced {
+			log.Warnf("job %s skip dropping pending obsolete dest object id %d (recorded name %q): target name is now occupied by different dest object %q (id %d)",
+				j.Name, pending.DestTableId, pending.DestTableName, otherName, otherId)
+		}
+		return nil, false, nil
+	}
+	if actual == nil || actual.Id != pending.DestTableId || actual.Name == "" {
+		return nil, false, xerror.Errorf(xerror.Normal, "invalid metadata for pending drop of dest id %d", pending.DestTableId)
+	}
+	if !destNamesEqual(actual.Name, pending.DestTableName, caseInsensitive) {
+		log.Warnf("job %s skip dropping pending obsolete dest object id %d after full sync: actual name %q differs from recorded %q",
+			j.Name, pending.DestTableId, actual.Name, pending.DestTableName)
+		return nil, false, nil
+	}
+	if otherId, otherName, conflict := findConflictingDestTableByName(tables, pending.DestTableId, actual.Name, caseInsensitive); conflict {
+		log.Warnf("job %s skip dropping pending obsolete dest object %q (id %d): target name collides with dest object %q (id %d)",
+			j.Name, actual.Name, actual.Id, otherName, otherId)
+		return nil, false, nil
+	}
+	if actual.Type != record.TableTypeView && actual.Type != record.TableTypeOlap {
+		return nil, false, xerror.Errorf(xerror.Normal, "refuse to drop obsolete dest object %s (id %d) of unknown type %q",
+			actual.Name, actual.Id, actual.Type)
+	}
+	if expectedType != "" && actual.Type != expectedType {
+		log.Warnf("job %s skip dropping pending obsolete dest object %q (id %d): live type %q differs from recorded %q",
+			j.Name, actual.Name, actual.Id, actual.Type, expectedType)
+		return nil, false, nil
+	}
+	for activeId := range activeDestIds {
+		if activeId == pending.DestTableId {
+			return nil, false, nil
+		}
+		if activeTbl := tables[activeId]; activeTbl != nil && destNamesEqual(activeTbl.Name, actual.Name, caseInsensitive) {
+			log.Warnf("job %s skip dropping pending obsolete dest object %q (id %d): name matches active dest table id %d",
+				j.Name, actual.Name, actual.Id, activeId)
+			return nil, false, nil
+		}
+	}
+	return actual, true, nil
+}
+
+// cleanupPendingDropDestTablesAfterFullSync drops obsolete managed destination
+// objects queued before a fallback full sync when CleanTables is false.
+//
+// Syncer-side defense in depth verifies (id, expectedName, type) both at enqueue
+// time and immediately before each DROP, warming lower_case_table_names ahead of
+// time so no extra metadata query sits between the final lookup and DROP.
+//
+// Residual protocol boundary: Doris SQL `DROP TABLE` / `DROP VIEW` resolves the
+// target solely by name and provides no atomic compare-and-drop by (id, name,
+// type). While Syncer-side double verification closes pre-enqueue external
+// renames and pre-check/retry same-name replacements, closing the micro-window
+// strictly between the final live lookup and FE acquiring the DB lock for DROP
+// requires either exclusive target-DB ownership or an FE-side conditional DROP
+// primitive checking expected table ID, name, and type atomically.
+func (j *Job) cleanupPendingDropDestTablesAfterFullSync(activeDestIds map[int64]struct{}) error {
+	if len(j.progress.PendingDropDestTables) == 0 {
+		j.progress.PendingDropDestTableTypes = nil
+		return nil
+	}
+
+	caseInsensitive, err := j.isDestTableNameCaseInsensitive()
 	if err != nil {
 		return err
 	}
-	j.addPendingDropDestTable(destTableId, actualName)
+
+	for _, pending := range j.progress.PendingDropDestTables {
+		if pending.DestTableId <= 0 || pending.DestTableName == "" {
+			continue
+		}
+		if _, active := activeDestIds[pending.DestTableId]; active {
+			continue
+		}
+		expectedType := j.progress.PendingDropDestTableTypes[pending.DestTableId]
+		actual, shouldDrop, err := j.verifyPendingDropDestTable(pending, expectedType, activeDestIds, caseInsensitive)
+		if err != nil {
+			return err
+		}
+		if !shouldDrop {
+			continue
+		}
+		switch actual.Type {
+		case record.TableTypeView:
+			err = j.IDest.DropView(actual.Name)
+		case record.TableTypeOlap:
+			err = j.IDest.DropTable(actual.Name, false)
+		default:
+			return xerror.Errorf(xerror.Normal, "refuse to drop obsolete dest object %s (id %d) of unknown type %q",
+				actual.Name, actual.Id, actual.Type)
+		}
+		if err != nil {
+			return xerror.Wrapf(err, xerror.Normal, "drop obsolete managed dest %s %s (id %d)", actual.Type, actual.Name, actual.Id)
+		}
+		log.Infof("fullsync dropped obsolete managed dest %s %s (id %d) after fallback full sync",
+			actual.Type, actual.Name, actual.Id)
+		j.destMeta.ClearTablesCache()
+	}
+
+	j.progress.PendingDropDestTables = nil
+	j.progress.PendingDropDestTableTypes = nil
 	return nil
 }
 
@@ -3569,17 +3755,21 @@ func (j *Job) checkReplaceTableTargetUnmanagedConflict(commitSeq, srcTableId int
 			return nil
 		}
 	}
-	if _, managed := j.findManagedSrcTableByDestId(existingId); managed {
-		j.addPendingDropDestTable(existingId, existingName)
-		return nil
+	if managedSrcId, managed := j.findManagedSrcTableByDestId(existingId); managed {
+		if matched, err := j.matchesManagedDestTable(managedSrcId, existingId, existingName); err != nil {
+			return err
+		} else if matched {
+			return j.recordPendingDropDestTable(existingId, j.progress.TableNameMapping[managedSrcId], fmt.Sprintf("managed src table %d", managedSrcId))
+		}
+		log.Warnf("job %s refuse to treat dest table %s (id %d) as managed src table %d for replace conflict: expected managed name %q",
+			j.Name, existingName, existingId, managedSrcId, j.progress.TableNameMapping[managedSrcId])
 	}
 	if retained, err := j.matchesRetainedDestTable(existingId, existingName); err != nil {
 		return err
 	} else if retained {
 		// A later rename can leave this name out of the full snapshot.
 		// Cleanup rechecks the ID, name and active mappings after restore.
-		j.addPendingDropDestTable(existingId, existingName)
-		return nil
+		return j.recordPendingDropDestTable(existingId, j.progress.RetainedManagedDestTables[existingId], "retained managed dest table")
 	}
 	expectedDestId := j.progress.TableMapping[srcTableId]
 	j.recordReplaceTableConflict(commitSeq, srcTableId, targetTableName, expectedDestId, existingId)
@@ -3817,17 +4007,27 @@ func (j *Job) startSwapReplacePartialSync(commitSeq, targetSrcId, otherSrcId int
 	}
 	if exists && existingId != 0 && existingId != oldDestTableId {
 		if conflictingSrcId, managed := j.findManagedSrcTableByDestId(existingId); managed {
-			j.addPendingDropDestTable(oldDestTableId, oldDestTableName)
-			j.addPendingDropDestTable(existingId, existingName)
-			if err := j.recordPendingDropDestTableBySrcId(otherSrcId); err != nil {
+			if matched, err := j.matchesManagedDestTable(conflictingSrcId, existingId, existingName); err != nil {
 				return err
+			} else if matched {
+				if err := j.recordPendingDropDestTableBySrcId(targetSrcId); err != nil {
+					return err
+				}
+				if err := j.recordPendingDropDestTableBySrcId(conflictingSrcId); err != nil {
+					return err
+				}
+				if err := j.recordPendingDropDestTableBySrcId(otherSrcId); err != nil {
+					return err
+				}
+				j.clearReplaceTableConflict()
+				info := fmt.Sprintf("force full sync, since swap replace table %d -> %s conflicts with managed target table %s (dest id %d, src id %d)",
+					targetSrcId, targetTableName, existingName, existingId, conflictingSrcId)
+				log.Warnf("%s", info)
+				j.progress.GuardReplaceRestore = true
+				return j.NewSnapshot(commitSeq, info)
 			}
-			j.clearReplaceTableConflict()
-			info := fmt.Sprintf("force full sync, since swap replace table %d -> %s conflicts with managed target table %s (dest id %d, src id %d)",
-				targetSrcId, targetTableName, existingName, existingId, conflictingSrcId)
-			log.Warnf("%s", info)
-			j.progress.GuardReplaceRestore = true
-			return j.NewSnapshot(commitSeq, info)
+			log.Warnf("job %s refuse to treat dest table %s (id %d) as managed src table %d during swap replace partial sync: expected managed name %q",
+				j.Name, existingName, existingId, conflictingSrcId, j.progress.TableNameMapping[conflictingSrcId])
 		}
 		j.recordReplaceTableConflict(commitSeq, targetSrcId, targetTableName, oldDestTableId, existingId)
 		return j.ownershipConflict("SWAP_REPLACE", targetSrcId, oldDestTableId, existingId, existingName,
